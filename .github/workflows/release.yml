@@ -68,5 +68,5 @@ jobs:
           else
             gh release create "$TAG" "RembrandtGfx-${TAG}.zip" "Radeon610M-${TAG}.zip" SHA256SUMS \
               --target "$GITHUB_SHA" --title "RembrandtGfx $TAG" \
-              --notes "RembrandtGfx.kext compilado pelo CI a partir de docs/porte-610m/patches (48 patches). Boot-args do estado que funciona: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear. Para instalar: baixe Radeon610M-${TAG}.zip e siga o INSTALACAO.md (INSTALL.md em inglês). Confira o SHA256SUMS."
+              --notes "RembrandtGfx.kext compilado pelo CI a partir de docs/porte-610m/patches (49 patches; macOS 15.8.1, Tahoe 26 experimental). Boot-args do estado que funciona: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear. Para instalar: baixe Radeon610M-${TAG}.zip e siga o INSTALACAO.md (INSTALL.md em inglês). Confira o SHA256SUMS."
           fi

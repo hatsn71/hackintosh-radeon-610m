@@ -2,7 +2,7 @@
 
 🌐 [English](INSTALL.md) · **Português (Brasil)**
 
-Este guia leva o driver (`RembrandtGfx.kext`) para um macOS Sequoia que **já sobe pelo OpenCore**, mas ainda sem aceleração de vídeo. Um instalador faz o trabalho técnico: detecta a GPU, gera a BIOS de vídeo no formato que o driver da Apple espera, copia o kext e ajusta o `config.plist`. Antes de gravar qualquer coisa, ele faz uma cópia de segurança da EFI.
+Este guia leva o driver (`RembrandtGfx.kext`) para um macOS Sequoia 15.8.1 (ou, em caráter experimental, Tahoe 26) que **já sobe pelo OpenCore**, mas ainda sem aceleração de vídeo. Um instalador faz o trabalho técnico: detecta a GPU, gera a BIOS de vídeo no formato que o driver da Apple espera, copia o kext e ajusta o `config.plist`. Antes de gravar qualquer coisa, ele faz uma cópia de segurança da EFI.
 
 > [!WARNING]
 > É um driver experimental de GPU em nível de kernel. Siga a **Etapa 1** (pendrive de resgate) antes de instalar. Sem ela, um boot que falhe deixa você sem um jeito fácil de voltar.
@@ -14,7 +14,7 @@ Este guia leva o driver (`RembrandtGfx.kext`) para um macOS Sequoia que **já so
 | Requisito | Como conferir |
 |---|---|
 | Notebook com **AMD Radeon 610M** (`1002:1506`: Ryzen 5 7520U, Ryzen 3 7320U e outros Mendocino) | `Relatório do Sistema` > `Gráficos/Monitores` mostra `ID do Dispositivo: 0x1506` |
-| **macOS Sequoia 15.8.1** instalado e subindo pelo **OpenCore** | `sw_vers -productVersion` mostra `15.8.1` |
+| **macOS Sequoia 15.8.1** (medido) ou **Tahoe 26** (experimental, veja abaixo) instalado e subindo pelo **OpenCore** | `sw_vers -productVersion` mostra `15.8.1` ou `26.x` |
 | **Lilu** na EFI (se faltar, o instalador põe o Lilu 1.7.2 oficial) | `EFI/OC/Kexts/Lilu.kext` |
 | Ferramentas de linha de comando da Apple (para o `python3`) | `python3 --version`. Se faltar: `xcode-select --install` |
 | Internet (para baixar o driver, se você não tiver o `.zip` da release) | — |
@@ -122,6 +122,9 @@ Veja as partições com `diskutil list`, ache a `EFI` do disco com o OpenCore e 
 
 **O macOS não é o 15.8.1**
 O driver adapta binários da Apple medidos no 15.8.1. Em outra versão ele pode não subir. O instalador avisa, mas deixa você seguir; a volta é a mesma de [Se não subir](#se-não-subir).
+
+**macOS Tahoe 26 (experimental)**
+No `26.x` o instalador roda antes o `confere-binarios.py`, que compara os kexts AMD e o driver Metal da Apple deste macOS com cada símbolo, padrão de bytes e prólogo que o driver usa. Se faltar algo, ele para antes de mexer na EFI. No 26.7.3 (`25G342`) a conferência passa com 0 falhas, mas a 610M **ainda não foi ligada no Tahoe**. Use o Lilu 1.7.2 ou mais novo: Lilu mais antigo não carrega no 26. A conferência roda sozinha, em qualquer máquina com Tahoe: `python3 -I confere-binarios.py`.
 
 ---
 

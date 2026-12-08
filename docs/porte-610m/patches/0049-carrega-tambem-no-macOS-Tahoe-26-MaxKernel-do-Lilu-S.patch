@@ -1,0 +1,28 @@
+From 3b1aa5001681c6570e642db4495963e252889264 Mon Sep 17 00:00:00 2001
+From: fzmac <fzmac@localhost>
+Date: Tue, 8 Dec 2026 23:47:58 +0700
+Subject: [PATCH] carrega tambem no macOS Tahoe 26: MaxKernel do Lilu Sequoia
+ -> Tahoe
+
+Os simbolos, padroes de bytes e prologos que o estado do estagio 3 usa foram conferidos no 26.7.3 (25G342) com instalador/confere-binarios.py: 0 falhas. Sem teste na 610M ainda.
+---
+ src/RembrandtGfx/kern_start.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 6210590..b81442d 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1853,6 +1853,8 @@ PluginConfiguration ADDPR(config) {
+ 	bootargDebug, arrsize(bootargDebug),
+ 	bootargBeta, arrsize(bootargBeta),
+ 	KernelVersion::BigSur,
+-	KernelVersion::Sequoia,
++	// Tahoe (26): every Apple symbol, byte pattern and prologue the stage-3 state uses was checked
++	// against 26.7.3 (25G342) with instalador/confere-binarios.py; Lilu >= 1.7.1 loads on 26.
++	KernelVersion::Tahoe,
+ 	pluginStart
+ };
+-- 
+2.50.1 (Apple Git-155)
+
