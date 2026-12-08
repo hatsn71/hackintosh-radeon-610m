@@ -10,7 +10,6 @@
 [![Acceleration Metal 3D + WindowServer](https://img.shields.io/badge/Accel-Metal%203D%20%2B%20WindowServer-2ea043?style=flat-square)](https://github.com/hatsn71/hackintosh-radeon-610m)
 [![License GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-0969da?style=flat-square)](LICENSE)
 
-🌐 **English** · [Português (Brasil)](README.pt-BR.md)
 
 
 </div>
@@ -41,18 +40,18 @@ This project applies a **49-patch series** on top of **RembrandtGfx** (a [Lilu](
 To use the driver on a macOS Sequoia 15.8.1 (or, experimentally, Tahoe 26) that already boots through OpenCore: **[step-by-step guide](docs/INSTALL.md)**. An installer detects the GPU, builds the video BIOS, copies the kext, edits `config.plist` and keeps a backup of the EFI:
 
 ```bash
-cd instalador
-bash instala-610m.sh            # check only, writes nothing
-bash instala-610m.sh --aplicar  # install (with backup)
-bash instala-610m.sh --desfazer # restore the previous EFI
+cd installer
+bash install-610m.sh           # check only, writes nothing
+bash install-610m.sh --apply   # install (with backup)
+bash install-610m.sh --undo    # restore the previous EFI
 ```
 
 ### macOS Tahoe 26 (experimental)
 
-Patch `0049` lets the kext load on **macOS Tahoe 26**. Apple still ships the Navi 23 stack on Tahoe (Intel builds) and still matches `0x73FF`. [`instalador/confere-binarios.py`](instalador/confere-binarios.py) compares the Apple binaries of the running macOS against everything the kext relies on: the ~200 hooked symbols, the byte patterns it patches in the framebuffer and the Metal driver, and the function prologues it checks. On **26.7.3 (`25G342`)** it reports **0 failures**. The 4 warnings cover only diagnostics or stage 0. This is a **binary-level check, not a hardware test**: nobody has booted the 610M on Tahoe yet. On Tahoe the installer runs this check by itself and stops if anything is missing. Keep the rescue USB stick ready.
+Patch `0049` lets the kext load on **macOS Tahoe 26**. Apple still ships the Navi 23 stack on Tahoe (Intel builds) and still matches `0x73FF`. [`installer/check-binaries.py`](installer/check-binaries.py) compares the Apple binaries of the running macOS against everything the kext relies on: the ~200 hooked symbols, the byte patterns it patches in the framebuffer and the Metal driver, and the function prologues it checks. On **26.7.3 (`25G342`)** it reports **0 failures**. The 4 warnings cover only diagnostics or stage 0. This is a **binary-level check, not a hardware test**: nobody has booted the 610M on Tahoe yet. On Tahoe the installer runs this check by itself and stops if anything is missing. Keep the rescue USB stick ready.
 
 ```bash
-python3 -I instalador/confere-binarios.py   # read-only, ~30 s, does not need the 610M
+python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 610M
 ```
 
 ---
@@ -143,11 +142,12 @@ OpenCore (EFI/OC)
 
 | Path | Contents |
 |---|---|
-| [`docs/INSTALL.md`](docs/INSTALL.md), [`instalador/`](instalador/) | Installation guide and the installer (`instala-610m.sh`, `confere-610m.sh`, `radeon610m.py`) |
+| [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
 | [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 49 patches in the series, applicable via `git am` onto upstream `87a01b5` |
-| [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS 15.8.1 |
+| [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
+| [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
 | [`CHANGELOG.md`](CHANGELOG.md) | Detailed patch-by-patch changelog and kext label mapping |
-| [`CREDITOS.md`](CREDITOS.md) | Full origins, attributions, and license compliance audit |
+| [`CREDITS.md`](CREDITS.md) | Full origins, attributions, and license compliance audit |
 
 ---
 
@@ -157,4 +157,4 @@ OpenCore (EFI/OC)
 - **Radeonized** (680M driver): [FranciumOS-org/Radeonized](https://github.com/FranciumOS-org/Radeonized) (MIT) — ported logic and findings used in the display stage (`OTG0` timings, `AGDC` responses, framebuffer readback, linear surface handling).
 - **Lilu** & **OpenCore**: [acidanthera/Lilu](https://github.com/acidanthera/Lilu) & [acidanthera/OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) (BSD-3-Clause).
 - **Linux `amdgpu` & Mesa**: Hardware programming reference for Mendocino (`GC 10.3.7`, `DCN 3.1.6`, `GE_PC_ALLOC`, `ADDR2_SURFACE_FLAGS`).
-- **610M Port Author**: **Roger Luft** ([about.rogerluft.com.br](https://about.rogerluft.com.br/?lang=en) · [@RLuf](https://github.com/RLuf) · [GitHub Sponsors](https://github.com/sponsors/RLuf)), with `opus-fable`. Full origins and license notices: [`CREDITOS.md`](CREDITOS.md).
+- **610M Port Author**: **Roger Luft** ([about.rogerluft.com.br](https://about.rogerluft.com.br/?lang=en) · [@RLuf](https://github.com/RLuf) · [GitHub Sponsors](https://github.com/sponsors/RLuf)), with `opus-fable`. Full origins and license notices: [`CREDITS.md`](CREDITS.md).

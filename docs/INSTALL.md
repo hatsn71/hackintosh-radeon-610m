@@ -1,6 +1,5 @@
 # Installing the Radeon 610M driver
 
-🌐 **English** · [Português (Brasil)](INSTALACAO.md)
 
 This guide adds the driver (`RembrandtGfx.kext`) to a macOS Sequoia 15.8.1 (or, experimentally, Tahoe 26) that **already boots through OpenCore** and adds graphics acceleration to it. An installer does the technical work: it detects the GPU, builds the video BIOS in the format Apple's driver expects, copies the kext and edits `config.plist`. Before writing anything, it backs up the EFI.
 
@@ -33,12 +32,12 @@ Test it first: restart, pick the USB stick in the BIOS boot menu (on the Lenovo,
 
 ## Step 2 — Download
 
-If the [latest release](https://github.com/hatsn71/hackintosh-radeon-610m/releases/latest) has a `Radeon610M-<version>.zip` file, download it: it carries the driver, the installer and this guide (go into the `instalador` folder inside it). If not, on the repository page click **Code** > **Download ZIP** and unzip it.
+If the [latest release](https://github.com/hatsn71/hackintosh-radeon-610m/releases/latest) has a `Radeon610M-<version>.zip` file, download it: it carries the driver, the installer and this guide (go into the `installer` folder inside it). If not, on the repository page click **Code** > **Download ZIP** and unzip it.
 
 Open **Terminal** and go to the installer folder, for example:
 
 ```bash
-cd ~/Downloads/hackintosh-radeon-610m-main/instalador
+cd ~/Downloads/hackintosh-radeon-610m-main/installer
 ```
 
 With `Radeon610M-<version>.zip`, the installer uses the driver that comes with it. With the code ZIP, it downloads the driver from the latest release and checks it against the release's `SHA256SUMS`.
@@ -46,7 +45,7 @@ With `Radeon610M-<version>.zip`, the installer uses the driver that comes with i
 ## Step 3 — Check (writes nothing)
 
 ```bash
-bash instala-610m.sh
+bash install-610m.sh
 ```
 
 The installer shows, in this order:
@@ -64,10 +63,10 @@ If any item fails, it stops and says why. See [Common problems](#common-problems
 ## Step 4 — Install
 
 ```bash
-bash instala-610m.sh --aplicar
+bash install-610m.sh --apply
 ```
 
-It repeats the check, shows what it will do and continues only if you type `SIM` ("yes"). Then it:
+It repeats the check, shows what it will do and continues only if you type `YES`. Then it:
 
 1. copies the **whole EFI** to `~/Radeon610M-backup/<date-time>/`;
 2. copies `RembrandtGfx.kext` (and `Lilu.kext`, if it was missing) to `EFI/OC/Kexts`;
@@ -81,7 +80,7 @@ It repeats the check, shows what it will do and continues only if you type `SIM`
 Restart and, back in macOS, run in Terminal:
 
 ```bash
-bash confere-610m.sh
+bash check-610m.sh
 ```
 
 If every check passes, macOS is using the GPU. To exercise Metal, use an app like Geekbench (Metal GPU test) or pick the animated *Sequoia* wallpaper in `System Settings` > `Wallpaper`.
@@ -92,39 +91,39 @@ If every check passes, macOS is using the GPU. To exercise Metal, use an app lik
 2. In Terminal, in the installer folder:
 
    ```bash
-   bash instala-610m.sh --desfazer
+   bash install-610m.sh --undo
    ```
 
-   It restores `EFI/OC` from the newest backup (asks for `SIM`).
+   It restores `EFI/OC` from the newest backup (asks for `YES`).
 3. Restart normally. Open an [issue](https://github.com/hatsn71/hackintosh-radeon-610m/issues) with the laptop model, the Step 3 output and, if it exists, the file `/private/var/log/rmb-msgbuf.log`.
 
 ---
 
 ## Common problems
 
-**"tabela VFCT: NÃO publicada pelo macOS"** (macOS does not publish the VFCT table)
+**"VFCT table: NOT published by macOS"**
 Get the table from Linux booted from a USB stick (any live USB, such as Ubuntu):
 
 ```bash
 sudo cp /sys/firmware/acpi/tables/VFCT ~/VFCT.bin
 ```
 
-Copy `VFCT.bin` to macOS and run `bash instala-610m.sh --vfct ~/VFCT.bin`.
+Copy `VFCT.bin` to macOS and run `bash install-610m.sh --vfct ~/VFCT.bin`.
 
-**"não consegui montar o caminho da GPU"** (could not build the GPU path)
-Use acidanthera's [gfxutil](https://github.com/acidanthera/gfxutil/releases): run `./gfxutil` and look for the line with `1002:1506`. The text after `=` is the path. Then run `bash instala-610m.sh --gpu-path 'PciRoot(0x1)/Pci(0x8,0x1)/Pci(0x0,0x0)'`, using yours.
+**"could not build the GPU path"**
+Use acidanthera's [gfxutil](https://github.com/acidanthera/gfxutil/releases): run `./gfxutil` and look for the line with `1002:1506`. The text after `=` is the path. Then run `bash install-610m.sh --gpu-path 'PciRoot(0x1)/Pci(0x8,0x1)/Pci(0x0,0x0)'`, using yours.
 
 **Video memory other than 2048 MB**
 The installer uses 2048 MB, the Lenovo 82X5 BIOS value. If your BIOS reserves another size (option *UMA Frame Buffer Size*, or `sudo dmesg | grep -i "VRAM:"` on Linux), pass it, e.g. `--vram-mb 1024`.
 
-**"não achei a partição que o OpenCore usou no boot"** (could not find the partition OpenCore booted from)
+**"could not find the partition OpenCore booted from"**
 List partitions with `diskutil list`, find the `EFI` partition of the disk with OpenCore and pass it: `--efi disk0s1`.
 
 **macOS is not 15.8.1**
 The driver adapts Apple binaries measured on 15.8.1. On another version it may not boot. The installer warns but lets you continue; the way back is the same as [If it does not boot](#if-it-does-not-boot).
 
 **macOS Tahoe 26 (experimental)**
-On `26.x` the installer first runs `confere-binarios.py`, which compares Apple's AMD kexts and Metal driver on this macOS with every symbol, byte pattern and prologue the driver uses. If anything is missing it stops before touching the EFI. On 26.7.3 (`25G342`) the check passes with 0 failures, but the 610M has **not yet been booted on Tahoe**. Use Lilu 1.7.2 or newer: older Lilu does not load on 26. You can run the check alone, on any Tahoe machine: `python3 -I confere-binarios.py`.
+On `26.x` the installer first runs `check-binaries.py`, which compares Apple's AMD kexts and Metal driver on this macOS with every symbol, byte pattern and prologue the driver uses. If anything is missing it stops before touching the EFI. On 26.7.3 (`25G342`) the check passes with 0 failures, but the 610M has **not yet been booted on Tahoe**. Use Lilu 1.7.2 or newer: older Lilu does not load on 26. You can run the check alone, on any Tahoe machine: `python3 -I check-binaries.py`.
 
 ---
 
@@ -138,4 +137,4 @@ Measured on the Lenovo IdeaPad 1 82X5 (details in the [README](../README.md) and
 
 ## Uninstall
 
-`bash instala-610m.sh --desfazer` restores the `EFI/OC` from before the installation. Backups stay in `~/Radeon610M-backup/`; delete them when you no longer need them.
+`bash install-610m.sh --undo` restores the `EFI/OC` from before the installation. Backups stay in `~/Radeon610M-backup/`; delete them when you no longer need them.

@@ -1,7 +1,7 @@
 name: Release
 
-# Compila o RembrandtGfx.kext com os patches de docs/porte-610m/patches
-# num runner macOS e publica o kext pronto numa release.
+# Builds RembrandtGfx.kext with the patches in docs/porte-610m/patches
+# on a macOS runner and publishes the finished kext in a release.
 on:
   pull_request:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag da release (ex.: v0041)'
+        description: 'Release tag (e.g. v0049)'
         required: true
 
 permissions:
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    # Só roda no repositório público; no -dev não gasta minutos de macOS.
+    # Runs only in this repository, so forks do not spend macOS minutes.
     if: github.repository == 'hatsn71/hackintosh-radeon-610m'
     runs-on: macos-15
     env:
@@ -29,18 +29,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compila o kext
+      - name: Build the kext
         run: bash docs/porte-610m/setup/build-mac.sh docs/porte-610m/patches
 
-      - name: Empacota
+      - name: Package
         run: |
           set -eu
           mkdir -p dist
           cp -R ~/fzdrv/out/RembrandtGfx.kext dist/
-          # pacote para o usuário final: kext + instalador + guia, numa pasta só
-          P="pacote/Radeon610M-${TAG}"
+          # end-user package: kext + installer + guide, in a single folder
+          P="package/Radeon610M-${TAG}"
           mkdir -p "$P"
-          cp -R dist/RembrandtGfx.kext instalador docs/INSTALACAO.md docs/INSTALL.md "$P/"
+          cp -R dist/RembrandtGfx.kext installer docs/INSTALL.md "$P/"
           ditto -c -k --sequesterRsrc --keepParent "$P" "dist/Radeon610M-${TAG}.zip"
           cd dist
           ditto -c -k --sequesterRsrc --keepParent RembrandtGfx.kext "RembrandtGfx-${TAG}.zip"
@@ -56,7 +56,7 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
 
-      - name: Publica a release
+      - name: Publish the release
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,5 +68,5 @@ jobs:
           else
             gh release create "$TAG" "RembrandtGfx-${TAG}.zip" "Radeon610M-${TAG}.zip" SHA256SUMS \
               --target "$GITHUB_SHA" --title "RembrandtGfx $TAG" \
-              --notes "RembrandtGfx.kext compilado pelo CI a partir de docs/porte-610m/patches (49 patches; macOS 15.8.1, Tahoe 26 experimental). Boot-args do estado que funciona: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear. Para instalar: baixe Radeon610M-${TAG}.zip e siga o INSTALACAO.md (INSTALL.md em inglês). Confira o SHA256SUMS."
+              --notes "RembrandtGfx.kext built by CI from docs/porte-610m/patches (49 patches; macOS 15.8.1, Tahoe 26 experimental). Working-state boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear. To install: download Radeon610M-${TAG}.zip and follow INSTALL.md. Verify against SHA256SUMS."
           fi
