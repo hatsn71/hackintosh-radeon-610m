@@ -46,7 +46,7 @@ def gpu_properties(rom):
 KEXT_ENTRY = {
     "Arch": "Any",
     "BundlePath": "RembrandtGfx.kext",
-    "Comment": "Radeon 610M (RLuf/hackintosh-radeon-610m-sequoia)",
+    "Comment": "Radeon 610M (hatsn71/hackintosh-radeon-610m)",
     "Enabled": True,
     "ExecutablePath": "Contents/MacOS/RembrandtGfx",
     "MaxKernel": "",
