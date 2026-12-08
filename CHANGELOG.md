@@ -1,15 +1,19 @@
-🌐 **English** · [Português (Brasil)](CHANGELOG.pt-BR.md)
-
 # Changelog
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### English only (2026-12-09)
+
+- Removed the Brazilian Portuguese documents (`README.pt-BR.md`, `CHANGELOG.pt-BR.md`, `CREDITOS.pt-BR.md`, `docs/INSTALACAO.md`); `CREDITOS.md` is now `CREDITS.md`.
+- The installer is in English: `instalador/` → `installer/`, `instala-610m.sh` → `install-610m.sh` (`--aplicar`/`--desfazer` → `--apply`/`--undo`, confirm with `YES`), `confere-610m.sh` → `check-610m.sh`, `confere-binarios.py` → `check-binaries.py`, and `radeon610m.py` subcommands `detect`/`rom`/`config`. The generated ROM and `config.plist` are byte-identical to the previous version. `--undo` still reads backups made by the old installer.
+- The release workflow, `build-mac.sh`, `metal-bench` and patch `0049` are in English. The development archive under `docs/porte-610m/` (patches `0001`–`0048`, lab scripts) is kept as written.
+
 ### macOS Tahoe 26, experimental (2026-12-08)
 
 - Patch `0049`: the kext's Lilu `MaxKernel` goes from Sequoia to Tahoe, so it loads on macOS 26. No other code change.
-- New `instalador/confere-binarios.py` (read-only). It checks the Apple kernel collections and the dyld shared cache of the running macOS against everything the kext uses: 206 symbols; the `res_cap_dcn302`, pipe/MPCC and IH get-wptr patterns and prologues in the framebuffer; the Metal driver patterns (`pipeBankXor`, `GE_PC_ALLOC 0x7e`, ...); and `0x73FF` in Apple's PCI matches. Result on Tahoe 26.7.3 (`25G342`): 0 failures. The 4 warnings are the two fixed `generic_reg_wait`/`dm_logger_write` addresses (stage 0 only, prologue-guarded), one `AppleUSBXHCI` site (stage 0) and `-rmbnobinning` (off in the working state).
+- New `installer/check-binaries.py` (read-only). It checks the Apple kernel collections and the dyld shared cache of the running macOS against everything the kext uses: 206 symbols; the `res_cap_dcn302`, pipe/MPCC and IH get-wptr patterns and prologues in the framebuffer; the Metal driver patterns (`pipeBankXor`, `GE_PC_ALLOC 0x7e`, ...); and `0x73FF` in Apple's PCI matches. Result on Tahoe 26.7.3 (`25G342`): 0 failures. The 4 warnings are the two fixed `generic_reg_wait`/`dm_logger_write` addresses (stage 0 only, prologue-guarded), one `AppleUSBXHCI` site (stage 0) and `-rmbnobinning` (off in the working state).
 - The installer accepts `26.x`, runs the check first and stops on any failure.
 - Not yet tested on 610M hardware under Tahoe.
 
@@ -52,7 +56,7 @@ Under a stricter 15-minute idle cutoff, the total is 17.5 h. Excluded because th
 
 #### Credits
 
-Origins, licenses, and ported logic per project: [`CREDITOS.md`](CREDITOS.md).
+Origins, licenses, and ported logic per project: [`CREDITS.md`](CREDITS.md).
 
 Cleanup on 2026-11-26 23:55: series expanded to 48 files. Patch 0048 adds only the third-party Radeonized notice comment next to the ported logic; the compiled binary that had accidentally entered patch 0043 was removed. No code changes: the tested kext remains label `0041` (`275f8a66…`).
 
