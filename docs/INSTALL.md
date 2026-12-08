@@ -19,7 +19,7 @@ This guide adds the driver (`RembrandtGfx.kext`) to a macOS Sequoia 15.8.1 (or, 
 | Apple's command line tools (for `python3`) | `python3 --version`. If missing: `xcode-select --install` |
 | Internet access (to download the driver, unless you have the release `.zip`) | — |
 
-**Reference machine:** Lenovo IdeaPad 1 `82X5` (Ryzen 5 7520U), BIOS set to 2048 MB of video memory. Tell us how it went on your machine in an [issue](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/issues).
+**Reference machine:** Lenovo IdeaPad 1 `82X5` (Ryzen 5 7520U), BIOS set to 2048 MB of video memory. Tell us how it went on your machine in an [issue](https://github.com/hatsn71/hackintosh-radeon-610m/issues).
 
 **Do not use together:** WhateverGreen and NootedRed. The installer disables both in `config.plist`, because they compete with this driver for the GPU.
 
@@ -33,12 +33,12 @@ Test it first: restart, pick the USB stick in the BIOS boot menu (on the Lenovo,
 
 ## Step 2 — Download
 
-If the [latest release](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/releases/latest) has a `Radeon610M-<version>.zip` file, download it: it carries the driver, the installer and this guide (go into the `instalador` folder inside it). If not, on the repository page click **Code** > **Download ZIP** and unzip it.
+If the [latest release](https://github.com/hatsn71/hackintosh-radeon-610m/releases/latest) has a `Radeon610M-<version>.zip` file, download it: it carries the driver, the installer and this guide (go into the `instalador` folder inside it). If not, on the repository page click **Code** > **Download ZIP** and unzip it.
 
 Open **Terminal** and go to the installer folder, for example:
 
 ```bash
-cd ~/Downloads/hackintosh-radeon-610m-sequoia-main/instalador
+cd ~/Downloads/hackintosh-radeon-610m-main/instalador
 ```
 
 With `Radeon610M-<version>.zip`, the installer uses the driver that comes with it. With the code ZIP, it downloads the driver from the latest release and checks it against the release's `SHA256SUMS`.
@@ -96,7 +96,7 @@ If every check passes, macOS is using the GPU. To exercise Metal, use an app lik
    ```
 
    It restores `EFI/OC` from the newest backup (asks for `SIM`).
-3. Restart normally. Open an [issue](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/issues) with the laptop model, the Step 3 output and, if it exists, the file `/private/var/log/rmb-msgbuf.log`.
+3. Restart normally. Open an [issue](https://github.com/hatsn71/hackintosh-radeon-610m/issues) with the laptop model, the Step 3 output and, if it exists, the file `/private/var/log/rmb-msgbuf.log`.
 
 ---
 

@@ -19,7 +19,7 @@ Este guia leva o driver (`RembrandtGfx.kext`) para um macOS Sequoia 15.8.1 (ou, 
 | Ferramentas de linha de comando da Apple (para o `python3`) | `python3 --version`. Se faltar: `xcode-select --install` |
 | Internet (para baixar o driver, se você não tiver o `.zip` da release) | — |
 
-**Máquina de referência:** Lenovo IdeaPad 1 `82X5` (Ryzen 5 7520U), BIOS com 2048 MB de vídeo. Conte na [issue](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/issues) como foi na sua máquina.
+**Máquina de referência:** Lenovo IdeaPad 1 `82X5` (Ryzen 5 7520U), BIOS com 2048 MB de vídeo. Conte na [issue](https://github.com/hatsn71/hackintosh-radeon-610m/issues) como foi na sua máquina.
 
 **Não use junto:** WhateverGreen e NootedRed. O instalador desliga os dois no `config.plist`, porque eles disputam a GPU com este driver.
 
@@ -33,12 +33,12 @@ Teste antes de seguir: reinicie, escolha o pendrive no menu de boot da BIOS (no 
 
 ## Etapa 2 — Baixar
 
-Se a [última release](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/releases/latest) tiver o arquivo `Radeon610M-<versão>.zip`, baixe ele: já traz o driver, o instalador e este guia (entre na pasta `instalador` de dentro dele). Se não tiver, na página do repositório clique em **Code** > **Download ZIP** e descompacte.
+Se a [última release](https://github.com/hatsn71/hackintosh-radeon-610m/releases/latest) tiver o arquivo `Radeon610M-<versão>.zip`, baixe ele: já traz o driver, o instalador e este guia (entre na pasta `instalador` de dentro dele). Se não tiver, na página do repositório clique em **Code** > **Download ZIP** e descompacte.
 
 Abra o **Terminal** e entre na pasta do instalador, por exemplo:
 
 ```bash
-cd ~/Downloads/hackintosh-radeon-610m-sequoia-main/instalador
+cd ~/Downloads/hackintosh-radeon-610m-main/instalador
 ```
 
 Com o `Radeon610M-<versão>.zip`, o instalador usa o driver que vem junto. Com o ZIP do código, ele baixa o driver da última release e confere a soma `SHA256SUMS` dela.
@@ -96,7 +96,7 @@ Se tudo passar, o macOS está usando a GPU. Para medir o Metal, use um app como 
    ```
 
    Ele devolve a `EFI/OC` da cópia de segurança mais nova (pede `SIM`).
-3. Reinicie normalmente. Abra uma [issue](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/issues) com o modelo do notebook, a saída da Etapa 3 e, se existir, o arquivo `/private/var/log/rmb-msgbuf.log`.
+3. Reinicie normalmente. Abra uma [issue](https://github.com/hatsn71/hackintosh-radeon-610m/issues) com o modelo do notebook, a saída da Etapa 3 e, se existir, o arquivo `/private/var/log/rmb-msgbuf.log`.
 
 ---
 

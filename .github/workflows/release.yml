@@ -22,7 +22,7 @@ concurrency:
 jobs:
   build:
     # Só roda no repositório público; no -dev não gasta minutos de macOS.
-    if: github.repository == 'RLuf/hackintosh-radeon-610m-sequoia'
+    if: github.repository == 'hatsn71/hackintosh-radeon-610m'
     runs-on: macos-15
     env:
       TAG: ${{ github.event.inputs.tag || (github.event_name == 'pull_request' && 'pr' || github.ref_name) }}

@@ -4,10 +4,10 @@
 
 **Aceleração Metal 3D e Composição de Tela pela GPU na AMD Radeon 610M (Mendocino) no macOS Sequoia 15.8.1**
 
-[![macOS Sequoia 15.8.1](https://img.shields.io/badge/macOS-Sequoia%2015.8.1-000000?style=flat-square&logo=apple&logoColor=white)](https://github.com/RLuf/hackintosh-radeon-610m-sequoia)
-[![GPU AMD Radeon 610M](https://img.shields.io/badge/GPU-AMD%20Radeon%20610M%20(1002%3A1506)-ED1C24?style=flat-square&logo=amd&logoColor=white)](https://github.com/RLuf/hackintosh-radeon-610m-sequoia)
-[![Arquitetura RDNA 2 GC 10.3.7](https://img.shields.io/badge/Arq-RDNA%202%20%C2%B7%20GC%2010.3.7%20%C2%B7%202%20CUs-ED1C24?style=flat-square)](https://github.com/RLuf/hackintosh-radeon-610m-sequoia)
-[![Aceleração Metal 3D + WindowServer](https://img.shields.io/badge/Accel-Metal%203D%20%2B%20WindowServer-2ea043?style=flat-square)](https://github.com/RLuf/hackintosh-radeon-610m-sequoia)
+[![macOS Sequoia 15.8.1](https://img.shields.io/badge/macOS-Sequoia%2015.8.1-000000?style=flat-square&logo=apple&logoColor=white)](https://github.com/hatsn71/hackintosh-radeon-610m)
+[![GPU AMD Radeon 610M](https://img.shields.io/badge/GPU-AMD%20Radeon%20610M%20(1002%3A1506)-ED1C24?style=flat-square&logo=amd&logoColor=white)](https://github.com/hatsn71/hackintosh-radeon-610m)
+[![Arquitetura RDNA 2 GC 10.3.7](https://img.shields.io/badge/Arq-RDNA%202%20%C2%B7%20GC%2010.3.7%20%C2%B7%202%20CUs-ED1C24?style=flat-square)](https://github.com/hatsn71/hackintosh-radeon-610m)
+[![Aceleração Metal 3D + WindowServer](https://img.shields.io/badge/Accel-Metal%203D%20%2B%20WindowServer-2ea043?style=flat-square)](https://github.com/hatsn71/hackintosh-radeon-610m)
 [![Licença GPL-2.0](https://img.shields.io/badge/Licen%C3%A7a-GPL--2.0-0969da?style=flat-square)](LICENSE)
 
 🌐 [English](README.md) · **Português (Brasil)**

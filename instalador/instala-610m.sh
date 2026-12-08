@@ -18,7 +18,7 @@
 #   --efi DISCO       partição EFI a usar, ex.: disk0s1 (padrão: a que o OpenCore usou no boot)
 set -euo pipefail
 
-REPO=RLuf/hackintosh-radeon-610m-sequoia
+REPO=hatsn71/hackintosh-radeon-610m
 LILU_URL=https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-RELEASE.zip
 OCGUID=4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102
 AQUI=$(cd "$(dirname "$0")" && pwd)
