@@ -6,6 +6,13 @@ Formato: [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+### macOS Tahoe 26, experimental (08/12/2026)
+
+- Patch `0049`: o `MaxKernel` do kext no Lilu passa de Sequoia para Tahoe, e ele carrega no macOS 26. Nenhuma outra mudança de código.
+- Novo `instalador/confere-binarios.py` (só lê). Ele confere as kernel collections e o dyld shared cache do macOS em uso com tudo o que o kext usa: 206 símbolos; os padrões e prólogos de `res_cap_dcn302`, contagem de pipes/MPCC e IH get-wptr no framebuffer; os padrões do driver Metal (`pipeBankXor`, `GE_PC_ALLOC 0x7e`, ...); e o `0x73FF` nas personalidades PCI da Apple. Resultado no Tahoe 26.7.3 (`25G342`): 0 falhas. Os 4 avisos são os dois endereços fixos de `generic_reg_wait`/`dm_logger_write` (só estágio 0, protegidos pelo prólogo), um ponto do `AppleUSBXHCI` (estágio 0) e o `-rmbnobinning` (desligado no estado que funciona).
+- O instalador aceita `26.x`, roda a conferência antes e para em qualquer falha.
+- Ainda sem teste na 610M com o Tahoe.
+
 ### Tela com composição pela GPU (26/11/2026, 23:19)
 
 O painel interno passa a mostrar o que o WindowServer compõe por Metal. A CPU do WindowServer caiu de ~49 % (composição por software) para ~3 %; 0 erros de GPU, nenhum pânico. A série tem 47 arquivos (`docs/porte-610m/patches/`). Rótulos do kext a partir de 0040:

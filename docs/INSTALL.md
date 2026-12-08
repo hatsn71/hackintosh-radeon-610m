@@ -2,7 +2,7 @@
 
 🌐 **English** · [Português (Brasil)](INSTALACAO.md)
 
-This guide adds the driver (`RembrandtGfx.kext`) to a macOS Sequoia that **already boots through OpenCore** and adds graphics acceleration to it. An installer does the technical work: it detects the GPU, builds the video BIOS in the format Apple's driver expects, copies the kext and edits `config.plist`. Before writing anything, it backs up the EFI.
+This guide adds the driver (`RembrandtGfx.kext`) to a macOS Sequoia 15.8.1 (or, experimentally, Tahoe 26) that **already boots through OpenCore** and adds graphics acceleration to it. An installer does the technical work: it detects the GPU, builds the video BIOS in the format Apple's driver expects, copies the kext and edits `config.plist`. Before writing anything, it backs up the EFI.
 
 > [!WARNING]
 > This is an experimental kernel-level GPU driver. Do **Step 1** (rescue USB stick) before installing. Without it, a failed boot leaves you with no easy way back.
@@ -14,7 +14,7 @@ This guide adds the driver (`RembrandtGfx.kext`) to a macOS Sequoia that **alrea
 | Requirement | How to check |
 |---|---|
 | Laptop with an **AMD Radeon 610M** (`1002:1506`: Ryzen 5 7520U, Ryzen 3 7320U and other Mendocino chips) | `System Information` > `Graphics/Displays` shows `Device ID: 0x1506` |
-| **macOS Sequoia 15.8.1** installed and booting through **OpenCore** | `sw_vers -productVersion` prints `15.8.1` |
+| **macOS Sequoia 15.8.1** (measured) or **Tahoe 26** (experimental, see below) installed and booting through **OpenCore** | `sw_vers -productVersion` prints `15.8.1` or `26.x` |
 | **Lilu** in the EFI (if missing, the installer adds the official Lilu 1.7.2) | `EFI/OC/Kexts/Lilu.kext` |
 | Apple's command line tools (for `python3`) | `python3 --version`. If missing: `xcode-select --install` |
 | Internet access (to download the driver, unless you have the release `.zip`) | — |
@@ -122,6 +122,9 @@ List partitions with `diskutil list`, find the `EFI` partition of the disk with 
 
 **macOS is not 15.8.1**
 The driver adapts Apple binaries measured on 15.8.1. On another version it may not boot. The installer warns but lets you continue; the way back is the same as [If it does not boot](#if-it-does-not-boot).
+
+**macOS Tahoe 26 (experimental)**
+On `26.x` the installer first runs `confere-binarios.py`, which compares Apple's AMD kexts and Metal driver on this macOS with every symbol, byte pattern and prologue the driver uses. If anything is missing it stops before touching the EFI. On 26.7.3 (`25G342`) the check passes with 0 failures, but the 610M has **not yet been booted on Tahoe**. Use Lilu 1.7.2 or newer: older Lilu does not load on 26. You can run the check alone, on any Tahoe machine: `python3 -I confere-binarios.py`.
 
 ---
 

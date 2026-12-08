@@ -23,7 +23,7 @@ Em **26/11/2026**, a **renderização Metal 3D** e a **composição de tela pelo
 
 Por padrão, o macOS não traz nenhum suporte à família Mendocino (`GC 10.3.7`): o comando `ioreg -c IOAccelerator` sobe vazio, nenhum kext da Apple lista o device-id `0x1506`, e os projetos da comunidade para APUs AMD — como o NootedRed (Vega) e o Radeonized para a 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — não suportam a 610M.
 
-Este projeto aplica uma **série de 48 patches** sobre o **RembrandtGfx** (plugin do [Lilu](https://github.com/acidanthera/Lilu)) para adaptar a pilha **Navi 23** da Apple (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs` e o driver Metal em espaço de usuário) em tempo de execução ao silício bem menor da Mendocino — mapeando cada diferença boot a boot, cruzando medições reais da placa com o `amdgpu` do Linux, o Mesa e a desmontagem dos binários da Apple.
+Este projeto aplica uma **série de 49 patches** sobre o **RembrandtGfx** (plugin do [Lilu](https://github.com/acidanthera/Lilu)) para adaptar a pilha **Navi 23** da Apple (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs` e o driver Metal em espaço de usuário) em tempo de execução ao silício bem menor da Mendocino — mapeando cada diferença boot a boot, cruzando medições reais da placa com o `amdgpu` do Linux, o Mesa e a desmontagem dos binários da Apple.
 
 ### Destaques Medidos
 
@@ -38,13 +38,21 @@ Este projeto aplica uma **série de 48 patches** sobre o **RembrandtGfx** (plugi
 
 ## Instalação
 
-Para usar o driver num macOS Sequoia 15.8.1 que já sobe pelo OpenCore: **[guia passo a passo](docs/INSTALACAO.md)**. Um instalador detecta a GPU, gera a BIOS de vídeo, copia o kext, ajusta o `config.plist` e guarda uma cópia de segurança da EFI:
+Para usar o driver num macOS Sequoia 15.8.1 (ou, em caráter experimental, Tahoe 26) que já sobe pelo OpenCore: **[guia passo a passo](docs/INSTALACAO.md)**. Um instalador detecta a GPU, gera a BIOS de vídeo, copia o kext, ajusta o `config.plist` e guarda uma cópia de segurança da EFI:
 
 ```bash
 cd instalador
 bash instala-610m.sh            # confere, não grava nada
 bash instala-610m.sh --aplicar  # instala (com cópia de segurança)
 bash instala-610m.sh --desfazer # volta a EFI de antes
+```
+
+### macOS Tahoe 26 (experimental)
+
+O patch `0049` deixa o kext carregar no **macOS Tahoe 26**. A Apple ainda traz a pilha Navi 23 no Tahoe (Intel) e ainda casa o `0x73FF`. O [`instalador/confere-binarios.py`](instalador/confere-binarios.py) compara os binários da Apple do macOS em uso com tudo de que o kext depende: os ~200 símbolos engatados, os padrões de bytes que ele altera no framebuffer e no driver Metal, e os prólogos de função que ele confere. No **26.7.3 (`25G342`)** o resultado é **0 falhas**. Os 4 avisos tocam só diagnóstico ou o estágio 0. É uma **conferência de binários, não um teste na placa**: ninguém ligou a 610M no Tahoe ainda. No Tahoe o instalador roda essa conferência sozinho e para se faltar algo. Tenha o pendrive de resgate à mão.
+
+```bash
+python3 -I instalador/confere-binarios.py   # só lê, ~30 s, não precisa da 610M
 ```
 
 ---
@@ -64,7 +72,7 @@ bash instala-610m.sh --desfazer # volta a EFI de antes
 
 ## Recursos e Marcos Alcançados
 
-> **Sobre a numeração:** Os rótulos gravados pelo kext no log (`kext patch 00NN`) coincidem com os nomes dos arquivos até `0028`, e passam a divergir a partir do `0028b` ao longo dos **48 arquivos de patch** (`0001`–`0048`, chegando ao rótulo `0041`). A tabela completa está no [`CHANGELOG.pt-BR.md`](CHANGELOG.pt-BR.md).
+> **Sobre a numeração:** Os rótulos gravados pelo kext no log (`kext patch 00NN`) coincidem com os nomes dos arquivos até `0028`, e passam a divergir a partir do `0028b` ao longo dos **49 arquivos de patch** (`0001`–`0049`, chegando ao rótulo `0041`). A tabela completa está no [`CHANGELOG.pt-BR.md`](CHANGELOG.pt-BR.md).
 
 | Recurso | Estado | Rótulo do Kext |
 |---|---|---|
@@ -119,7 +127,7 @@ OpenCore (EFI/OC)
  │   └─ ATY,bin_image: VBIOS nativa da Mendocino (102-MENDOCINO-006, 46.592 bytes)
  │                     com o device-id do cabeçalho PCIR trocado para 73ff
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
- └─ Lilu + RembrandtGfx (48 patches sobre o upstream 87a01b5)
+ └─ Lilu + RembrandtGfx (49 patches sobre o upstream 87a01b5)
      ├─ estágio 3: firmware, memória e núcleo gráfico inicializados como no amdgpu do Linux
      ├─ 4a: framebuffers registrados e acelerador da Apple habilitado
      ├─ gopfb: painel interno herda o modo do UEFI GOP sem o DAL da Apple, ligado via AGDC + flip linear no HUBP0
@@ -136,7 +144,7 @@ OpenCore (EFI/OC)
 | Caminho | Conteúdo |
 |---|---|
 | [`docs/INSTALACAO.md`](docs/INSTALACAO.md), [`instalador/`](instalador/) | Guia de instalação e o instalador (`instala-610m.sh`, `confere-610m.sh`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | Os 48 patches da série, aplicáveis com `git am` sobre o upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | Os 49 patches da série, aplicáveis com `git am` sobre o upstream `87a01b5` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Compila o kext nativamente no macOS 15.8.1 |
 | [`CHANGELOG.pt-BR.md`](CHANGELOG.pt-BR.md) | Histórico detalhado patch a patch e correspondência de rótulos do kext |
 | [`CREDITOS.pt-BR.md`](CREDITOS.pt-BR.md) | Auditoria completa de origens, atribuições e licenças |

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Instalador do driver da Radeon 610M (RembrandtGfx) para macOS Sequoia com OpenCore.
+# Instalador do driver da Radeon 610M (RembrandtGfx) para macOS Sequoia 15.8.1 ou Tahoe 26 com OpenCore.
 #
 # Sem opções, só CONFERE: detecta a GPU, o caminho dela, a BIOS de vídeo e a EFI do OpenCore,
 # monta tudo numa pasta temporária e mostra o que mudaria. Não grava nada na EFI.
@@ -98,8 +98,16 @@ fi
 # ---------------------------------------------------------------- máquina
 passo "Máquina"
 VER=$(sw_vers -productVersion)
-if [ "$VER" = 15.8.1 ]; then ok "macOS $VER"
-else aviso "macOS $VER: o driver é feito para o macOS 15.8.1. Se não subir, a volta é --desfazer ou o pendrive."; fi
+case "$VER" in
+  15.8.1) ok "macOS $VER (medido na 610M)" ;;
+  26.*)
+    ok "macOS $VER (Tahoe: binários conferidos no 26.7.3, ainda sem teste na 610M)"
+    echo "   conferindo os binários da Apple deste macOS (leva ~30 s)"
+    python3 -I "$AQUI/confere-binarios.py" | sed 's/^/   /' && R=0 || R=$?
+    [ "$R" = 0 ] || para "os binários da Apple deste macOS não têm o que o driver usa (veja FALHA acima)."
+    ;;
+  *) aviso "macOS $VER: o driver é feito para o macOS 15.8.1 e o Tahoe 26. Se não subir, a volta é --desfazer ou o pendrive." ;;
+esac
 
 python3 -I "$PY" detectar --salvar-vfct "$W/VFCT.bin" --saida-caminho "$W/gpu-path" | sed 's/^/   /' || true
 if [ -z "$GPU" ]; then
