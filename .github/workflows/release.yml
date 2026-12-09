@@ -23,7 +23,9 @@ jobs:
   build:
     # Runs only in this repository, so forks do not spend macOS minutes.
     if: github.repository == 'hatsn71/hackintosh-radeon-610m'
-    runs-on: macos-15
+    # Intel runner: the kext is x86_64, and the arm64 macOS pool kept failing to hand out a runner
+    # ("job was not acquired by Runner of type hosted") for v0049 and v0050.
+    runs-on: macos-15-intel
     env:
       TAG: ${{ github.event.inputs.tag || (github.event_name == 'pull_request' && 'pr' || github.ref_name) }}
     steps:
