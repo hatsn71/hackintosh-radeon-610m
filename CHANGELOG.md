@@ -4,6 +4,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Tahoe: GPU init no longer blocked by the GC version check (2026-12-14)
+
+First boot on real hardware under Tahoe (Lenovo V14 G4 AMN, Ryzen 5 7520U): the driver loaded, but `Metal Support` stayed empty. The log showed:
+
+```
+stage 3 preflight: HWLibs parsed GC 10.3.7 -> 10.3.3 -> 10.3.4: FAIL
+stage 3: ttl_hw_init BLOCKED by the preflight
+```
+
+`_gc_get_hw_version` only packs the version struct it is handed. On Tahoe, `_dmcub_set_fw_entry_info` (and the `_dmcub_dcn*_get_fw_constrant` helpers) call it with the **DCN** version during `TlsSwInit`, after `gc_sw_init`. The kext's wrapper stored every result, so DCN 3.1.2 (`0x30102`) replaced GC 10.3.3. The preflight then failed and GPU init never ran: no accelerator, no Metal.
+
+- Patch `0050`: the wrapper records only GC 10.3.x values. The value returned to HWLibs is unchanged.
+- Not yet confirmed on hardware: the next boot should show `stage 3: preflight passed, hardware init allowed`.
+
 ### English only (2026-12-09)
 
 - Removed the Brazilian Portuguese documents (`README.pt-BR.md`, `CHANGELOG.pt-BR.md`, `CREDITOS.pt-BR.md`, `docs/INSTALACAO.md`); `CREDITOS.md` is now `CREDITS.md`.

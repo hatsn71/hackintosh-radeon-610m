@@ -22,7 +22,7 @@ On **November 26, 2026**, full **Metal 3D rendering** and **GPU-composited Windo
 
 Out of the box, macOS ships zero support for AMD Mendocino (`GC 10.3.7`): `ioreg -c IOAccelerator` comes up empty, no Apple kext matches `0x1506`, and existing community AMD APU efforts — such as NootedRed (Vega) and Radeonized for the 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — do not support the 610M.
 
-This project applies a **49-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
+This project applies a **50-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
 
 ### Measured Highlights
 
@@ -48,7 +48,7 @@ bash install-610m.sh --undo    # restore the previous EFI
 
 ### macOS Tahoe 26 (experimental)
 
-Patch `0049` lets the kext load on **macOS Tahoe 26**. Apple still ships the Navi 23 stack on Tahoe (Intel builds) and still matches `0x73FF`. [`installer/check-binaries.py`](installer/check-binaries.py) compares the Apple binaries of the running macOS against everything the kext relies on: the ~200 hooked symbols, the byte patterns it patches in the framebuffer and the Metal driver, and the function prologues it checks. On **26.7.3 (`25G342`)** it reports **0 failures**. The 4 warnings cover only diagnostics or stage 0. This is a **binary-level check, not a hardware test**: nobody has booted the 610M on Tahoe yet. On Tahoe the installer runs this check by itself and stops if anything is missing. Keep the rescue USB stick ready.
+Patch `0049` lets the kext load on **macOS Tahoe 26**. Apple still ships the Navi 23 stack on Tahoe (Intel builds) and still matches `0x73FF`. [`installer/check-binaries.py`](installer/check-binaries.py) compares the Apple binaries of the running macOS against everything the kext relies on: the ~200 hooked symbols, the byte patterns it patches in the framebuffer and the Metal driver, and the function prologues it checks. On **26.7.3 (`25G342`)** it reports **0 failures**. The 4 warnings cover only diagnostics or stage 0. The first boot on real hardware under Tahoe (Lenovo V14 G4 AMN, Ryzen 5 7520U) came up without Metal: the stage 3 preflight blocked GPU init because Tahoe's DMCUB code calls `gc_get_hw_version` with the DCN version, which overwrote the GC version the preflight checks. Patch `0050` fixes that; Metal on Tahoe is not confirmed yet. On Tahoe the installer runs this check by itself and stops if anything is missing. Keep the rescue USB stick ready.
 
 ```bash
 python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 610M
@@ -71,7 +71,7 @@ python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 6
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, and diverges from `0028b` onward across the **49 patch files** (`0001`–`0049`, up to kext label `0041`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, and diverges from `0028b` onward across the **50 patch files** (`0001`–`0050`, up to kext label `0041`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -126,7 +126,7 @@ OpenCore (EFI/OC)
  │   └─ ATY,bin_image: native Mendocino VBIOS (102-MENDOCINO-006, 46,592 bytes)
  │                     with PCIR header device-id patched to 73ff
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
- └─ Lilu + RembrandtGfx (49 patches over upstream 87a01b5)
+ └─ Lilu + RembrandtGfx (50 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
@@ -143,7 +143,7 @@ OpenCore (EFI/OC)
 | Path | Contents |
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 49 patches in the series, applicable via `git am` onto upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 50 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
 | [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
 | [`CHANGELOG.md`](CHANGELOG.md) | Detailed patch-by-patch changelog and kext label mapping |
