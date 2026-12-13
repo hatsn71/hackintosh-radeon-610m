@@ -4,6 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Brightness slider and keys on the internal panel (2026-12-14)
+
+With `rmbstage=3 -rmbfbstubs -rmbgopfb` the panel had no brightness control: a plain `AppleDisplay` attached instead of `AppleBacklightDisplay`, and `AppleIntelPanelA` (PNLF `_UID 19`) published only `commit`. Patch `0051` (kext log `gopfb: panel brightness on`), measured on a Lenovo V14 G4 AMN under Tahoe 26.7.3:
+
+- `getAppleSense(fb0, 0)` answers a TFT panel, so `AppleBacklightDisplay::probe` takes the eDP. `'sns '` stays unsupported, so the display keeps its generic vendor/product IDs.
+- `get`/`setAttributeForConnection(fb0, 0, 'bklt')` drive the backlight with the stage 0 code (now `bkltGet`/`bkltSet`), and the `AppleIntelPanel::setDisplay` panel-table hook also runs in stage 3.
+- `setBacklight` only writes the `BL_PWM` duty the firmware left running: no `PWRSEQ0` soft reset and eDP retrain, no DMUB `PANEL_CNTL`/ABM. `mmioWrite` lets exactly `BL_PWM_CNTL` and `BL_PWM_GRP1_REG_LOCK` through in stage 3 for it; before, it dropped them.
+- `AppleBacklightParameterHandler::isLinearBrightnessSupported` (AppleBacklightExpert, routed by symbol) returns true. AppleBacklightExpert enables linear brightness only from the `IODisplayEDID` year byte, and the gopfb panel has no EDID, so `linear-brightness` was never published and CoreBrightness (Control Center slider, brightness keys) only wrote the `*-probe` keys.
+- `-rmbgopnobl` turns all of it off.
+- Verified on the hardware: the slider and the keys dim and brighten the panel (`BL_PWM_CNTL` duty `c0000bf0`…`c000d050`). Not yet tested: sleep/wake and display sleep.
+
 ### Tahoe: GPU init no longer blocked by the GC version check (2026-12-14)
 
 First boot on real hardware under Tahoe (Lenovo V14 G4 AMN, Ryzen 5 7520U): the driver loaded, but `Metal Support` stayed empty. The log showed:
@@ -16,7 +27,7 @@ stage 3: ttl_hw_init BLOCKED by the preflight
 `_gc_get_hw_version` only packs the version struct it is handed. On Tahoe, `_dmcub_set_fw_entry_info` (and the `_dmcub_dcn*_get_fw_constrant` helpers) call it with the **DCN** version during `TlsSwInit`, after `gc_sw_init`. The kext's wrapper stored every result, so DCN 3.1.2 (`0x30102`) replaced GC 10.3.3. The preflight then failed and GPU init never ran: no accelerator, no Metal.
 
 - Patch `0050`: the wrapper records only GC 10.3.x values. The value returned to HWLibs is unchanged.
-- Not yet confirmed on hardware: the next boot should show `stage 3: preflight passed, hardware init allowed`.
+- Confirmed on the hardware (Tahoe 26.7.3): the boot log shows `stage 3: preflight passed, hardware init allowed` and System Information reports `Metal: Supported`.
 
 ### English only (2026-12-09)
 
