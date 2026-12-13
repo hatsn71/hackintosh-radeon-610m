@@ -1,0 +1,32 @@
+From f4f1373ad23d362827af2b0422f39695b9d706c2 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:12:56 +0700
+Subject: [PATCH] stage 3 preflight: record only GC 10.3.x from
+ gc_get_hw_version (Tahoe DMCUB calls it with DCN 3.1.2)
+
+On macOS Tahoe 26 HWLibs calls _gc_get_hw_version with the DCN version struct from _dmcub_set_fw_entry_info during TlsSwInit, after gc_sw_init. The wrapper stored every result, so gSawGcVersion became 0x30102 and the preflight check "HWLibs parsed GC 10.3.7 -> 10.3.3 -> 10.3.4" failed, blocking ttl_hw_init: no accelerator and no Metal. Measured on a Lenovo V14 G4 AMN (Ryzen 5 7520U) running Tahoe.
+---
+ src/RembrandtGfx/kern_start.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 0b4cba7..2dab951 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -972,7 +972,12 @@ static uint64_t wrap_psp_asic_type_init(uint64_t psp, uint64_t info, uint64_t c,
+ static mach_vm_address_t org_gc_get_hw_version;
+ static uint64_t wrap_gc_get_hw_version(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto v = reinterpret_cast<Fn6>(org_gc_get_hw_version)(a, b, c, d, e, f) & 0xFFFFFFFF;
+-	gSawGcVersion = static_cast<uint32_t>(v);
++	// _gc_get_hw_version only packs the (major, minor, revision) struct it is handed. On Tahoe 26
++	// _dmcub_set_fw_entry_info and the _dmcub_dcn*_get_fw_constrant helpers call it with the DCN
++	// version during TlsSwInit, after gc_sw_init: DCN 3.1.2 (0x30102) overwrote the GC 10.3.3 seen
++	// here and the stage 3 preflight blocked ttl_hw_init (no accelerator, no Metal). Keep only GC 10.3.x.
++	if ((v >> 8) == 0xa03)
++		gSawGcVersion = static_cast<uint32_t>(v);
+ 	static bool logged;
+ 	if (!logged) {
+ 		logged = true;
+-- 
+2.50.1 (Apple Git-155)
+
