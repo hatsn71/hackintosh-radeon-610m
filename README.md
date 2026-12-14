@@ -124,7 +124,7 @@ With tiled `64KB_R_X` surfaces, the panel repeated scanlines because UEFI GOP ha
 OpenCore (EFI/OC)
  ├─ DeviceProperties (GPU)
  │   ├─ device-id: 0x73ff (Navi 23)
- │   ├─ model: "AMD Radeon RX 6600"
+ │   ├─ model: "AMD Radeon 610M" (name shown in System Information)
  │   └─ ATY,bin_image: native Mendocino VBIOS (102-MENDOCINO-006, 46,592 bytes)
  │                     with PCIR header device-id patched to 73ff
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
