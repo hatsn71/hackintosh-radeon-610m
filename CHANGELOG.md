@@ -4,6 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### GPU clock shown live, and GPU power-off at idle tried (2026-12-14)
+
+The 610M looked stuck at one clock. It isn't: with `-rmbsmuclkwatch`, 23 minutes of desktop use on the Lenovo V14 G4 AMN (Tahoe 26.7.3) logged `GFXCLK` at 400 MHz 74% of the time, 533 MHz 13%, 200 MHz 1%, and short bursts up to 1900 MHz (about 10%). The PMFW already runs GFX DPM on its own (feature mask `f9fffdff`: `GFX_DPM` and `DS_GFXCLK` on). What looked stuck was the reporting: the kext gives Metal a fixed 2200 MHz in `updateHWInfoClocks`, and `Core Clock(MHz)` in `PerformanceStatistics` was always 0.
+
+- Patch `0054` (kext label `0054`, log `clkstats:`): `AMDHardware::samplePMStatistics` is wrapped. After Apple's sample (PowerPlay, stubbed, answers nothing), the core clock field gets the PMFW's `GFXCLK` and the memory clock field its `FCLK` (the memory runs off the fabric clock on this APU). `GetGfxclkFrequency`/`GetFclkFrequency` are read-only and sent at most once a second. On by default in stage 3; `-rmbnoclkstats` turns it off. Verified on the hardware: `ioreg` shows `Core Clock(MHz)` moving between 400 and 1900 and `Memory Clock(MHz)` between 800 and 1200.
+- Patch `0053` (kext label `0053`), boot-arg `-rmbgfxoff`, **experimental, off by default**: stage 3 sends `DisallowGfxOff` at init and never takes it back, so the GPU never powers off at idle (0 of 700 clock samples at 0 MHz). With `-rmbgfxoff` the kext sends `AllowGfxOff` (`0x19`) 30 s after `smu_hw_init`, as Linux does once init is done, and `DisallowGfxOff` again before shutdown, restart and sleep. **On the hardware it froze the boot before the login window**, and nothing from that boot reached the log. Don't use it.
+- Patch `0053` also extends `-rmbsmuclkwatch`: it logs the PMFW feature mask at start, and its 60 s summary counts clock changes and samples at 0 MHz.
+
 ### Brightness slider and keys on the internal panel (2026-12-14)
 
 With `rmbstage=3 -rmbfbstubs -rmbgopfb` the panel had no brightness control: a plain `AppleDisplay` attached instead of `AppleBacklightDisplay`, and `AppleIntelPanelA` (PNLF `_UID 19`) published only `commit`. Patch `0051` (kext log `gopfb: panel brightness on`), measured on a Lenovo V14 G4 AMN under Tahoe 26.7.3:
