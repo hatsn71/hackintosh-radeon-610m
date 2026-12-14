@@ -1,0 +1,171 @@
+From 1ff121139a76eeb39113fe06190e26f4e98744f0 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:44:44 +0700
+Subject: [PATCH] -rmbgfxoff: let the PMFW power GFX off at idle;
+ -rmbsmuclkwatch reports GFXOFF and clock changes
+
+Stage 3 sends DisallowGfxOff before hardware init (patch 0013) and in smu_hw_init, and never takes it back, so the 610M's GFX block stays powered and clocked when the desktop is idle. Linux sends AllowGfxOff (0x19, smu_v13_0_1_ppsmc.h) once init is done; on GC 10.3.3/10.3.7 that is the whole of GFX power gating.
+
+- With -rmbgfxoff, a thread sends AllowGfxOff 30 s after smu_hw_init. The power handler sends DisallowGfxOff before shutdown, restart and sleep entry, ahead of the PSP teardown and the hibernate state log.
+- -rmbsmuclkwatch logs the PMFW feature mask (GFX_DPM, DS_GFXCLK) at start, and its 60 s summary now counts GFXCLK changes and samples at 0 MHz, plus whether GFXOFF is allowed.
+- The stage 3 build marker says patch 0053.
+- Without -rmbgfxoff nothing that changes state is sent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/rmb.hpp        |  2 +-
+ src/RembrandtGfx/smu.cpp        | 60 ++++++++++++++++++++++++++++++---
+ 3 files changed, 58 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index dec4a00..20fd33e 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0041, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0053, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 33c37d5..05aca0c 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -200,7 +200,7 @@ void shaderDump(const char *why);  // patch 0033: shader code at a hang, HDP flu
+ void waveDump(const char *why);
+ void smuClockLog(const char *why);  // patch 0035 (-rmbsmuclk): GFXCLK/FCLK from the PMFW
+ void smuClockInit();
+-void smuWatchStop();  // patch 0036: stop the -rmbsmuclkwatch thread (power handler)  // patch 0034: live wave state (PC, STATUS, counters) at a hang
++void smuWatchStop();  // patch 0036: stop the -rmbsmuclkwatch thread; 0053: take GFXOFF back (power handler)  // patch 0034: live wave state (PC, STATUS, counters) at a hang
+ extern bool gWaveDump;  // -rmbwavedump
+ void mmhubDump(const char *why);  // 0 when the context is disabled
+ void gartCensus(const char *when);
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 9deb600..1779e61 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -31,9 +31,17 @@ enum : uint32_t {
+ 	PPSMC_MSG_GetEnabledSmuFeatures = 0x12,
+ 	PPSMC_MSG_SetSoftMaxGfxClk = 0x1B,
+ 	PPSMC_MSG_SetHardMinGfxClk = 0x1C,
++	// Patch 0053 (-rmbgfxoff): AllowGfxOff sits right before DisallowGfxOff in smu_v13_0_1_ppsmc.h.
++	// Linux sends it from smu_v13_0_gfx_off_control (SMU 13.0.1/13.0.8) once init is done
++	// (amdgpu_device_delay_enable_gfx_off); for GC 10.3.3/10.3.7 there is no other GFX power-gating
++	// setup (gfx_v10_0_set_powergating_state only calls amdgpu_gfx_off_ctrl). Until it is sent, the
++	// PMFW keeps GFX powered at idle: the DisallowGfxOff of stage 3 init was never undone.
++	PPSMC_MSG_AllowGfxOff = 0x19,
+ };
+-bool gSmuClk, gSmuClkWatch, gGfxRange;
++bool gSmuClk, gSmuClkWatch, gGfxRange, gGfxOff;
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
++volatile bool gGfxOffAllowed;  // patch 0053: AllowGfxOff was sent and not taken back
++constexpr uint32_t GfxOffDelayS = 30;  // patch 0053: after smu_hw_init, once the desktop has started
+ IOLock *gSmuLock;  // patch 0036: the watch thread and the hang path share the MP1 mailbox
+ 
+ bool waitResp(uint32_t &resp, int ms = 1000) {
+@@ -56,6 +64,8 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	bool allowed = msg == PPSMC_MSG_GetSmuVersion || (armed && msg == PPSMC_MSG_DisallowGfxOff) ||
+ 	               (armed && gSmuClk && (msg == PPSMC_MSG_GetGfxclkFrequency || msg == PPSMC_MSG_GetFclkFrequency)) ||
+ 	               (armed && gGfxRange && (msg == PPSMC_MSG_GetEnabledSmuFeatures || msg == PPSMC_MSG_SetSoftMaxGfxClk)) ||
++	               (armed && (gSmuClk || gGfxOff) && msg == PPSMC_MSG_GetEnabledSmuFeatures) ||
++	               (armed && gGfxOff && msg == PPSMC_MSG_AllowGfxOff) ||
+ 	               (armed && msg == PPSMC_MSG_GfxDeviceDriverReset && checkKernelArgument("-rmbmode2"));
+ 	if ((stage == 2 || stage == 3) && !allowed) {
+ 		LOG("smu: stage %u, msg %#x not sent", stage, msg);
+@@ -86,6 +96,11 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ // changes, plus a min/max summary every 60 s. Read-only queries (0x17/0x18), same as patch 0035.
+ void smuClockWatch(void *, wait_result_t) {
+ 	uint32_t lastG = ~0u, lastF = ~0u, minG = ~0u, maxG = 0, minF = ~0u, maxF = 0;
++	uint32_t zeroG = 0, distinctG = 0;  // patch 0053: samples with GFXCLK 0 (GFX off), GFXCLK changes
++	uint32_t feat = 0;
++	LOG("smuclk watch: GetEnabledSmuFeatures resp %u mask %08x (GFX_DPM bit 19 %s, DS_GFXCLK bit 20 %s); GFXOFF %s",
++	    sendMsg(PPSMC_MSG_GetEnabledSmuFeatures, feat, 100), feat, feat & (1u << 19) ? "on" : "off",
++	    feat & (1u << 20) ? "on" : "off", gGfxOff ? "allowed 30 s after smu_hw_init (-rmbgfxoff)" : "disallowed (no -rmbgfxoff)");
+ 	for (uint32_t tick = 1;; tick++) {
+ 		IOSleep(2000);
+ 		if (gSmuWatchStop) {
+@@ -100,16 +115,36 @@ void smuClockWatch(void *, wait_result_t) {
+ 		}
+ 		if (g != lastG || f != lastF)
+ 			LOG("smuclk watch t+%us: GFXCLK %u MHz, FCLK %u MHz", tick * 2, g, f);
++		if (g != lastG && lastG != ~0u)
++			distinctG++;
++		if (!g)
++			zeroG++;
+ 		lastG = g, lastF = f;
+ 		if (g < minG) minG = g;
+ 		if (g > maxG) maxG = g;
+ 		if (f < minF) minF = f;
+ 		if (f > maxF) maxF = f;
+ 		if (tick % 30 == 0)
+-			LOG("smuclk watch t+%us summary: GFXCLK %u..%u MHz, FCLK %u..%u MHz", tick * 2, minG, maxG, minF, maxF);
++			LOG("smuclk watch t+%us summary: GFXCLK %u..%u MHz (%u changes, %u/%u samples at 0), FCLK %u..%u MHz, GFXOFF %s",
++			    tick * 2, minG, maxG, distinctG, zeroG, tick, minF, maxF, gGfxOffAllowed ? "allowed" : "disallowed");
+ 	}
+ }
+ 
++// Patch 0053 (-rmbgfxoff): let the PMFW power GFX off when it is idle, GfxOffDelayS after smu_hw_init
++// (Apple's init, the golden guard and WindowServer's first frames are done by then). The power handler
++// takes it back (smuWatchStop) before shutdown, restart and hibernate.
++void gfxOffEnable(void *, wait_result_t) {
++	IOSleep(GfxOffDelayS * 1000);
++	if (gSmuWatchStop) {
++		LOG("gfxoff: power event before the delay, AllowGfxOff not sent");
++		return;
++	}
++	uint32_t arg = 0;
++	uint32_t resp = sendMsg(PPSMC_MSG_AllowGfxOff, arg);
++	gGfxOffAllowed = resp == 1;
++	LOG("gfxoff: AllowGfxOff resp %u, GFX may power off when idle%s", resp, resp == 1 ? "" : " (NOT accepted)");
++}
++
+ uint8_t gContext[0x100];  // opaque handle handed back to TTL
+ uint32_t gPmfwResp, gPmfwVersion;  // what GetSmuVersion returned at this boot (stage 3 preflight)
+ 
+@@ -204,6 +239,12 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
+ 			thread_deallocate(t);
+ 		LOG("smuclk watch: started (every 2 s)");
+ 	}
++	if (gGfxOff && !smu0036Started) {
++		thread_t t;
++		if (kernel_thread_start(gfxOffEnable, nullptr, &t) == KERN_SUCCESS)
++			thread_deallocate(t);
++		LOG("gfxoff: AllowGfxOff in %u s (-rmbgfxoff)", GfxOffDelayS);
++	}
+ 	smu0036Started = true;
+ 	applyGcGolden();
+ 	startGoldenGuard();
+@@ -239,13 +280,24 @@ void smuClockLog(const char *why) {
+ 	LOG("smuclk %s: GFXCLK %u MHz (resp %u), FCLK %u MHz (resp %u)", why, g, rg, f, rf);
+ }
+ 
+-void smuWatchStop() { gSmuWatchStop = true; }  // patch 0036, called by powerHandler
++// Patch 0036, called by powerHandler at shutdown, restart and sleep entry. Patch 0053: GFX must be
++// powered for the shutdown steps (PSP teardown, engine halt) and the hibernate image, as Linux
++// disallows GFXOFF in suspend and fini.
++void smuWatchStop() {
++	gSmuWatchStop = true;
++	if (gGfxOffAllowed) {
++		gGfxOffAllowed = false;
++		uint32_t arg = 0;
++		LOG("gfxoff: power event, DisallowGfxOff resp %u", sendMsg(PPSMC_MSG_DisallowGfxOff, arg));
++	}
++}
+ 
+ void smuClockInit() {
+ 	gSmuClkWatch = checkKernelArgument("-rmbsmuclkwatch");  // patch 0036
+ 	gGfxRange = checkKernelArgument("-rmbgfxrange");        // patch 0036
++	gGfxOff = checkKernelArgument("-rmbgfxoff");            // patch 0053
+ 	gSmuClk = checkKernelArgument("-rmbsmuclk") || gSmuClkWatch;
+-	if ((gSmuClk || gGfxRange) && !gSmuLock) {
++	if ((gSmuClk || gGfxRange || gGfxOff) && !gSmuLock) {
+ 		gSmuLock = IOLockAlloc();
+ 		if (!gSmuLock)
+ 			LOG("smu: IOLockAlloc failed, mailbox runs without a lock");
+-- 
+2.50.1 (Apple Git-155)
+
