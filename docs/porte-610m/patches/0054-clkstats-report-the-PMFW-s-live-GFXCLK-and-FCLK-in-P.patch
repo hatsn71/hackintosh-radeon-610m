@@ -1,0 +1,163 @@
+From 6a54494b400ee2b1c07515bf4918f2ff15d358cf Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:29:52 +0700
+Subject: [PATCH] clkstats: report the PMFW's live GFXCLK and FCLK in
+ PerformanceStatistics
+
+"Core Clock(MHz)" and "Memory Clock(MHz)" in the accelerator's PerformanceStatistics (what Stats, iStat Menus and ioreg show) were always 0. AMDHardware::samplePMStatistics fills them from PowerPlay, which is stubbed here, and the fixed 2200 MHz the kext gives updateHWInfoClocks for Metal made the GPU look stuck at one clock. The -rmbsmuclkwatch log shows the clock does move (400 MHz most of the time, bursts to 1900 MHz).
+
+- samplePMStatistics (vtable slot 0x4e0, called by AMDAccelStatistics::writeInternalStats and the HW perf poll timer) is wrapped: after Apple's sample, +0x20580 gets GFXCLK * 100 and +0x20584 FCLK * 100 (10 kHz units, as Apple stores them).
+- smuLiveClocks sends the read-only GetGfxclkFrequency/GetFclkFrequency (0x17/0x18) at most once a second and returns the cached values in between; it stops after a power event, like the clock watch.
+- On by default in armed stage 3; -rmbnoclkstats turns it off. The stage 3 build marker says patch 0054.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/probe.cpp      | 22 ++++++++++++++++++++-
+ src/RembrandtGfx/rmb.hpp        |  1 +
+ src/RembrandtGfx/smu.cpp        | 35 +++++++++++++++++++++++++++++++--
+ 4 files changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 20fd33e..f8990b8 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0053, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0054, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 0a8af90..7810ddf 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -14,7 +14,7 @@ namespace {
+ 
+ mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnableAllocations,
+ 	orgSetReservedVRAMOffset, orgUpdateHWInfoClocks, orgShouldAllocScanoutDcc, orgSdmaReset, orgResetHardware, orgPageOnOff, orgDoStretch, orgDoClear, orgDoExpand,
+-	orgAccelSubmitCommands;
++	orgAccelSubmitCommands, orgSamplePMStatistics;
+ 
+ uint64_t q(uint64_t obj, uint32_t off) { return *reinterpret_cast<uint64_t *>(obj + off); }
+ 
+@@ -75,6 +75,25 @@ uint64_t wrapUpdateHWInfoClocks(uint64_t self, uint64_t b, uint64_t c, uint64_t
+ 	return r;
+ }
+ 
++// Patch 0054: AMDHardware::samplePMStatistics asks PowerPlay (stubbed) for the current clocks,
++// activity, temperature, power and fan, and on success stores them at +0x20580.. (clocks in 10 kHz
++// units: PowerPlay MHz * 100; publishPMStatistics divides by 100 for "Core Clock(MHz)" and "Memory
++// Clock(MHz)"). PowerPlay answers nothing here, so both stayed 0. After Apple's sample, put in what
++// the PMFW reports: GFXCLK as the core clock and FCLK as the memory clock (on this APU the memory
++// runs off the fabric clock). The other fields are left as Apple's sample left them.
++uint64_t wrapSamplePMStatistics(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	auto r = reinterpret_cast<Fn6>(orgSamplePMStatistics)(self, b, c, d, e, f);
++	uint32_t gfx, fclk;
++	if (smuLiveClocks(gfx, fclk)) {
++		static bool logged;
++		if (!logged)
++			logged = true, LOG("clkstats: PerformanceStatistics now report PMFW clocks (GFXCLK %u MHz, FCLK %u MHz)", gfx, fclk);
++		*reinterpret_cast<uint32_t *>(self + 0x20580) = gfx * 100;
++		*reinterpret_cast<uint32_t *>(self + 0x20584) = fclk * 100;
++	}
++	return r;
++}
++
+ // Channel restarts (e.g. a hung SDMA0_PAGE) reset the SDMA engine, which may put
+ // SDMA0_GB_ADDR_CONFIG back to its 0x444 reset value; re-sync it after every reset.
+ uint64_t wrapSdmaReset(uint64_t self, uint64_t ring, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+@@ -1196,6 +1215,7 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory17enableAllocationsEv", wrapEnableAllocations, orgEnableAllocations},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware21setReservedVRAMOffsetEyy", wrapSetReservedVRAMOffset, orgSetReservedVRAMOffset},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware18updateHWInfoClocksEv", wrapUpdateHWInfoClocks, orgUpdateHWInfoClocks},
++		{"__ZN26AMDRadeonX6000_AMDHardware18samplePMStatisticsEv", wrapSamplePMStatistics, orgSamplePMStatistics},  // patch 0054
+ 		{"__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj", wrapShouldAllocScanoutDcc, orgShouldAllocScanoutDcc},
+ 		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator9powerUpHWEv", wrap_AccelPowerUpHW, org_AccelPowerUpHW},
+ 		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware7powerUpEv", wrap_Navi23HwPowerUp, org_Navi23HwPowerUp},
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 05aca0c..86e3bf2 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -200,6 +200,7 @@ void shaderDump(const char *why);  // patch 0033: shader code at a hang, HDP flu
+ void waveDump(const char *why);
+ void smuClockLog(const char *why);  // patch 0035 (-rmbsmuclk): GFXCLK/FCLK from the PMFW
+ void smuClockInit();
++bool smuLiveClocks(uint32_t &gfx, uint32_t &fclk);  // patch 0054: PMFW GFXCLK/FCLK (MHz), cached 1 s
+ void smuWatchStop();  // patch 0036: stop the -rmbsmuclkwatch thread; 0053: take GFXOFF back (power handler)  // patch 0034: live wave state (PC, STATUS, counters) at a hang
+ extern bool gWaveDump;  // -rmbwavedump
+ void mmhubDump(const char *why);  // 0 when the context is disabled
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 1779e61..4e970e7 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -39,6 +39,7 @@ enum : uint32_t {
+ 	PPSMC_MSG_AllowGfxOff = 0x19,
+ };
+ bool gSmuClk, gSmuClkWatch, gGfxRange, gGfxOff;
++bool gClkStats;  // patch 0054: live GFXCLK/FCLK for PerformanceStatistics (default on, -rmbnoclkstats: off)
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
+ volatile bool gGfxOffAllowed;  // patch 0053: AllowGfxOff was sent and not taken back
+ constexpr uint32_t GfxOffDelayS = 30;  // patch 0053: after smu_hw_init, once the desktop has started
+@@ -62,7 +63,7 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	uint32_t stage = rmbStage();
+ 	bool armed = stage == 3 && rmbStage3Armed();
+ 	bool allowed = msg == PPSMC_MSG_GetSmuVersion || (armed && msg == PPSMC_MSG_DisallowGfxOff) ||
+-	               (armed && gSmuClk && (msg == PPSMC_MSG_GetGfxclkFrequency || msg == PPSMC_MSG_GetFclkFrequency)) ||
++	               (armed && (gSmuClk || gClkStats) && (msg == PPSMC_MSG_GetGfxclkFrequency || msg == PPSMC_MSG_GetFclkFrequency)) ||
+ 	               (armed && gGfxRange && (msg == PPSMC_MSG_GetEnabledSmuFeatures || msg == PPSMC_MSG_SetSoftMaxGfxClk)) ||
+ 	               (armed && (gSmuClk || gGfxOff) && msg == PPSMC_MSG_GetEnabledSmuFeatures) ||
+ 	               (armed && gGfxOff && msg == PPSMC_MSG_AllowGfxOff) ||
+@@ -283,6 +284,35 @@ void smuClockLog(const char *why) {
+ // Patch 0036, called by powerHandler at shutdown, restart and sleep entry. Patch 0053: GFX must be
+ // powered for the shutdown steps (PSP teardown, engine halt) and the hibernate image, as Linux
+ // disallows GFXOFF in suspend and fini.
++// Patch 0054: GFXCLK and FCLK in MHz as the PMFW reports them now, for the accelerator's
++// PerformanceStatistics ("Core Clock(MHz)", "Memory Clock(MHz)"). Read-only queries (0x17/0x18), at
++// most once a second; between queries the last values are returned. False when they cannot be read
++// (disabled, stage 3 not armed, past a power event, or the PMFW did not answer).
++bool smuLiveClocks(uint32_t &gfx, uint32_t &fclk) {
++	static uint32_t lastG, lastF;
++	static uint64_t lastAt;
++	static bool valid, failLogged;
++	if (!gClkStats || gSmuWatchStop || rmbStage() != 3 || !rmbStage3Armed())
++		return false;
++	uint64_t now, ns;
++	clock_get_uptime(&now);
++	absolutetime_to_nanoseconds(now - lastAt, &ns);
++	if (!valid || ns >= 1000000000ull) {
++		uint32_t g = 0, f = 0;
++		uint32_t rg = sendMsg(PPSMC_MSG_GetGfxclkFrequency, g, 100), rf = sendMsg(PPSMC_MSG_GetFclkFrequency, f, 100);
++		lastAt = now;
++		valid = rg == 1 && rf == 1;
++		if (!valid) {
++			if (!failLogged)
++				failLogged = true, LOG("clkstats: PMFW resp %u/%u, live clocks not reported", rg, rf);
++			return false;
++		}
++		lastG = g, lastF = f;
++	}
++	gfx = lastG, fclk = lastF;
++	return true;
++}
++
+ void smuWatchStop() {
+ 	gSmuWatchStop = true;
+ 	if (gGfxOffAllowed) {
+@@ -296,8 +326,9 @@ void smuClockInit() {
+ 	gSmuClkWatch = checkKernelArgument("-rmbsmuclkwatch");  // patch 0036
+ 	gGfxRange = checkKernelArgument("-rmbgfxrange");        // patch 0036
+ 	gGfxOff = checkKernelArgument("-rmbgfxoff");            // patch 0053
++	gClkStats = !checkKernelArgument("-rmbnoclkstats");     // patch 0054
+ 	gSmuClk = checkKernelArgument("-rmbsmuclk") || gSmuClkWatch;
+-	if ((gSmuClk || gGfxRange || gGfxOff) && !gSmuLock) {
++	if ((gSmuClk || gGfxRange || gGfxOff || gClkStats) && !gSmuLock) {
+ 		gSmuLock = IOLockAlloc();
+ 		if (!gSmuLock)
+ 			LOG("smu: IOLockAlloc failed, mailbox runs without a lock");
+-- 
+2.50.1 (Apple Git-155)
+

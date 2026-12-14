@@ -29,7 +29,7 @@ This project applies a **50-patch series** on top of **RembrandtGfx** (a [Lilu](
 | Metric | Measured Result |
 |---|---|
 | **3D & Compute** | **`324.2 GFLOPS`** (`metal-bench` FP32 compute shader), animated 3D *Sequoia* & *Macintosh* wallpapers, OpenGL 3D |
-| **GPU Clocks** | **`400–533 MHz`** idle → **`1900 MHz`** peak boost under load (`GFXCLK` via SMU `13.0.8`) |
+| **GPU Clocks** | **`400 MHz`** most of the time at the desktop (74% of a 23-min sample, `200–533 MHz` otherwise) → **`1900 MHz`** boost under load (`GFXCLK` via SMU `13.0.8`); shown live in `ioreg` / Stats / iStat Menus since `0054` |
 | **Compositor Efficiency** | `WindowServer` CPU dropped from **~49%** (software rendering) to **~3%** (Metal hardware composition), **`0`** GPU errors, **`0`** kernel panics |
 | **Interrupt Latency** | **`~1.8 ms`** Metal command round-trip (`IH` ring / `MSI`) |
 
@@ -83,6 +83,8 @@ python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 6
 | **Metal 3D Rendering** (animated *Macintosh* & *Sequoia* wallpapers, 3D/compute shaders) | ✅ | **`0035`** |
 | **SMU Dynamic Clock Boost** (`GFXCLK` scaling up to **1900 MHz** under load) | ✅ | `0036` |
 | **GPU-Composited Internal Display** (`AGDC`, `OTG0` timings, `HUBP0` linear page-flip; `WindowServer` ~3% CPU) | ✅ | **`0037–0041`** |
+| Live GPU clocks in `PerformanceStatistics` (`Core Clock(MHz)`, `Memory Clock(MHz)` for `ioreg`, Stats, iStat Menus) | ✅ | `0054` |
+| GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware, off by default) | ❌ | `0053` |
 
 ---
 
