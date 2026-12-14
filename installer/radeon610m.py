@@ -40,7 +40,9 @@ def gpu_properties(rom):
         "ATY,bin_image": rom,
         "CFG_NO_BOOT_PWDN": bytes.fromhex("0100000000000000"),
         "CFG_USE_AGDC": bytes(8),
-        "model": "AMD Radeon RX 6600",
+        # Only what System Information shows; nothing reads it. The device-id above is what
+        # Apple's driver matches (Navi 23).
+        "model": "AMD Radeon 610M",
     }
 
 KEXT_ENTRY = {

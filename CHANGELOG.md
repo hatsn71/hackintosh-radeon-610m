@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### System Information names the GPU "AMD Radeon 610M" (2026-12-14)
+
+- The installer's `config` step writes the GPU `model` as `AMD Radeon 610M` instead of `AMD Radeon RX 6600`. `model` is only the name System Information shows; nothing reads it. The `device-id` spoof (`0x73ff`, Navi 23) that Apple's driver matches is unchanged. Rerunning the installer renames the GPU on an existing install too.
+- Verified on the Lenovo V14 G4 AMN (Tahoe 26.7.3): System Information shows `Chipset Model: AMD Radeon 610M`, `Device ID: 0x73ff`, `Metal: Supported`.
+
 ### GPU clock shown live, and GPU power-off at idle tried (2026-12-14)
 
 The 610M looked stuck at one clock. It isn't: with `-rmbsmuclkwatch`, 23 minutes of desktop use on the Lenovo V14 G4 AMN (Tahoe 26.7.3) logged `GFXCLK` at 400 MHz 74% of the time, 533 MHz 13%, 200 MHz 1%, and short bursts up to 1900 MHz (about 10%). The PMFW already runs GFX DPM on its own (feature mask `f9fffdff`: `GFX_DPM` and `DS_GFXCLK` on). What looked stuck was the reporting: the kext gives Metal a fixed 2200 MHz in `updateHWInfoClocks`, and `Core Clock(MHz)` in `PerformanceStatistics` was always 0.
