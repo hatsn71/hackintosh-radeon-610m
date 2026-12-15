@@ -1,0 +1,261 @@
+From 996caa17bbc85ab9db94695e0371f4826a736870 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Tue, 15 Dec 2026 23:58:43 +0700
+Subject: [PATCH] VCN decode diagnostics: registers, HWLibs buffers, ring
+ sampler, IV totals (0065)
+
+Measurement only, with -rmbvcndecode. Step 5 with 0064 decoded 120 frames
+with fences and traps from VCN and no VM fault, but every frame was zero.
+
+At "after vcn_start_queue" and "before vcn_stop_queue" (vcnVmProbe):
+- 62 VCN registers read directly on base 0x7e00 (offsets from Linux
+  vcn_3_0_0_offset.h): status, power, clock gating, LMI, interrupts, decode
+  and encode ring pointers, ring/IB BARs and VMIDs, VCPU cache windows.
+- The first 8 _internal_cgs_alloc_memory buffers (GPU address, CPU pointer,
+  size kept): non-zero dword count and the first 24-32 dwords (fw_shared is
+  #3).
+- IV totals: every VCN IV counted by src id, the last one kept; VMC faults
+  counted.
+Between the two, a thread samples the decode ring pointers, UVD_STATUS, the
+encode ring pointers and POWER_STATUS every 10 ms for up to 3 s and logs
+each change (at most 60 lines per queue).
+
+Kext label 0065.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/kern_start.cpp |  19 ++++-
+ src/RembrandtGfx/rmb.hpp        |   1 +
+ src/RembrandtGfx/vcn.cpp        | 120 ++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/vmwatch.cpp    |   1 +
+ 4 files changed, 140 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 13f37ae..f4f1d7d 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -634,6 +634,8 @@ volatile uint32_t gIhClient[32], gIhDceSrc[256];
+ constexpr uint32_t IvKeep = 12;
+ uint32_t gIvVmc[IvKeep][8], gIvVcn[IvKeep][8];
+ volatile uint32_t gIvVmcN, gIvVcnN;
++// Patch 0065: every VCN IV counted by src id, the last one kept; VM faults (VMC) counted.
++volatile uint32_t gIvVcnSrc[256], gIvVmcTotal, gIvVcnLast[8];
+ // Patch 0063. SOC15 IV: dw0 client[7:0] src[15:8] ring[23:16] vmid[27:24]; dw3 pasid[15:0];
+ // dw4..7 src_data[0..3]. VM fault page address as Linux gmc_v10_0_process_interrupt:
+ // src_data[0] << 12 | (src_data[1] & 0xf) << 44.
+@@ -651,6 +653,14 @@ void ivCaptureDump(const char *why) {
+ 	}
+ 	if (!gIvVmcN && !gIvVcnN)
+ 		LOG("iv: %s: no VMC or VCN entries seen", why);
++	char buf[300];
++	int o = 0;
++	for (uint32_t s = 0; s < 256 && o < (int)sizeof(buf) - 20; s++)
++		if (gIvVcnSrc[s])
++			o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " src %#x: %u", s, gIvVcnSrc[s]);
++	buf[o] = 0;
++	LOG("iv: %s: totals: VMC %u, VCN%s; last VCN | %08x %08x %08x %08x %08x %08x %08x %08x", why, gIvVmcTotal, o ? buf : " none",
++	    gIvVcnLast[0], gIvVcnLast[1], gIvVcnLast[2], gIvVcnLast[3], gIvVcnLast[4], gIvVcnLast[5], gIvVcnLast[6], gIvVcnLast[7]);
+ }
+ namespace {
+ 
+@@ -672,6 +682,13 @@ void ihFlush(uint8_t *ring, uint32_t from, uint32_t to) {
+ 		// Patch 0063: keep raw IVs of the MM hub's VM faults (VMC, client 0x12) and VCN (UVD, 0x10) for
+ 		// ivCaptureDump; printing here, in the interrupt path, is avoided.
+ 		uint32_t cl = dw0 & 0xff;
++		if (cl == 0x12)
++			gIvVmcTotal++;
++		if (cl == 0x10) {
++			gIvVcnSrc[(dw0 >> 8) & 0xff]++;
++			for (int k = 0; k < 4; k++)
++				gIvVcnLast[2 * k] = static_cast<uint32_t>(e[k]), gIvVcnLast[2 * k + 1] = static_cast<uint32_t>(e[k] >> 32);
++		}
+ 		if ((cl == 0x12 && gIvVmcN < IvKeep) || (cl == 0x10 && gIvVcnN < IvKeep)) {
+ 			auto &slot = cl == 0x12 ? gIvVmc[gIvVmcN++] : gIvVcn[gIvVcnN++];
+ 			for (int k = 0; k < 4; k++)
+@@ -1355,7 +1372,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0064, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0065, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index ce72233..1db84d7 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -197,6 +197,7 @@ bool vcnDecodeWanted();
+ bool vcnDecodeReady(char *why, size_t size);
+ bool vcnHung();
+ bool mmCtx0MayWrite(uint32_t reg);
++void vcnDiag(const char *why);  // 0065: VCN registers, HWLibs buffers, ring sampler (-rmbvcndecode)
+ void ivCaptureDump(const char *why);  // 0063: raw IVs of MM hub VM faults (client 0x12) and VCN (0x10)  // 0061 (-rmbmmctx0): MM ctx0 and invalidate engine 17 only
+ // Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
+ // moved to MMHUB 2.3 offsets for VM contexts 1-15 and the invalidate engines.
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index aba1683..6c85371 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -22,6 +22,7 @@
+ #include "fw.hpp"
+ #include <libkern/libkern.h>
+ #include <IOKit/IOLib.h>
++#include <kern/clock.h>
+ 
+ namespace {
+ 
+@@ -201,9 +202,18 @@ VCN_WRAP_PROBE(vcn_stop_queue, 4, true, false, (void)0)
+ // the UVD_LMI_VCPU_CACHE*_64BIT_BAR writes among them (Linux WREG32_SOC15_DPG_MODE).
+ mach_vm_address_t orgCgsAlloc, orgCgsSram;
+ uint32_t gAllocLogged, gSramLogged;
++// Patch 0065: the first allocations kept (GPU address, CPU pointer, size) for vcnDiag's dumps.
++constexpr uint32_t AllocKeep = 8;
++struct VcnAlloc {
++	uint64_t gpu, cpu, size;
++	uint32_t type;
++} gAlloc[AllocKeep];
+ uint64_t wrapCgsAlloc(uint64_t cgs, uint64_t size, uint64_t align, uint64_t type, uint64_t out0, uint64_t out1, uint64_t flags) {
+ 	using Fn7 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+ 	auto r = reinterpret_cast<Fn7>(orgCgsAlloc)(cgs, size, align, type, out0, out1, flags);
++	if (gAllocLogged < AllocKeep)
++		gAlloc[gAllocLogged] = {out0 ? *reinterpret_cast<uint64_t *>(out0) : 0, out1 ? *reinterpret_cast<uint64_t *>(out1) : 0, size,
++		                        static_cast<uint32_t>(type)};
+ 	if (gAllocLogged < 40) {
+ 		gAllocLogged++;
+ 		LOG("vcnmem: cgs_alloc #%u size %#llx align %#x type %u flags %#x -> ret %llx out0 %llx out1 %llx", gAllocLogged, size,
+@@ -350,8 +360,118 @@ void vcnGuardArm(const char *who) {
+ 		LOG("vcnguard: thread NOT started");
+ }
+ 
++// Patch 0065 (-rmbvcndecode), measurement only: why decode completes with empty frames (step 5 with
++// 0064: fences and traps arrive, no VM fault, output never written). At "after vcn_start_queue" and
++// "before vcn_stop_queue": VCN registers (direct reads, offsets from Linux vcn_3_0_0_offset.h on base
++// 0x7e00; a gated register reads 0xdeadbeef), the HWLibs buffers (fw_shared and the others), and VCN
++// interrupt counts. Between the two, a thread samples the decode ring pointers and status every 10 ms
++// and logs each change (at most 60 lines per queue).
++struct VcnReg {
++	const char *name;
++	uint16_t off;
++};
++const VcnReg VcnRegs[] {
++	{"STATUS", 0x80},           {"POWER_STATUS", 0x4},       {"PGFSM_STATUS", 0x1},     {"CGC_STATUS", 0x89},
++	{"SUVD_CGC_STATUS", 0x8d},  {"DPG_PAUSE", 0x14},         {"VCPU_CNTL", 0x156},      {"SOFT_RESET", 0x84},
++	{"LMI_CTRL", 0x4a8},        {"LMI_CTRL2", 0x4a6},        {"LMI_STATUS", 0x4a9},     {"LMI_ARB_CTRL2", 0x49a},
++	{"MASTINT_EN", 0xa1},       {"SYS_INT_EN", 0xa2},        {"SYS_INT_STATUS", 0xa3},  {"VCPU_INT_EN", 0x95},
++	{"VCPU_INT_STATUS", 0x96},  {"GPCOM_CMD", 0x8f},         {"GPCOM_DATA0", 0x90},     {"GPCOM_DATA1", 0x91},
++	{"SCRATCH2", 0x16},         {"SCRATCH9", 0x1d},          {"CONTEXT_ID", 0xa7},      {"CONTEXT_ID2", 0xa8},
++	{"RBC_RB_CNTL", 0x2de},     {"RBC_RB_RPTR", 0x2e0},      {"RBC_RB_WPTR", 0x2e1},    {"RBC_RB_RPTR_ADDR", 0x2df},
++	{"RBC_IB_SIZE", 0x2dc},     {"RBC_WPTR_POLL", 0x2e8},    {"ENGINE_CNTL", 0x2ed},    {"MP_SWAP_CNTL", 0x2c4},
++	{"RB_BAR_LO", 0x432},       {"RB_BAR_HI", 0x433},        {"IB_BAR_LO", 0x434},      {"IB_BAR_HI", 0x435},
++	{"RB_VMID", 0x4b0},         {"IB_VMID", 0x4b1},          {"CACHE_VMID", 0x4a5},     {"CACHE_VMIDS_MULTI", 0x49f},
++	{"NC_VMIDS_MULTI", 0x4a0},  {"CACHE_BAR_LO", 0x43c},     {"CACHE_BAR_HI", 0x43d},   {"CACHE1_BAR_LO", 0x468},
++	{"CACHE1_BAR_HI", 0x469},   {"CACHE2_BAR_LO", 0x46c},    {"CACHE2_BAR_HI", 0x46d},  {"NC0_BAR_LO", 0x438},
++	{"NC0_BAR_HI", 0x439},      {"CACHE_OFF0", 0x140},       {"CACHE_OFF1", 0x142},     {"CACHE_SIZE1", 0x143},
++	{"CACHE_OFF2", 0x144},      {"CACHE_SIZE2", 0x145},      {"NONCACHE_OFF0", 0x152},  {"NONCACHE_SIZE0", 0x153},
++	{"GFX10_ADDR_CONFIG", 0x4a},{"RB_BASE_LO", 0xaa},        {"RB_BASE_HI", 0xab},      {"RB_SIZE", 0xac},
++	{"RB_RPTR", 0xad},          {"RB_WPTR", 0xae},           {"RB_RPTR2", 0xb2},        {"RB_WPTR2", 0xb3},
++};
++
++void dumpWords(const char *why, const char *what, uint64_t cpu, uint64_t size, uint32_t maxWords) {
++	if (!kernelPtr(cpu) || !size) {
++		LOG("vcndiag: %s: %s: no CPU pointer", why, what);
++		return;
++	}
++	auto w = reinterpret_cast<volatile uint32_t *>(cpu);
++	uint32_t words = static_cast<uint32_t>(size / 4), nz = 0;
++	for (uint32_t i = 0; i < words; i++)
++		nz += w[i] != 0;
++	uint32_t show = words < maxWords ? words : maxWords;
++	char buf[420];
++	int o = snprintf(buf, sizeof(buf), "vcndiag: %s: %s (%u dwords, %u non-zero):", why, what, words, nz);
++	for (uint32_t i = 0; i < show; i++) {
++		if (o > (int)sizeof(buf) - 12) {
++			LOG("%s", buf);
++			o = snprintf(buf, sizeof(buf), "vcndiag: %s: %s +%#x:", why, what, i * 4);
++		}
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " %x", w[i]);
++	}
++	LOG("%s", buf);
++}
++
++volatile bool gDiagRun;
++volatile uint32_t gDiagGen;
++void vcnSampler(void *arg, wait_result_t) {
++	uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)), lines = 0;
++	uint32_t last[6] {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
++	const uint16_t offs[6] {0x2e0, 0x2e1, 0x80, 0xad, 0xae, 0x4};
++	uint64_t t0;
++	clock_get_uptime(&t0);
++	for (uint32_t k = 0; k < 300 && gDiagRun && gDiagGen == gen; k++) {  // at most 3 s
++		uint32_t v[6];
++		bool changed = false;
++		for (int j = 0; j < 6; j++) {
++			v[j] = mmioRead(VcnBase1 + offs[j]);
++			changed |= v[j] != last[j];
++			last[j] = v[j];
++		}
++		if (changed && lines++ < 60) {
++			uint64_t now, ns;
++			clock_get_uptime(&now);
++			absolutetime_to_nanoseconds(now - t0, &ns);
++			LOG("vcndiag: +%llu ms: RBC_RB rptr %x wptr %x, STATUS %x, enc RB rptr %x wptr %x, POWER_STATUS %x", ns / 1000000, v[0], v[1],
++			    v[2], v[3], v[4], v[5]);
++		}
++		IOSleep(10);
++	}
++}
++
++void vcnDiagImpl(const char *why) {
++	char buf[460];
++	int o = 0, line = 0;
++	for (auto &r : VcnRegs) {
++		if (o > (int)sizeof(buf) - 40) {
++			LOG("vcndiag: %s: regs %u:%s", why, line++, buf);
++			o = 0;
++		}
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " %s %x", r.name, mmioRead(VcnBase1 + r.off));
++	}
++	if (o)
++		LOG("vcndiag: %s: regs %u:%s", why, line, buf);
++	for (uint32_t i = 0; i < AllocKeep && i < gAllocLogged; i++) {
++		auto &a = gAlloc[i];
++		char what[64];
++		snprintf(what, sizeof(what), "alloc #%u size %llx type %u gpu %llx", i + 1, a.size, a.type, a.gpu);
++		dumpWords(why, what, a.cpu, a.size, i == 2 ? 24 : 32);
++	}
++	if (!strncmp(why, "after", 5)) {
++		gDiagRun = true;
++		thread_t t;
++		if (kernel_thread_start(vcnSampler, reinterpret_cast<void *>(static_cast<uintptr_t>(++gDiagGen)), &t) == KERN_SUCCESS)
++			thread_deallocate(t);
++	} else
++		gDiagRun = false;
++}
++
+ }  // namespace
+ 
++void vcnDiag(const char *why) {
++	if (gVcnDecode)
++		vcnDiagImpl(why);
++}
++
+ bool vcnFwEnabled() { return gVcnFw; }
+ bool vcnDecodeWanted() { return gVcnDecode; }
+ bool vcnHung() { return gVcnHung; }
+diff --git a/src/RembrandtGfx/vmwatch.cpp b/src/RembrandtGfx/vmwatch.cpp
+index 30355eb..b3a1be9 100644
+--- a/src/RembrandtGfx/vmwatch.cpp
++++ b/src/RembrandtGfx/vmwatch.cpp
+@@ -614,6 +614,7 @@ void vcnVmProbe(const char *why) {
+ 	buf[n] = 0;
+ 	LOG("vcnvm: %s: GC contexts%s; GC fault status %x addr %x_%x", why, n ? buf : " none", gc(FaultStatus), gc(FaultHi), gc(FaultLo));
+ 	ivCaptureDump(why);
++	vcnDiag(why);
+ 	mmhubDump(why);
+ 	constexpr uint32_t Mm = 0x1A000;
+ 	n = 0;
+-- 
+2.50.1 (Apple Git-155)
+

@@ -4,6 +4,162 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardware video decode works on the 610M (2026-12-16, step 6, kext `0069`)
+
+- With `-rmbmmhubcfg` (patch `0069`) on top of step 5, VideoToolbox decoded the H.264 and HEVC 1280x720 test clips **on VCN with every frame correct** (`tools/vt-decode-test.swift`: 120 of 120 frames, 0 differ, 0 errors). No MM hub VM fault and no GPU restart. The missing piece was the MM hub's hub-wide TLB/L2/fault setup, which HWLibs writes at MMHUB 2.1 offsets.
+- Still experimental: one boot so far; real players, long playback, sleep/wake, encode and 4K are untested. On the `MacBookPro16,2` SMBIOS apps use the AMD decoder only with `defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES`.
+- `installer/vcn-test.sh enable --step 6`.
+- On the test laptop `gvaForceAMDKE` is now left on for daily use (2026-12-16); undo with `defaults delete com.apple.AppleGVA gvaForceAMDKE`.
+
+### VCN: MM hub TLB/L2 setup and GART PTEs logged (2026-12-16)
+
+- Linux's DPG start (`vcn_v3_0_start_dpg_mode`) does not wait for the VCN firmware, and in `0067`'s hang run `UVD_STATUS` already read `0x26` 10 ms after the queue started, so a firmware wait would not explain it.
+- Patch `0068` (kext label `0068`), **measurement only**:
+  - `mmhub:` logs the MM hub's TLB and L2 setup (`MMMC_VM_MX_L1_TLB_CNTL`, `MMVM_L2_CNTL`..`CNTL5`, fault controls; MMHUB 2.3 offsets) next to the GC hub's. HWLibs programs the MM hub as MMHUB 2.1 on other offsets, so its hub-wide writes never reached MMHUB 2.3; the AGP aperture was found off that way.
+  - `vcndiag:` logs the GART PTEs of HWLibs' system buffers and of the decode channel's fence (Linux sets `VALID|SYSTEM|SNOOPED` for cached system pages).
+  - Both are logged once at boot ("mmhub23 +60 s"); no decode is needed.
+- **Boot result:** the GART PTEs of HWLibs' VCN buffers are `VALID|SYSTEM|SNOOPED`, MTYPE UC, so snooping is fine there. The MM hub's hub-wide setup is still the power-on one, unlike the GC hub's: `MX_L1_TLB_CNTL` 1d19 vs 1d59 (no `ENABLE_ADVANCED_DRIVER_MODEL`), `L2_CNTL` c0601 vs c0603 (no fragment processing), `L2_CNTL3` BIGK fragment size 0 vs 4, and retry-fault interrupts on for every client (`PF_CNTL` 3ffffffc / `PF_CNTL2` a0000 vs 1ffc / 0).
+- Patch `0069` (kext label `0069`), **experimental**, `-rmbmmhubcfg`: once, before the first VCN queue starts, those five MM registers get the GC hub's values, then all L1 TLBs, the L2 cache and vmid 0 are invalidated. `installer/vcn-test.sh enable --step 6` = step 5 + `-rmbmmhubcfg`.
+- Installed with step 6 on; see the entry above for the result.
+
+### VCN diag: the freeze and panic were the diag's own buffer read (2026-12-16)
+
+- `0066` booted cleanly: `disklog: Data volume mounted at 5567 ms`, which is when the earlier boot panicked in `namei`, so the race is confirmed and avoided.
+- The decode test on `0066` **panicked in `vcnDiag`**: a read one byte past a 256-byte kalloc element (GZAlloc, out-of-bounds). `_internal_cgs_alloc_memory`'s second output is a pointer to a small object, not a CPU mapping of the buffer, and the diag read the buffer's size from it. `0065`'s freeze was most likely the same.
+- Patch `0067` (kext label `0067`): no buffer dumps. `vcndiag` keeps Apple's register set, the ring sampler and the interrupt totals.
+- **Run on the hardware:** VCN hung on the first decode, and the `0064` guard held: one GPU restart, then the CPU completed the leftover jobs; no freeze. The VCPU never fetched a command (decode ring read pointer 0, write pointer `0x80`) and touched small vmid-0 addresses. Details in `docs/vcn/RESEARCH.md`.
+
+### Boot panic in disklog fixed; VCN diag made safe (2026-12-16)
+
+- **First decode with `0065` froze the machine** within 0.5 s (the log ends as the test starts, before any `vcn_start_queue` line reached the disk). The likely cause is `0065` itself: it read 62 VCN registers directly, some in DPG-gated blocks, and VRAM buffers through the BAR.
+- **The boot after the forced restart panicked at 5.5 s** in `diskLogThread` → `vnode_open` → `namei` ("Taking non-sleepable RW lock with preemption enabled"), the panic of 2026-10-30 the 5 s wait was meant to avoid.
+- Patch `0066` (kext label `0066`):
+  - disklog opens its file only once `/System/Volumes/Data` is in the mount list (`vfs_iterate`, no path lookup) and 2 s have passed; after 40 s it opens anyway. Log: `disklog: Data volume mounted at N ms`.
+  - `vcndiag` reads only the VCN registers Apple's own VCN hang report reads, and dumps only system (GART) buffers.
+- **Not yet booted on the hardware.**
+
+### Hardware video: decode diagnostics (2026-12-15)
+
+- Patch `0065` (kext label `0065`), **measurement only**, with `-rmbvcndecode`. Step 5 with `0064` decoded every frame as zero while VCN fenced its jobs without a fault. At `after vcn_start_queue` and `before vcn_stop_queue` the kext now logs (`vcndiag:`):
+  - 62 VCN registers (Linux `vcn_3_0_0_offset.h` offsets on base `0x7e00`): status, power and clock gating, LMI, interrupts, decode and encode ring pointers, ring/IB address and VMID, VCPU cache windows.
+  - The first 8 HWLibs CGS buffers (`fw_shared` is #3): non-zero dword count and their first dwords.
+  - VCN interrupts counted by source and the last one, and the number of MM hub VM faults.
+  - Between the two, the decode ring pointers and status sampled every 10 ms (each change logged).
+- **Not yet booted on the hardware.**
+
+### Hardware video: VCN hang guard (2026-12-15)
+
+- Patch `0064` (kext label `0064`), with `-rmbvcndecode`. After step 5's freeze: Apple's GPU restart stops the VCN queue, never starts it again, and replays the hung job into it (`AMDAccelChannel::resetHardwareAndReplay`), so its fence never lands and the restart repeats until the machine freezes.
+  - The VCN channels are learned from `AMDVCN2DecChannel` / `AMDVCN3UnifiedChannel::commitIndirectCommandBuffer` (log `vcnguard: channel #n`).
+  - Once `vcn_notify_tdr` or `AMDVCN3HWEngine::dumpEngineHangState` reports a hang, a thread writes each VCN channel's last submitted HW timestamp into its fence memory every 100 ms, as VCN's fence packet would. Apple's own polling then sees the jobs done. A VCN hang should cost one GPU restart.
+  - `-rmbvcnnoguard` turns it off.
+- `installer/vcn-test.sh`: steps 3 to 5 now need kext `0064`.
+- Step 5 run again with `0064`: no hang this time, so the guard did not have to act. Its channel bookkeeping read sane values. VCN completed its jobs (fence and trap interrupts, no VM fault), but every decoded frame is all zero. Details in `docs/vcn/RESEARCH.md`.
+- `tools/vt-decode-test.swift`: `VTPGM=path` writes frame 30's luma plane as a PGM picture and prints simple statistics.
+
+### Hardware video: the VCPU windows the PSP fills point at physical memory (2026-12-15)
+
+- Results of patch `0062` on the hardware:
+  - HWLibs' own VCN buffers are all mapped. Its DPG SRAM leaves the firmware and stack windows (`UVD_LMI_VCPU_CACHE_64BIT_BAR`, `CACHE1`) at 0 for the PSP to fill, as Linux does in indirect mode. The context window (VRAM) and `fw_shared` (GART) are correct.
+  - The faulting `0x4_0001_0000` / `0x4_0003_0000` come from the PSP. It got the TMR as a physical address (`SETUP_TMR`, `virt_phy_addr = 1`, as Linux for PSP 13.0.8). On an APU, Linux reaches such addresses through the MM hub's AGP aperture, which is off here.
+  - The disklog tail fix did not trigger: the log was under 32 MB.
+- Patch `0063` (kext label `0063`):
+  - Raw IVs of MM hub VM faults (client `0x12`) and VCN (`0x10`) are logged with `-rmbvcndecode`.
+  - **`-rmbvcnagp`** turns on the MM hub's AGP aperture over the VRAM carve-out's physical range (identity, Linux-style), once, before the first VCN queue starts.
+  - `installer/vcn-test.sh enable --step 5`.
+- **Step 5 run on the hardware:** the VCPU stack/context faults are gone and VCN powers up, but the first decode job hangs. Apple's GPU restart replays the job, so it hung again every ~7 s until the machine froze. One write fault is left (MC `0xf1e000`, vmid 0). Steps 3 to 5 are not safe for everyday use; the test is back on step 2. Details in `docs/vcn/RESEARCH.md`, step 5 results.
+- The freeze at 21:22 the same day (on step 3) was not the GPU: `Kernel-2026-12-15-212249.panic` is a NULL dereference in `AirportMtkBtPatcher` (Bluetooth, in `bluetoothd`).
+
+### Tracing the VCN buffer address; kernel log keeps its tail past 32 MB (2026-12-15)
+
+- Patch `0062` (kext label `0062`), **measurement only**, with `-rmbvcndecode`. It logs the first 40 calls of HWLibs' internal CGS allocator `_internal_cgs_alloc_memory` (size, alignment, type, flags, both outputs) and dumps the DPG indirect SRAM given to `_internal_cgs_submit_sram` (register and value pairs, first 2 submits). The aim is to find which allocation the VCPU's unmapped stack and context address `0x4_0001_0000` comes from, and how the `UVD_LMI_VCPU_CACHE*_64BIT_BAR` writes are made.
+- disklog: a log file over 32 MB at open is cut to its last 8 MB, no longer emptied. A frozen boot's log was lost that way on 2026-12-15.
+- **Not yet booted on the hardware.**
+
+### Hardware video, step 3 run and step 4 (`0061`): decode reaches VCN, frames still empty (2026-12-15)
+
+- **Step 3 on the hardware** (kext `0060`): the gate gave video back at +1 s, and VideoToolbox reports hardware H.264 and HEVC decode. AppleGVA then refused the AMD renderer on the `MacBookPro16,2` SMBIOS; outside Mac Pro and iMac Pro board-ids it only uses an Intel renderer. With the user preference `defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES`, decode reached VCN: 366 `VCN0Dec` commands, VCN in DPG mode, no hang. The frames came back empty, with MM hub VM faults on the VCPU's stack and context windows (`0x400010000`, `0x400030000`, vmid 0) and writes at `0xfffffffff000` (vmid 15). Details in `docs/vcn/RESEARCH.md`, step 3 results.
+- Patch `0061` (kext label `0061`): `vcnVmProbe` logs the GC and MM VM contexts around `vcn_start_queue` / `vcn_stop_queue`, and which VMID maps the faulting addresses. With `-rmbmmctx0`, MM hub context 0 is copied from the GC hub's before a VCN queue starts, but only when GC context 0 maps the stack window and MM context 0 does not.
+- `installer/vcn-test.sh enable --step 4` adds `-rmbmmctx0`.
+- New `tools/vt-decode-test.swift`: `check`, `gen` (H.264/HEVC test clips), and `decode`, which can require the hardware decoder and compares every frame with the picture that was drawn.
+- **Step 4 run on the hardware:** frames still empty. GC and MM context 0 are both GART-only, so `-rmbmmctx0` copied nothing. The VCPU stack and context windows (`0x400010000`, `0x400030000`) are mapped in no VMID. Apple does program the decode process VM on the MM hub (context 2, the same table as GC vmid 6), which confirms `0056`. Next step: trace where HWLibs gets the VCN buffer address (`docs/vcn/RESEARCH.md`, step 4 results).
+
+### Hardware video, step 3: video back to VideoToolbox behind `-rmbvcndecode` (2026-12-15)
+
+- Patch `0060` (kext label `0060`, log `vcndecode:`), **experimental, off by default**. `noVideoEngine` still hides the 8 video properties when the accelerator appears, and now keeps a copy. With `-rmbvcndecode` it gives them back once the boot shows every piece steps 1 and 2 proved: VCN firmware served, `vcn_hw_init` 0, `PowerUpVcn` accepted, and the MM hub table on MMHUB 2.3. If that is not the case after 120 s, video stays hidden.
+- HWLibs `_vcn_notify_tdr` and `AMDVCN3HWEngine::dumpEngineHangState` are watched. Either one hides video again for the rest of the boot.
+- `vcn_create_queue`, `vcn_start_queue` and `vcn_stop_queue` are logged with the VCN power and status registers.
+- Only one `noVideoEngine` thread runs (two call sites start it).
+- `installer/vcn-test.sh enable --step 3` sets all three boot-args and needs kext `0060`. `disable` also removes `-rmbvcndecode`.
+- All symbols were checked on Tahoe 26.7.3 (`check-binaries.py --source`). The one failure there is patch `0051`'s `AppleBacklightParameterHandler` symbol, which lives in AppleBacklightExpert; that kext is not scanned in this mode, and brightness works on the hardware. **Not yet run on hardware**; see `docs/vcn/RESEARCH.md` section 12.
+
+### Kernel log writer: fewer wakeups and NVMe flushes (2026-12-15)
+
+On the Lenovo V14 G4 AMN at idle, `kernel_task` had about 300 idle wakeups a second. About 100 of those came from the disklog writer polling every 10 ms. The writer also issued `fsync` and `F_FULLFSYNC` every 0.5 s, which is 2 full NVMe cache flushes a second, for about 214 KB a minute that was 97% Wi-Fi and TCP lines.
+
+- Patch `0059`: the writer waits on an event (`diskLogSync`/`diskLogSleep` wake it at once) with a 250 ms deadline, so `system_inshutdown` is still seen within 250 ms and the file is closed before the Data volume unmounts.
+- It flushes every 0.5 s for 10 min after boot and 2 min after a wake, where hangs have happened, and every 5 s otherwise. Every flush still uses `F_FULLFSYNC`.
+- `-rmbdisklogfast` keeps 0.5 s, and `-rmbnodisklog` still turns the log off.
+- The heartbeat line is now `disklog: alive <uptime> s`.
+- **Verified on the hardware** (kext `0060`): `kernel_task` idle wakeups dropped from about 300 a second to 212–220 a second at idle, measured over 10 s windows. The heartbeat came every 10 s, and the log kept every line.
+
+### Refresh rate measured to the mHz, vblank tick locked to the panel (2026-12-15)
+
+The internal panel scans at 60 Hz (2250×1132 total, 152.82 MHz in the earlier boots), yet on the boot of 2026-12-15 on the Lenovo V14 G4 AMN macOS ran it at **61.87 Hz**: `CVDisplayLink` reported that nominal rate and fired 61.9 times a second.
+
+- **Measurement:** `gopfb` counted OTG0 frames over `IOSleep(500)` and doubled the count, so it could only give even numbers. The same boot logged 60 Hz in one sample and 62 Hz in the next, and the 62 was published as `refreshRate` and in the AGDC timing (pixel clock 157.9 MHz). Two earlier boots happened to measure 60.
+- **Tick:** the `'vbl '`/`'fstr'` interrupts WindowServer paces from came from a free-running `IOSleep(1000 / hz)`, which is `IOSleep(16)` at 60 Hz: about 61.7 Hz, never in phase with the scan. So even the boots that measured 60 Hz drew about 2 frames a second that the panel never showed.
+- **Patch `0058`, refresh:** the rate is measured in mHz from `OTG_STATUS_POSITION` (`OTG_VERT_COUNT`, bits 14:0, read about every 2 ms for 500 ms) and published as is (`refreshRate` in 16.16, AGDC pixel clock = total × rate). If the scan position is unusable, the frame counter is timed over 1 s instead.
+- **Patch `0058`, tick:** the tick thread sleeps to an absolute deadline at OTG0's vblank start (line 1126 of 1132), computed from the scan position, and fires once per real frame. A wake up to half a frame late still fires for that frame. A missed tick fires late, once, without holding back the next one. With OTG0 off, a drift-free timer runs at the measured rate. If 120 ticks take more than 1.25× their period, the timer also takes over for the rest of the boot. `-rmbvbltimer` keeps the old tick.
+- Checked in a userspace model of the same loop: 36,003 ticks for 36,003 frames over 10 simulated minutes with sleeps up to 1.5 ms late, and never 2 ticks in one frame. With 12 ms stalls on 1% of the sleeps, 1 frame lost.
+- New `tools/displaylink-rate.swift`: nominal rate and display-link callback spacing. Before `0058`: 61.872 Hz, 61.9 callbacks/s, median 16.16 ms.
+- **First boot (82X5, Tahoe 26.7.3), with `0057`:**
+  - `0057` works: the boot log shows `umd: HwlComputePipeBankXor patched -> pipeBankXor 0`, and `metal-textest` without `x` prints `RESULT: all paths agree`.
+  - `0058` in its first build read bits 30:16 of `OTG_STATUS_POSITION`. That field is `OTG_HORZ_COUNT` (Linux `dcn_3_1_6_sh_mask.h`: `OTG_VERT_COUNT` is bits 14:0). The measurement then fell back to the frame counter and still came out right (59.992 Hz, pixel clock 152.80 MHz). The tick, though, ran mostly on the timer (553 of 600 ticks) and sometimes slept nearly two frames: `CVDisplayLink` dropped to 33.7 callbacks/s, nominal 30.1 Hz.
+  - Fixed in the same patch: the vertical count is read from bits 14:0, and the rate guard above was added. In the userspace model the guard switches the buggy read to the timer after about 2.7 s (60 ticks/s afterwards). It never trips with the right read, even with 5% stalls.
+- **Fixed build not yet booted.** After the reboot, check:
+  - the boot log shows `gopfb: refresh 59.99x Hz, measured ... (OTG0 scan position, N lines)` and `vbl tick locked to OTG0's vblank start`, and later `gopfb: vbl ... on the scan` with almost all ticks on the scan and no `not trusted` line;
+  - `displaylink-rate` shows about 60.0 Hz and about 60 callbacks/s.
+
+### Striped Finder icons and broken text: pipeBankXor fix on in stage 3 (2026-12-15)
+
+On the Lenovo V14 G4 AMN (Tahoe 26.7.3, `0055` kext), some Finder icons came out striped (Desktop, Documents, Downloads, Music in icon view). Text in Chrome and Electron apps lost pieces of glyphs and kept leftovers of older text. Both come from textures that the CPU uploads: Finder's composited icons and Chrome's glyph atlas.
+
+- Cause: Apple's Metal driver gives every 64KB-swizzled texture a pipe/bank XOR (addrlib `HwlComputePipeBankXor`), and its CPU upload path for managed textures disagrees with the GPU about it. The 680M fix (patch the XOR to 0 in the Metal driver's pages as they are paged in) was in the kext from the start. `umdRoute` skipped it in every probe stage, though, and that includes stage 3, so the 610M never had it. The boot log had no `umd: HwlComputePipeBankXor patched` line.
+- Measured with the new `tools/metal-textest.swift`: 25 of 46 managed-texture cases read back XOR-shifted (texel (0,0) held the data of (16,0) or (32,32)), at sizes from 64 px to 2048 px. GPU-only paths (shader write, blit from a buffer) were fine. With the same 8 bytes patched in the test process only (`metal-textest x`): 46 of 46 ok.
+- Patch `0057`: `HwlComputePipeBankXor` returns 0 in stage 3 as well. Stages 1 and 2 still leave the Metal driver alone, and `-rmbnoxor0` still keeps Apple's code.
+- `check-binaries.py` accepts the patched bytes for this pattern too ("already patched"), as it already did for `-rmbpcalloc7e`.
+- Built from the full series (`build-mac.sh`, `0001`–`0057`). **Verified on the hardware** (82X5, Tahoe 26.7.3, booted together with `0058`): the boot log shows `umd: HwlComputePipeBankXor patched -> pipeBankXor 0 (whole, page off 0xee9, #1)`, and `metal-textest` without `x` prints `RESULT: all paths agree` (46 of 46).
+
+### `check-binaries.py` on a machine already running the driver (2026-12-15)
+
+Running the installer again on the Lenovo V14 G4 AMN (Tahoe 26.7.3, driver `0054` active) stopped at the binary check with `Bus error: 10`, before anything was written to the EFI.
+
+- The Metal driver check read the dyld shared cache (in the Preboot cryptex) through `mmap`; touching the subcache pages killed Python with SIGBUS. It now reads with `pread`, which returns the same bytes.
+- With the driver running, the kext patches the Metal driver's pages as they are paged in, so the cache file reads back patched and the `-rmbpcalloc7e` pattern was found 0 times (a false FAIL). The check now also accepts the patched bytes: "already patched".
+- Result on that machine: 0 failures, 4 warnings, as documented for 26.7.3.
+- `install-610m.sh --apply` then stopped at GPU detection: with the driver running, the GPU is spoofed to `0x73ff` and the VFCT is not published, so the first-install path can't rebuild the video BIOS. New `--update`: macOS check, full EFI backup, then only `RembrandtGfx.kext` is replaced. `config.plist` is untouched; it refuses an EFI without the driver and does nothing when the same kext is already there. Tested on a stand-in EFI.
+
+### Hardware video, step 2: MM hub registers on MMHUB 2.3 behind `-rmbmmhub23` (2026-12-15)
+
+Step 1 passed on the Lenovo V14 G4 AMN (Tahoe 26.7.3): PSP accepted the VCN image (`LOAD_IP_FW type=14 … size 0x8c550 ret=0 tos=0`), `PowerUpVcn resp 1`, and `ioreg` shows `"VCN Version"=0x04121022` (was 0). Desktop boot unchanged; see `docs/vcn/RESEARCH.md` section 10.
+
+- Patch `0056` (kext label `0056`, log `mmhub23:`), **experimental, off by default**. The accelerator programs VM contexts and sends TLB invalidations for the MM hub, which VCN uses, from a table that `AMDMMHub_2_1_1::fillVMRegisters` fills with Navi MMHUB 2.0/2.1 offsets. The 610M's MMHUB (2.4.0, driven by Linux as 2.3) has those registers elsewhere, so an MM-hub invalidate never gets its ACK: the VMPT/SDMA hang behind the old VCN panic. With `-rmbmmhub23`, contexts 1–15 and the 18 invalidate engines move to MMHUB 2.3 offsets on discovery base 1 (`0x1a000`). The header (L1 TLB, L2, fault registers) and context 0 (GART, display) keep Apple's values.
+- The table is only changed when every moved field matches the measured Navi layout. All 195 new offsets were checked against `mmhub_2_3_0_offset.h`.
+- Video stays hidden from VideoToolbox. **Passed on the hardware** (with kext `0060`): the table moved to exactly the expected offsets, with no GPU hang or VM fault during 10+ minutes of desktop use (`docs/vcn/RESEARCH.md` section 11, results).
+- `installer/vcn-test.sh enable` now takes `--step 1|2` (default 2: `-rmbvcnfw -rmbmmhub23`), refuses a kext older than the step needs, and `disable` removes every test boot-arg.
+
+### Hardware video, step 1: VCN firmware and power-up behind `-rmbvcnfw` (2026-12-15)
+
+Chrome, Safari and QuickTime decode video on the CPU: `VTIsHardwareDecodeSupported` says no for H.264, HEVC, VP9 and AV1. Three things keep the 610M's video engine (VCN 3.1.1) off; the research is in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md). Patch `0055` (kext label `0055`, log `vcnfw:`) addresses the first two. **Experimental and off by default:** without `-rmbvcnfw` the kext behaves as `0054`.
+
+- **Firmware:** HWLibs asks its firmware directory for `ativvaxy_vcn3_1.dat`, which Apple registers for no device ("AMD Error: Firmware ativvaxy_vcn3_1.dat not found in directory, for deviceId 0x000073ff"; `SWIP_Firmware_Info` "VCN Version"=0). `AMDFirmwareDirectory::getFirmware` is wrapped to answer that name with the embedded Linux `yellow_carp_vcn.bin` payload. Apple's `.dat` images have the same PSP-signed layout (`$PS1` at `+0x10`), and `vcn_3_1_2.bin` is the same file. The build downloads it with the other firmware.
+- **Power:** `smu_hw_init` sends `PowerUpVcn` (`0x07`) and `PowerUpJpeg` (`0x22`), as Linux does on every APU. The PMFW keeps VCN power gated otherwise.
+- **Measurement:** `_vcn_sw_init`, `_vcn_hw_init`, `_engine_vcn_submit_sram` and `_engine_wait_vcn_fw_loaded` log their result and the VCN power/status registers.
+- Hardware video **stays hidden from VideoToolbox** (`noVideoEngine`), so no decode work reaches the engine yet. The next step fixes the accelerator's MMHUB register table (`AMDMMHub_2_1_1::fillVMRegisters` uses Navi 23 offsets; MMHUB 2.3 has others), which caused the old VCN hang.
+- Symbols checked on Tahoe 26.7.3 (`25G342`). **Not yet run on hardware.**
+- New `installer/vcn-test.sh`: `enable` / `disable` / `status` / `restore` for `-rmbvcnfw` in `config.plist`, with a backup before every write. `disable` is the fallback after a failed test boot: it works from the rescue USB stick too, because it finds the internal EFI from the backup's partition UUID.
+
 ### System Information names the GPU "AMD Radeon 610M" (2026-12-14)
 
 - The installer's `config` step writes the GPU `model` as `AMD Radeon 610M` instead of `AMD Radeon RX 6600`. `model` is only the name System Information shows; nothing reads it. The `device-id` spoof (`0x73ff`, Navi 23) that Apple's driver matches is unchanged. Rerunning the installer renames the GPU on an existing install too.

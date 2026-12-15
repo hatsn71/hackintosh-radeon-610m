@@ -1,0 +1,381 @@
+From c0fdd602c8abac7aed051e5225cc556ebf4be5d5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Tue, 15 Dec 2026 05:58:04 +0700
+Subject: [PATCH] -rmbvcnfw: VCN 3.1 firmware for HWLibs and PMFW VCN/JPEG
+ power-up (hardware video, step 1)
+
+The 610M's IP discovery table says VCN 3.1.1, so HWLibs asks its firmware directory for
+"ativvaxy_vcn3_1.dat". AMDRadeonHWLibsX6000::populateFirmwareDirectory only registers
+aucVcn3v0_Firmware ("ativvaxy_vcn3.dat") for device type 8 (0x73ff), so every boot logs "AMD Error:
+Firmware ativvaxy_vcn3_1.dat not found in directory, for deviceId 0x000073ff" and SWIP_Firmware_Info
+shows "VCN Version"=0. Separately, the PMFW keeps VCN power gated: Linux smu_hw_init sends
+PowerUpVcn/PowerUpJpeg on every APU, and the SMU shim never did.
+
+With -rmbvcnfw (stage 3; off by default, so the working boot is unchanged):
+- AMDFirmwareDirectory::getFirmware is wrapped: when Apple's directory has no "ativvaxy_vcn3_1.dat",
+  it answers an AMDFirmware {name, size, flags 0x300, data} for the embedded yellow_carp_vcn.bin
+  payload. HWLibs' .dat images are exactly the Linux payload (PSP-signed, '$PS1' at +0x10);
+  vcn_3_1_2.bin is the same file. The directory holds 2 images per device type, so nothing is added
+  to it.
+- fw-extract.py takes yellow_carp_vcn.bin in both sets and refuses a file that is not a VCN 3.x PSP
+  image; fw.s embeds it as fw_apu_vcn (build-mac.sh downloads it through --list).
+- smu_hw_init sends PowerUpVcn (0x07) and PowerUpJpeg (0x22), argument 0, after DisallowGfxOff
+  (smu_v13_0_1_ppsmc.h, yellow_carp_ppt.c); both are added to the stage 3 allowlist. No power-down
+  at shutdown or restart.
+- Measurement: _vcn_sw_init, _vcn_hw_init, _engine_vcn_submit_sram and _engine_wait_vcn_fw_loaded
+  log their return value with UVD_PGFSM_STATUS/UVD_POWER_STATUS (and UVD_STATUS/VCPU_CNTL once
+  PowerUpVcn was accepted), first calls only.
+
+noVideoEngine still hides hardware video from VideoToolbox, so no decode work reaches the engine;
+this step only checks that VCN gets its firmware and starts. The MMHUB 2.3 register table for the
+accelerator (AMDMMHub_2_1_1::fillVMRegisters) is the next step. Stage 3 build marker: patch 0055.
+Symbols checked on Tahoe 26.7.3 (25G342); not yet run on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/fw-extract.py           |  20 ++++-
+ src/RembrandtGfx/Makefile       |   2 +-
+ src/RembrandtGfx/fw.hpp         |   1 +
+ src/RembrandtGfx/fw.s           |   6 ++
+ src/RembrandtGfx/kern_start.cpp |   4 +-
+ src/RembrandtGfx/rmb.hpp        |   7 ++
+ src/RembrandtGfx/smu.cpp        |  22 ++++++
+ src/RembrandtGfx/vcn.cpp        | 135 ++++++++++++++++++++++++++++++++
+ 8 files changed, 192 insertions(+), 5 deletions(-)
+ create mode 100644 src/RembrandtGfx/vcn.cpp
+
+diff --git a/scripts/fw-extract.py b/scripts/fw-extract.py
+index 019bd7d..153f0b6 100644
+--- a/scripts/fw-extract.py
++++ b/scripts/fw-extract.py
+@@ -8,6 +8,8 @@ Sets (file names as Linux requests them):
+   yellow_carp  Rembrandt, Radeon 680M: yellow_carp_{me,pfp,ce,mec,mec2,rlc,sdma,toc,dmcub}.bin  (default)
+   mendocino    Mendocino, Radeon 610M: gc_10_3_7_{me,pfp,ce,mec,mec2,rlc}.bin (gfx_v10_0.c MODULE_FIRMWARE),
+                sdma_5_2_7.bin (sdma_v5_2.c), psp_13_0_8_toc.bin (psp_v13_0.c), dcn_3_1_6_dmcub.bin (amdgpu_dm.c)
++  Both sets also take yellow_carp_vcn.bin (patch 0055, -rmbvcnfw): the discovery table of both chips
++  says VCN 3.1.1, which Linux loads as yellow_carp_vcn.bin (amdgpu_ucode.c); vcn_3_1_2.bin is the same file.
+ 
+ FW-DIR holds the decompressed files. Header layouts follow Linux amdgpu_ucode.h (MIT); payload
+ selection follows amdgpu_ucode_init_single_fw for PSP (front-door) loading. Writes OUT-DIR/<slot>.bin
+@@ -17,9 +19,10 @@ logs it and refuses a set that does not match the chip), and prints a table. A m
+ import argparse, os, struct, sys
+ 
+ SETS = {
+-    'yellow_carp': dict({n: f'yellow_carp_{n}.bin' for n in ('me', 'pfp', 'ce', 'mec', 'mec2', 'rlc', 'sdma', 'toc', 'dmcub')}),
++    'yellow_carp': dict({n: f'yellow_carp_{n}.bin' for n in ('me', 'pfp', 'ce', 'mec', 'mec2', 'rlc', 'sdma', 'toc', 'dmcub', 'vcn')}),
+     'mendocino': dict({n: f'gc_10_3_7_{n}.bin' for n in ('me', 'pfp', 'ce', 'mec', 'mec2', 'rlc')},
+-                      sdma='sdma_5_2_7.bin', toc='psp_13_0_8_toc.bin', dmcub='dcn_3_1_6_dmcub.bin'),
++                      sdma='sdma_5_2_7.bin', toc='psp_13_0_8_toc.bin', dmcub='dcn_3_1_6_dmcub.bin',
++                      vcn='yellow_carp_vcn.bin'),
+ }
+ 
+ def common(b):
+@@ -111,7 +114,18 @@ def main():
+     pieces['dmcub'] = b[h['ucode_array_offset_bytes']:h['ucode_array_offset_bytes'] + inst_const]
+     print(f"dmcub v{h['ucode_version']:#x} inst_const {inst_const:#x} bss {bss:#x}")
+ 
+-    need = ('me pfp ce mec mec_jt rlc srlist_cntl srlist_gpm srlist_srm rlc_iram rlc_dram sdma toc dmcub').split()
++    # Patch 0055. VCN (common_firmware_header + ucode, amdgpu_vcn.c): the payload the PSP gets for
++    # AMDGPU_UCODE_ID_VCN, a PSP-signed image ('$PS1' at +0x10). HWLibs' own VCN images
++    # (aucVcn3v0_Firmware, 'ativvaxy_vcn3.dat') have the same layout.
++    b, h = load('vcn')
++    note('vcn', h)
++    pieces['vcn'] = b[h['ucode_array_offset_bytes']:h['ucode_array_offset_bytes'] + h['ucode_size_bytes']]
++    if h['ip_major'] != 3 or pieces['vcn'][0x10:0x14] != b'$PS1':
++        sys.exit(f"fw-extract: {files['vcn']}: not a VCN 3.x PSP image (ip {h['ip_major']}.{h['ip_minor']}, "
++                 f"+0x10 {pieces['vcn'][0x10:0x14]!r})")
++    print(f"vcn v{h['ucode_version']:#x} payload {len(pieces['vcn']):#x}")
++
++    need = ('me pfp ce mec mec_jt rlc srlist_cntl srlist_gpm srlist_srm rlc_iram rlc_dram sdma toc dmcub vcn').split()
+     empty = [n for n in need if not pieces.get(n)]
+     if empty:
+         sys.exit(f'fw-extract: set {a.set}: empty or absent pieces: ' + ' '.join(empty))
+diff --git a/src/RembrandtGfx/Makefile b/src/RembrandtGfx/Makefile
+index 1552973..f1c04e1 100644
+--- a/src/RembrandtGfx/Makefile
++++ b/src/RembrandtGfx/Makefile
+@@ -11,7 +11,7 @@ KFLAGS := -target x86_64-apple-macos10.15 -mkernel -nostdinc -fno-builtin -fno-c
+ CXXFLAGS := $(KFLAGS) -std=c++17 -fapple-kext -nostdlib -fno-rtti -fno-exceptions \
+             -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering \
+             -DPRODUCT_NAME=$(NAME) -DMODULE_VERSION=$(VER) -Wno-deprecated-declarations
+-OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o umdpatch.o disklog.o vramcrc.o ipdisc.o fw.o plugin_start.o info.o
++OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o umdpatch.o disklog.o vramcrc.o ipdisc.o vcn.o fw.o plugin_start.o info.o
+ KEXT   := $(NAME).kext/Contents
+ 
+ all: $(KEXT)/MacOS/$(NAME)
+diff --git a/src/RembrandtGfx/fw.hpp b/src/RembrandtGfx/fw.hpp
+index e41689c..5807c5b 100644
+--- a/src/RembrandtGfx/fw.hpp
++++ b/src/RembrandtGfx/fw.hpp
+@@ -15,6 +15,7 @@ FW_DECL(rlc_dram)
+ FW_DECL(sdma)
+ FW_DECL(toc)
+ FW_DECL(dmcub)
++FW_DECL(vcn)  // patch 0055
+ #define FW_SIZE(n) static_cast<uint32_t>(fw_apu_##n##_end - fw_apu_##n)
+ // "set=<name> <slot>=<file>:<ucode version>[/<feature version>]:<file size> ...", NUL-terminated.
+ extern "C" const char fw_apu_manifest[];
+diff --git a/src/RembrandtGfx/fw.s b/src/RembrandtGfx/fw.s
+index 19fdf1e..175d744 100644
+--- a/src/RembrandtGfx/fw.s
++++ b/src/RembrandtGfx/fw.s
+@@ -72,6 +72,12 @@ _fw_apu_toc_end:
+ _fw_apu_dmcub:
+ 	.incbin "fw/dmcub.bin"
+ _fw_apu_dmcub_end:
++	// Patch 0055 (-rmbvcnfw): VCN 3.1 image, handed to HWLibs as ativvaxy_vcn3_1.dat.
++	.globl _fw_apu_vcn, _fw_apu_vcn_end
++	.p2align 8
++_fw_apu_vcn:
++	.incbin "fw/vcn.bin"
++_fw_apu_vcn_end:
+ 	.globl _fw_apu_manifest
+ _fw_apu_manifest:
+ 	.incbin "fw/manifest.txt"
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index f8990b8..dced984 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0054, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0055, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+@@ -1588,6 +1588,8 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 		LOG("stage 2: ttl_hw_init and psp_hw_init blocked, firmware and golden hooks not installed");
+ 	else
+ 		firmwareRoute(patcher, index, address, size);
++	if (s3)
++		vcnRoute(patcher, index, address, size);  // patch 0055 (-rmbvcnfw)
+ 	if (s3) {
+ 		// Measurement only (patch 0016); prologues checked position-independent in the 15.8.1 KC.
+ 		KernelPatcher::RouteRequest diag[] {
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 86e3bf2..290056f 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -185,6 +185,13 @@ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ // GC firmware substitution (Navi 23 microcode descriptors -> embedded Rembrandt images).
+ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ 
++// Patch 0055 (-rmbvcnfw, vcn.cpp): VCN 3.1 firmware for HWLibs ("ativvaxy_vcn3_1.dat") and VCN init logging;
++// the PMFW power-up of VCN/JPEG is in smu.cpp (smuVcnPowered: PowerUpVcn was accepted at this boot).
++void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++bool vcnFwEnabled();
++void vcnStatusLog(const char *why);
++bool smuVcnPowered();
++
+ // VRAM probes (framebuffer memory size, accelerator AMDHWMemory).
+ void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 4e970e7..32b6145 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -37,8 +37,14 @@ enum : uint32_t {
+ 	// setup (gfx_v10_0_set_powergating_state only calls amdgpu_gfx_off_ctrl). Until it is sent, the
+ 	// PMFW keeps GFX powered at idle: the DisallowGfxOff of stage 3 init was never undone.
+ 	PPSMC_MSG_AllowGfxOff = 0x19,
++	// Patch 0055 (-rmbvcnfw): smu_v13_0_1_ppsmc.h:51/78 ("VCN is power gated by default"). Linux sends both,
++	// argument 0, from smu_hw_init on every APU (amdgpu_smu.c: smu_dpm_set_vcn_enable / _jpeg_enable ->
++	// yellow_carp_dpm_set_vcn_enable / _jpeg_enable, yellow_carp_ppt.c:223-250).
++	PPSMC_MSG_PowerUpVcn = 0x07,
++	PPSMC_MSG_PowerUpJpeg = 0x22,
+ };
+ bool gSmuClk, gSmuClkWatch, gGfxRange, gGfxOff;
++bool gVcnPower, gVcnPowered;  // patch 0055 (-rmbvcnfw): send PowerUpVcn/Jpeg; PowerUpVcn accepted
+ bool gClkStats;  // patch 0054: live GFXCLK/FCLK for PerformanceStatistics (default on, -rmbnoclkstats: off)
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
+ volatile bool gGfxOffAllowed;  // patch 0053: AllowGfxOff was sent and not taken back
+@@ -67,6 +73,7 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	               (armed && gGfxRange && (msg == PPSMC_MSG_GetEnabledSmuFeatures || msg == PPSMC_MSG_SetSoftMaxGfxClk)) ||
+ 	               (armed && (gSmuClk || gGfxOff) && msg == PPSMC_MSG_GetEnabledSmuFeatures) ||
+ 	               (armed && gGfxOff && msg == PPSMC_MSG_AllowGfxOff) ||
++	               (armed && gVcnPower && (msg == PPSMC_MSG_PowerUpVcn || msg == PPSMC_MSG_PowerUpJpeg)) ||
+ 	               (armed && msg == PPSMC_MSG_GfxDeviceDriverReset && checkKernelArgument("-rmbmode2"));
+ 	if ((stage == 2 || stage == 3) && !allowed) {
+ 		LOG("smu: stage %u, msg %#x not sent", stage, msg);
+@@ -217,6 +224,17 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
+ 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
+ 	uint32_t arg = 0;
+ 	LOG("smu_hw_init: DisallowGfxOff resp %u", sendMsg(PPSMC_MSG_DisallowGfxOff, arg));
++	// Patch 0055: power the media engines up as Linux smu_hw_init does on APUs, before HWLibs' VCN init.
++	// No power-down is sent at shutdown or restart (Linux smu_hw_fini does; the platform reset clears it
++	// anyway, and the shutdown path stays as it was). Sleep is not supported in stage 3.
++	if (gVcnPower) {
++		vcnStatusLog("before PowerUpVcn");
++		uint32_t v = 0, j = 0;
++		uint32_t rv = sendMsg(PPSMC_MSG_PowerUpVcn, v), rj = sendMsg(PPSMC_MSG_PowerUpJpeg, j);
++		gVcnPowered = rv == 1;
++		LOG("smu_hw_init: PowerUpVcn resp %u, PowerUpJpeg resp %u (-rmbvcnfw)", rv, rj);
++		vcnStatusLog("after PowerUpVcn");
++	}
+ 	if (gSmuClk)
+ 		smuClockLog("smu_hw_init");
+ 	static bool smu0036Started;
+@@ -327,6 +345,7 @@ void smuClockInit() {
+ 	gGfxRange = checkKernelArgument("-rmbgfxrange");        // patch 0036
+ 	gGfxOff = checkKernelArgument("-rmbgfxoff");            // patch 0053
+ 	gClkStats = !checkKernelArgument("-rmbnoclkstats");     // patch 0054
++	gVcnPower = checkKernelArgument("-rmbvcnfw");            // patch 0055
+ 	gSmuClk = checkKernelArgument("-rmbsmuclk") || gSmuClkWatch;
+ 	if ((gSmuClk || gGfxRange || gGfxOff || gClkStats) && !gSmuLock) {
+ 		gSmuLock = IOLockAlloc();
+@@ -367,6 +386,9 @@ void smuExitReset(const char *tag) {
+ 	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), mmioRead(RegResp));
+ }
+ 
++// Patch 0055: the PMFW accepted PowerUpVcn at this boot (vcn.cpp reads VCN status registers only then).
++bool smuVcnPowered() { return gVcnPowered; }
++
+ // Stage 3 preflight: did the PMFW answer GetSmuVersion at this boot?
+ bool smuPmfwOk() { return gPmfwResp == 1 && gPmfwVersion && gPmfwVersion != 0xFFFFFFFF; }
+ 
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+new file mode 100644
+index 0000000..f17bf26
+--- /dev/null
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -0,0 +1,135 @@
++//
++//  Patch 0055 (-rmbvcnfw), step 1 of hardware video (docs/vcn/RESEARCH.md in the 610M repository).
++//
++//  The IP discovery table of the 610M (and of the 680M) says VCN 3.1.1, so HWLibs asks its firmware
++//  directory for "ativvaxy_vcn3_1.dat". AMDRadeonHWLibsX6000::populateFirmwareDirectory registers only
++//  aucVcn3v0_Firmware ("ativvaxy_vcn3.dat", Navi 21/23 VCN 3.0) for device type 8 (0x73ff), so the
++//  lookup fails at boot ("AMD Error: Firmware ativvaxy_vcn3_1.dat not found in directory, for deviceId
++//  0x000073ff") and the VCN never gets firmware ("VCN Version"=0 in SWIP_Firmware_Info).
++//
++//  The .dat images are the PSP-signed payload of the Linux firmware file (bytes from
++//  ucode_array_offset_bytes, '$PS1' at +0x10), so the embedded yellow_carp_vcn.bin payload (fw.s,
++//  scripts/fw-extract.py) is answered for that name when Apple's directory has none.
++//  AMDFirmwareDirectory::getFirmware is wrapped rather than putFirmware called, because the
++//  directory holds at most 2 images per device type.
++//
++//  The VCN power-up the PMFW needs (PowerUpVcn / PowerUpJpeg, as Linux smu_hw_init sends on every
++//  APU) is in smu.cpp. Video stays hidden from VideoToolbox (noVideoEngine) until a later step: this
++//  one only lets the engine get its firmware and start, and logs how far it gets.
++//
++
++#include "rmb.hpp"
++#include "fw.hpp"
++#include <libkern/libkern.h>
++
++namespace {
++
++// AMDFirmware (HWLibs, AMDFirmware::initFirmware / createFirmware): +0x00 name, +0x08 size,
++// +0x0C flags, +0x10 data, +0x18 second name (unused by the VCN entries).
++struct AmdFirmware {
++	const char *name;
++	uint32_t size;
++	uint32_t flags;
++	const uint8_t *data;
++	const char *name2;
++};
++static_assert(sizeof(AmdFirmware) == 0x20, "AMDFirmware layout");
++
++constexpr const char *VcnFwName = "ativvaxy_vcn3_1.dat";
++constexpr uint32_t VcnFwFlags = 0x300;  // what populateFirmwareDirectory gives ativvaxy_vcn3.dat
++AmdFirmware gVcnFirmware;
++bool gVcnFw;
++uint32_t gServed;
++
++// VCN 3.x registers (vcn_3_0_0_offset.h, BASE_IDX 1 = discovery base 0x7E00 on the 610M and Navi 23).
++constexpr uint32_t VcnBase1 = 0x7E00;
++constexpr uint32_t UvdPgfsmStatus = VcnBase1 + 0x0001, UvdPowerStatus = VcnBase1 + 0x0004,
++                   UvdStatus = VcnBase1 + 0x0080, UvdVcpuCntl = VcnBase1 + 0x0156;
++
++// AMDFirmwareDirectory::getFirmware(this, _AMD_DEVICE_TYPE, const char *name) -> AMDFirmware *
++mach_vm_address_t orgGetFirmware;
++uint64_t wrapGetFirmware(uint64_t dir, uint64_t type, uint64_t name, uint64_t d, uint64_t e, uint64_t f) {
++	auto r = reinterpret_cast<Fn6>(orgGetFirmware)(dir, type, name, d, e, f);
++	auto n = reinterpret_cast<const char *>(name);
++	if (r || !n || strcmp(n, VcnFwName))
++		return r;
++	gServed++;
++	if (gServed <= 4)
++		LOG("vcnfw: getFirmware(type %llu, %s): not in Apple's directory, answering the embedded VCN 3.1 image "
++		    "(%#x bytes, flags %#x)%s", type & 0xFFFFFFFF, n, gVcnFirmware.size, gVcnFirmware.flags,
++		    gServed == 4 ? "; further requests not logged" : "");
++	return reinterpret_cast<uint64_t>(&gVcnFirmware);
++}
++
++// Logging wrappers, measurement only: return value and the VCN power state around HWLibs' VCN init.
++// Arguments are opaque here (HWLibs' own structs). Each logs its first calls only.
++#define VCN_WRAP(fn, limit)                                                                            \
++	mach_vm_address_t org_##fn;                                                                    \
++	uint32_t calls_##fn;                                                                           \
++	uint64_t wrap_##fn(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {   \
++		uint32_t i = ++calls_##fn;                                                             \
++		if (i <= (limit))                                                                      \
++			vcnStatusLog(">> " #fn);                                                       \
++		auto r = reinterpret_cast<Fn6>(org_##fn)(a, b, c, d, e, f);                            \
++		if (i <= (limit)) {                                                                    \
++			LOG("vcnfw: << " #fn " #%u = %llx", i, r & 0xFFFFFFFF);                        \
++			vcnStatusLog("<< " #fn);                                                       \
++		}                                                                                      \
++		return r;                                                                              \
++	}
++VCN_WRAP(vcn_sw_init, 4)
++VCN_WRAP(vcn_hw_init, 4)
++VCN_WRAP(engine_vcn_submit_sram, 4)
++VCN_WRAP(engine_wait_vcn_fw_loaded, 8)
++#undef VCN_WRAP
++
++}  // namespace
++
++bool vcnFwEnabled() { return gVcnFw; }
++
++// PGFSM and POWER_STATUS are the VCN power controller's own registers, readable while the engine is
++// gated (Linux polls them to ungate). UVD_STATUS and VCPU_CNTL only once our PowerUpVcn was accepted.
++void vcnStatusLog(const char *why) {
++	if (smuVcnPowered())
++		LOG("vcnfw: %s: PGFSM_STATUS %x POWER_STATUS %x UVD_STATUS %x VCPU_CNTL %x", why, mmioRead(UvdPgfsmStatus),
++		    mmioRead(UvdPowerStatus), mmioRead(UvdStatus), mmioRead(UvdVcpuCntl));
++	else
++		LOG("vcnfw: %s: PGFSM_STATUS %x POWER_STATUS %x (VCN not powered up by us)", why, mmioRead(UvdPgfsmStatus),
++		    mmioRead(UvdPowerStatus));
++}
++
++// HWLibs (stage 3 only).
++void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	gVcnFw = checkKernelArgument("-rmbvcnfw");
++	if (!gVcnFw) {
++		LOG("vcnfw: off (no -rmbvcnfw): VCN gets no firmware, as before");
++		return;
++	}
++	gVcnFirmware = {VcnFwName, FW_SIZE(vcn), VcnFwFlags, fw_apu_vcn, nullptr};
++	// The build refuses anything else (fw-extract.py), so this only catches a stale fw/ directory.
++	bool image = FW_SIZE(vcn) > 0x100 && !memcmp(fw_apu_vcn + 0x10, "$PS1", 4);
++	LOG("vcnfw: on (-rmbvcnfw): embedded VCN image %#x bytes, '$PS1' header %s", FW_SIZE(vcn), image ? "ok" : "MISSING");
++	if (!image) {
++		gVcnFw = false;
++		return;
++	}
++	KernelPatcher::RouteRequest fw[] {
++		{"__ZN20AMDFirmwareDirectory11getFirmwareE16_AMD_DEVICE_TYPEPKc", wrapGetFirmware, orgGetFirmware},
++	};
++	if (!patcher.routeMultiple(index, fw, arrsize(fw), address, size)) {
++		LOG("vcnfw: getFirmware NOT routed (err %d): VCN stays without firmware", patcher.getError());
++		gVcnFw = false;
++	}
++	patcher.clearError();
++	KernelPatcher::RouteRequest diag[] {
++		{"_vcn_sw_init", wrap_vcn_sw_init, org_vcn_sw_init},
++		{"_vcn_hw_init", wrap_vcn_hw_init, org_vcn_hw_init},
++		{"_engine_vcn_submit_sram", wrap_engine_vcn_submit_sram, org_engine_vcn_submit_sram},
++		{"_engine_wait_vcn_fw_loaded", wrap_engine_wait_vcn_fw_loaded, org_engine_wait_vcn_fw_loaded},
++	};
++	for (auto &r : diag) {
++		if (!patcher.routeMultiple(index, &r, 1, address, size))
++			LOG("vcnfw: %s not routed (err %d), not logged", r.symbol, patcher.getError());
++		patcher.clearError();
++	}
++}
+-- 
+2.50.1 (Apple Git-155)
+

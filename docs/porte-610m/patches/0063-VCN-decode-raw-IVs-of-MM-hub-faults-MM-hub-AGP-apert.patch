@@ -1,0 +1,269 @@
+From ebb2972bd0e2247d867cb8e296e414e4fc69b7ed Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Tue, 15 Dec 2026 21:43:41 +0700
+Subject: [PATCH] VCN decode: raw IVs of MM hub faults, MM hub AGP aperture
+ over the carve-out behind -rmbvcnagp (0063)
+
+0062's SRAM dump: HWLibs leaves UVD_LMI_VCPU_CACHE_64BIT_BAR and CACHE1
+(firmware and stack windows) at 0, as Linux does in DPG indirect mode; the
+PSP fills them. The kext sends SETUP_TMR as Linux does for PSP 13.0.8,
+with the TMR's system physical address (0x43f400000). Linux reaches such
+addresses on an APU through the MM hub's AGP aperture; here it is off, so
+the windows went through VM context 0 and faulted.
+
+- ihFlush keeps the first raw IVs of clients 0x12 (VMC, MM hub VM faults)
+  and 0x10 (VCN); vcnVmProbe prints them with the fault address decoded
+  as Linux gmc_v10_0_process_interrupt does.
+- -rmbvcnagp: once, before the first VCN queue starts, AGP_BOT = AGP_BASE =
+  MMMC_VM_FB_OFFSET and AGP_TOP over the FB size (MC == physical over the
+  carve-out), SYSTEM_APERTURE_LOW lowered to cover it, vmid 0 invalidated.
+  Only when AGP is off. Stage 3 MMIO rules let those registers through.
+- Kext label 0063.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/kern_start.cpp | 31 +++++++++++++-
+ src/RembrandtGfx/rmb.hpp        |  3 +-
+ src/RembrandtGfx/vcn.cpp        | 74 ++++++++++++++++++++++++++-------
+ src/RembrandtGfx/vmwatch.cpp    | 11 ++---
+ 4 files changed, 97 insertions(+), 22 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index f82dec4..fc64d6b 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -631,6 +631,27 @@ IhGetWptr gOrgIhGetWptr[2];
+ volatile uint32_t gIhFlushEntries, gIhFlushStale, gIhFlushCalls;
+ }  // namespace
+ volatile uint32_t gIhClient[32], gIhDceSrc[256];
++constexpr uint32_t IvKeep = 12;
++uint32_t gIvVmc[IvKeep][8], gIvVcn[IvKeep][8];
++volatile uint32_t gIvVmcN, gIvVcnN;
++// Patch 0063. SOC15 IV: dw0 client[7:0] src[15:8] ring[23:16] vmid[27:24]; dw3 pasid[15:0];
++// dw4..7 src_data[0..3]. VM fault page address as Linux gmc_v10_0_process_interrupt:
++// src_data[0] << 12 | (src_data[1] & 0xf) << 44.
++void ivCaptureDump(const char *why) {
++	for (uint32_t i = 0; i < gIvVmcN && i < IvKeep; i++) {
++		auto &v = gIvVmc[i];
++		uint64_t addr = (uint64_t)v[4] << 12 | (uint64_t)(v[5] & 0xf) << 44;
++		LOG("iv: %s: VMC #%u src %#x vmid %u addr %llx | %08x %08x %08x %08x %08x %08x %08x %08x", why, i, (v[0] >> 8) & 0xff,
++		    (v[0] >> 24) & 0xf, addr, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++	}
++	for (uint32_t i = 0; i < gIvVcnN && i < IvKeep; i++) {
++		auto &v = gIvVcn[i];
++		LOG("iv: %s: VCN #%u src %#x | %08x %08x %08x %08x %08x %08x %08x %08x", why, i, (v[0] >> 8) & 0xff, v[0], v[1], v[2], v[3],
++		    v[4], v[5], v[6], v[7]);
++	}
++	if (!gIvVmcN && !gIvVcnN)
++		LOG("iv: %s: no VMC or VCN entries seen", why);
++}
+ namespace {
+ 
+ void ihFlush(uint8_t *ring, uint32_t from, uint32_t to) {
+@@ -648,6 +669,14 @@ void ihFlush(uint8_t *ring, uint32_t from, uint32_t to) {
+ 			stale++;
+ 		// presdiag: SOC15 IV dw0 = client_id[7:0] | src_id[15:8]; DCE (DCN) client = 4.
+ 		uint32_t dw0 = static_cast<uint32_t>(e[0]);
++		// Patch 0063: keep raw IVs of the MM hub's VM faults (VMC, client 0x12) and VCN (UVD, 0x10) for
++		// ivCaptureDump; printing here, in the interrupt path, is avoided.
++		uint32_t cl = dw0 & 0xff;
++		if ((cl == 0x12 && gIvVmcN < IvKeep) || (cl == 0x10 && gIvVcnN < IvKeep)) {
++			auto &slot = cl == 0x12 ? gIvVmc[gIvVmcN++] : gIvVcn[gIvVcnN++];
++			for (int k = 0; k < 4; k++)
++				slot[2 * k] = static_cast<uint32_t>(e[k]), slot[2 * k + 1] = static_cast<uint32_t>(e[k] >> 32);
++		}
+ 		gIhClient[dw0 & 0x1f]++;
+ 		if ((dw0 & 0xff) == 4)
+ 			gIhDceSrc[(dw0 >> 8) & 0xff]++;
+@@ -1326,7 +1355,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0062, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0063, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 62e2291..ce72233 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -196,7 +196,8 @@ bool smuVcnPowered();
+ bool vcnDecodeWanted();
+ bool vcnDecodeReady(char *why, size_t size);
+ bool vcnHung();
+-bool mmCtx0MayWrite(uint32_t reg);  // 0061 (-rmbmmctx0): MM ctx0 and invalidate engine 17 only
++bool mmCtx0MayWrite(uint32_t reg);
++void ivCaptureDump(const char *why);  // 0063: raw IVs of MM hub VM faults (client 0x12) and VCN (0x10)  // 0061 (-rmbmmctx0): MM ctx0 and invalidate engine 17 only
+ // Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
+ // moved to MMHUB 2.3 offsets for VM contexts 1-15 and the invalidate engines.
+ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 7fe89ea..c17bfb1 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -49,13 +49,65 @@ bool gVcnDecode;  // -rmbvcndecode (0060); declared here for the 0061 probes
+ // maps the VCN stack window that faulted (0x400010000) and the MM hub's does not; then MM TLB for
+ // vmid 0 is invalidated on engine 17 with its semaphore (Linux gmc_v10_0_flush_vm_hub). The MM hub's
+ // other client, the display, reads through the FB aperture, which is not translated in vmid 0.
+-bool gMmCtx0;
++bool gMmCtx0, gMmAgp;
+ }  // namespace
+ // mmio.cpp's stage 3 write rules do not cover the MM hub (0x1A000+): let exactly these through.
+ bool mmCtx0MayWrite(uint32_t reg) {
+-	return gMmCtx0 && (reg == 0x1A740 || (reg >= 0x1A940 && reg <= 0x1A945) || (reg >= 0x1AA88 && reg <= 0x1AA8A));
++	bool eng17 = reg >= 0x1AA88 && reg <= 0x1AA8A;
++	return (gMmCtx0 && (reg == 0x1A740 || (reg >= 0x1A940 && reg <= 0x1A945) || eng17)) ||
++	       (gMmAgp && ((reg >= 0x1A8EE && reg <= 0x1A8F1) || eng17));
+ }
+ namespace {
++// MM TLB invalidate for vmid 0 on engine 17 with its semaphore (Linux gmc_v10_0_flush_vm_hub). REQ:
++// PER_VMID bit 0, FLUSH_TYPE 0, INVALIDATE_L2_PTES/L2_PDE0/1/2/L1_PTES (bits 19-23).
++bool mmInvalidateVmid0(bool &sem) {
++	constexpr uint32_t M = 0x1A000, Sem = 0xa00 + 8 * 17, Req = Sem + 1, Ack = Sem + 2;
++	sem = false;
++	for (int i = 0; i < 100000 && !sem; i++)
++		sem = mmioRead(M + Sem) & 1;
++	mmioWrite(M + Req, 1u | (0x1Fu << 19));
++	bool ack = false;
++	for (int i = 0; i < 100000 && !ack; i++)
++		ack = mmioRead(M + Ack) & 1;
++	mmioWrite(M + Sem, 0);
++	return ack;
++}
++
++// Patch 0063 (-rmbvcnagp, needs -rmbvcndecode): the MM hub's AGP aperture over the VRAM carve-out's
++// physical range, identity-mapped, once, before the first VCN queue starts. The kext sends SETUP_TMR as
++// Linux does for PSP 13.0.8 (virt_phy_addr = 1, the TMR's system physical address), and in DPG indirect
++// mode the PSP fills the VCPU's firmware and stack windows itself (0062: HWLibs' SRAM leaves
++// UVD_LMI_VCPU_CACHE_64BIT_BAR and CACHE1 at 0, as Linux does). On an APU Linux reaches such physical
++// addresses through the AGP aperture (mmhub_v2_3_init_system_aperture_regs); here it was off (BOT
++// 0xffffff > TOP 0), so those windows went through VM context 0 and faulted. Range: MMMC_VM_FB_OFFSET
++// (the carve-out's physical base) for the size of FB_LOCATION; AGP_BOT = AGP_BASE = that base >> 24, so
++// MC == physical. SYSTEM_APERTURE_LOW comes down to the base so the aperture covers it (Linux: min of
++// fb_start and agp_start). Then vmid 0 is invalidated. The display reads the FB aperture, not changed.
++void mmAgpCarve(uint32_t call) {
++	static bool done;
++	if (!gMmAgp || !gVcnDecode || done)
++		return;
++	done = true;
++	constexpr uint32_t M = 0x1A000;
++	auto m = [](uint32_t o) { return mmioRead(M + o); };
++	uint32_t top = m(0x8ee), bot = m(0x8ef), base = m(0x8f0), low = m(0x8f1), high = m(0x8f2);
++	uint32_t fbOff = m(0x8d7) & 0xffffff, fbBase = m(0x8ec) & 0xffffff, fbTop = m(0x8ed) & 0xffffff;
++	if (bot <= top || !fbOff || fbTop < fbBase) {
++		LOG("vcnagp: start_queue #%u: AGP top/bot/base %x/%x/%x, FB offset %x location %x-%x: AGP already on or no carve-out, left alone",
++		    call, top, bot, base, fbOff, fbBase, fbTop);
++		return;
++	}
++	uint32_t newTop = fbOff + (fbTop - fbBase), newLow = fbOff << 6 < low ? fbOff << 6 : low;
++	mmioWrite(M + 0x8f0, fbOff);
++	mmioWrite(M + 0x8ef, fbOff);
++	mmioWrite(M + 0x8ee, newTop);
++	mmioWrite(M + 0x8f1, newLow);
++	bool sem, ack = mmInvalidateVmid0(sem);
++	LOG("vcnagp: start_queue #%u: AGP top/bot/base %x/%x/%x -> %x/%x/%x (physical %llx-%llx identity), system aperture %x-%x -> %x-%x; "
++	    "invalidate eng17 sem %s ack %s", call, top, bot, base, m(0x8ee), m(0x8ef), m(0x8f0), (uint64_t)fbOff << 24,
++	    ((uint64_t)(newTop + 1) << 24) - 1, low, high, m(0x8f1), m(0x8f2), sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
++}
++
+ void mmCtx0Mirror(uint32_t call) {
+ 	if (!gMmCtx0 || !gVcnDecode)
+ 		return;
+@@ -79,17 +131,7 @@ void mmCtx0Mirror(uint32_t call) {
+ 	mmioWrite(M + 0x942, g(0x1687)), mmioWrite(M + 0x943, g(0x1688));
+ 	mmioWrite(M + 0x944, g(0x16a7)), mmioWrite(M + 0x945, g(0x16a8));
+ 	mmioWrite(M + 0x740, g(0x15fc));
+-	// MMVM_INVALIDATE_ENG17: SEM 0xa00 + 8*17, REQ +1, ACK +2. REQ: PER_VMID bit 0 (vmid 0), FLUSH_TYPE 0,
+-	// INVALIDATE_L2_PTES/L2_PDE0/1/2/L1_PTES (bits 19-23).
+-	constexpr uint32_t Sem = 0xa00 + 8 * 17, Req = Sem + 1, Ack = Sem + 2;
+-	bool sem = false;
+-	for (int i = 0; i < 100000 && !sem; i++)
+-		sem = m(Sem) & 1;
+-	mmioWrite(M + Req, 1u | (0x1Fu << 19));
+-	bool ack = false;
+-	for (int i = 0; i < 100000 && !ack; i++)
+-		ack = m(Ack) & 1;
+-	mmioWrite(M + Sem, 0);
++	bool sem, ack = mmInvalidateVmid0(sem);
+ 	LOG("mmctx0: start_queue #%u: MM ctx0 cntl/base/start/end %x %x_%x %x_%x %x_%x -> GC's %x %x_%x %x_%x %x_%x; invalidate eng17 sem %s ack %s",
+ 	    call, before[0], before[2], before[1], before[4], before[3], before[6], before[5], m(0x740), m(0x941), m(0x940), m(0x943),
+ 	    m(0x942), m(0x945), m(0x944), sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
+@@ -146,7 +188,7 @@ VCN_WRAP(engine_vcn_submit_sram, 4)
+ VCN_WRAP(engine_wait_vcn_fw_loaded, 8)
+ // Patch 0060: where a decode session starts the VCPU (HWLibs starts it on demand, not at init; step 1).
+ VCN_WRAP(vcn_create_queue, 8)
+-VCN_WRAP_PROBE(vcn_start_queue, 4, false, true, mmCtx0Mirror(i))
++VCN_WRAP_PROBE(vcn_start_queue, 4, false, true, (mmAgpCarve(i), mmCtx0Mirror(i)))
+ VCN_WRAP_PROBE(vcn_stop_queue, 4, true, false, (void)0)
+ #undef VCN_WRAP
+ 
+@@ -272,6 +314,7 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 	}
+ 	gVcnDecode = checkKernelArgument("-rmbvcndecode");
+ 	gMmCtx0 = gVcnDecode && checkKernelArgument("-rmbmmctx0");
++	gMmAgp = gVcnDecode && checkKernelArgument("-rmbvcnagp");
+ 	if (gVcnDecode) {
+ 		KernelPatcher::RouteRequest tdr {"_vcn_notify_tdr", wrapVcnTdr, orgVcnTdr};
+ 		gTdrRouted = patcher.routeMultiple(index, &tdr, 1, address, size);
+@@ -286,7 +329,8 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 			patcher.clearError();
+ 		}
+ 		LOG("vcndecode: on (-rmbvcndecode): video goes back to VideoToolbox once VCN is ready; HWLibs vcn_notify_tdr %s; "
+-		    "MM ctx0 from GC at queue start %s", gTdrRouted ? "watched" : "NOT routed", gMmCtx0 ? "on (-rmbmmctx0)" : "off");
++		    "MM ctx0 from GC at queue start %s; MM AGP aperture over the carve-out %s", gTdrRouted ? "watched" : "NOT routed",
++		    gMmCtx0 ? "on (-rmbmmctx0)" : "off", gMmAgp ? "on (-rmbvcnagp)" : "off");
+ 	}
+ }
+ 
+diff --git a/src/RembrandtGfx/vmwatch.cpp b/src/RembrandtGfx/vmwatch.cpp
+index 9eb3fc8..30355eb 100644
+--- a/src/RembrandtGfx/vmwatch.cpp
++++ b/src/RembrandtGfx/vmwatch.cpp
+@@ -590,7 +590,7 @@ void mmhubDump(const char *why) {
+ 	for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 60; v++) {
+ 		uint32_t c = mm(0x740 + v);
+ 		if (c & 1)
+-			n += snprintf(buf + n, sizeof(buf) - n, " %u:%x b%x_%x s%x", v, c, mm(0x941 + 8 * v), mm(0x940 + 8 * v),
++			n += snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %u:%x b%x_%x s%x", v, c, mm(0x941 + 8 * v), mm(0x940 + 8 * v),
+ 			              mm(0x942 + 8 * v));
+ 	}
+ 	buf[n] = 0;
+@@ -608,18 +608,19 @@ void vcnVmProbe(const char *why) {
+ 	for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 70; v++) {
+ 		uint32_t c = gc(ctxCntl(v));
+ 		if (c & 1)
+-			n += snprintf(buf + n, sizeof(buf) - n, " %u:%x b%llx s%llx e%llx", v, c, reg64(ptBaseLo(v)), reg64(ptStartLo(v)),
++			n += snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %u:%x b%llx s%llx e%llx", v, c, reg64(ptBaseLo(v)), reg64(ptStartLo(v)),
+ 			              reg64(ptStartLo(v) + 0x20));
+ 	}
+ 	buf[n] = 0;
+ 	LOG("vcnvm: %s: GC contexts%s; GC fault status %x addr %x_%x", why, n ? buf : " none", gc(FaultStatus), gc(FaultHi), gc(FaultLo));
++	ivCaptureDump(why);
+ 	mmhubDump(why);
+ 	constexpr uint32_t Mm = 0x1A000;
+ 	n = 0;
+ 	for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 70; v++) {
+ 		uint32_t c = mmioRead(Mm + 0x740 + v);
+ 		if (c & 1)
+-			n += snprintf(buf + n, sizeof(buf) - n, " %u:e%x_%x", v, mmioRead(Mm + 0x945 + 8 * v), mmioRead(Mm + 0x944 + 8 * v));
++			n += snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %u:e%x_%x", v, mmioRead(Mm + 0x945 + 8 * v), mmioRead(Mm + 0x944 + 8 * v));
+ 	}
+ 	buf[n] = 0;
+ 	LOG("vcnvm: %s: MM context ends%s", why, n ? buf : " none");
+@@ -630,9 +631,9 @@ void vcnVmProbe(const char *why) {
+ 			if (!(gc(ctxCntl(v)) & 1) || va < (reg64(ptStartLo(v)) << 12) || va > ((reg64(ptStartLo(v) + 0x20) << 12) | 0xFFF))
+ 				continue;
+ 			auto x = walk(v << 20, va >> 12, false);
+-			n += snprintf(buf + n, sizeof(buf) - n, " vmid %u %s", v, x.ok ? "" : "unmapped");
++			n += snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " vmid %u %s", v, x.ok ? "" : "unmapped");
+ 			if (x.ok)
+-				n += snprintf(buf + n, sizeof(buf) - n, "%s %llx (pte %llx)", x.sys ? "sys" : "vram", x.addr, x.pte);
++				n += snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), "%s %llx (pte %llx)", x.sys ? "sys" : "vram", x.addr, x.pte);
+ 		}
+ 		buf[n] = 0;
+ 		LOG("vcnvm: %s: va %llx:%s", why, va, n ? buf : " in no enabled GC context's range");
+-- 
+2.50.1 (Apple Git-155)
+
