@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### CPU power module: MendocinoPowerManagement (2026-12-16)
+
+- Imported from [RLuf/hackintosh-radeon-610m-sequoia](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) commit `9221a35`: the GPL-2.0 source of HarveyYasuo's MendocinoPowerManagement 0.4.2 (CPU idle C1 MWAIT / C2 SystemIO and manual CPPC/EPP for the Ryzen 5 7520U) in `third_party/mendocino/`, unchanged.
+- That commit's installer pins the kext to Darwin 24.6.0 (Sequoia). XNU's `pmDispatch` ABI header (`osfmk/i386/pmCPU.h`, `PM_DISPATCH_VERSION 102`) is identical in xnu-11417.140.69 and xnu-12377.121.6 (Tahoe), so here it loads from 24.6.0 up.
+- It and AMDRyzenCPUPowerManagement both call `pmKextRegister` with a dispatch table; XNU panics on the second ("Attempt to re-register power management interface"). New `installer/power-mendocino.sh enable|disable|restore` switches between them: MendocinoPowerManagement after Lilu, AMDRyzenCPUPowerManagement and SMCAMDProcessor disabled, idle boot-arg `-rmbpmidle-c1` (or `--mode c2|hlt`); config backup in `~/Radeon610M-backup/power-*`.
+- Installed on the Tahoe test laptop (C1) together with kext `0070`. **Not yet booted.**
+
 ### Hang guard covers video encode (2026-12-16)
 
 - With `gvaForceAMDKE` VideoToolbox also offers the VCN H.264 encoder (Chrome lists hardware encode), but encode has not been tested and the `0064` guard only knew the decode channels.

@@ -148,6 +148,18 @@ It runs the same macOS check, backs up the whole EFI to `~/Radeon610M-backup/` a
 GPU and VFCT detection of a first installation are skipped. With the driver running, the GPU shows as
 `0x73ff` and macOS does not publish the VFCT, so `--apply` stops there. `--undo` goes back as usual.
 
+## CPU power module (optional)
+
+`MendocinoPowerManagement.kext` (source in [`third_party/mendocino/`](../third_party/mendocino/), build it with `make` there) lets the processor rest in C1 (MWAIT), or C2 with `--mode c2`, when idle. It replaces AMDRyzenCPUPowerManagement and SMCAMDProcessor: both register the kernel's CPU power interface, and a second registration panics the kernel, so the script disables them. CPU temperature sensors, AMD Power Gadget and its boost control go away with them.
+
+```bash
+bash installer/power-mendocino.sh enable --kext third_party/mendocino/MendocinoPowerManagement/MendocinoPowerManagement.kext
+bash installer/power-mendocino.sh disable    # back to AMDRyzenCPUPowerManagement + SMCAMDProcessor
+bash installer/power-mendocino.sh restore    # config.plist from before the last change
+```
+
+It only runs on the Ryzen 5 7520U (family 23, model 160). Its kernel interface (`PM_DISPATCH_VERSION 102`) is the same on Sequoia and Tahoe, but it was validated on Sequoia; Tahoe is being tested.
+
 ## Uninstall
 
 `bash install-610m.sh --undo` restores the `EFI/OC` from before the installation. Backups stay in `~/Radeon610M-backup/`; delete them when you no longer need them.
