@@ -26,7 +26,7 @@ The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and
 
 Out of the box, macOS ships zero support for AMD Mendocino (`GC 10.3.7`): `ioreg -c IOAccelerator` comes up empty, no Apple kext matches `0x1506`, and existing community AMD APU efforts — such as NootedRed (Vega) and Radeonized for the 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — do not support the 610M.
 
-This project applies a **70-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
+This project applies a **71-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
 
 ### Measured Highlights
 
@@ -63,15 +63,15 @@ python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 6
 
 ### Hardware video decode and encode
 
-H.264/HEVC decode and H.264 encode on VCN are off by default and are turned on in steps with boot-args ([`installer/vcn-test.sh`](installer/vcn-test.sh), research log in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md)). Step 6 is the one that works:
+H.264/HEVC decode and H.264 encode on VCN are **on by default** since kext `0072`: with no VCN boot-arg the kext runs step 6 of the bring-up ([`installer/vcn-test.sh`](installer/vcn-test.sh), research log in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md)), and the installer sets the AppleGVA preference apps need on a MacBookPro SMBIOS:
 
 ```bash
-bash installer/vcn-test.sh enable --step 6                  # -rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg, needs kext 0069
-defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES   # on a MacBookPro SMBIOS, lets apps use the AMD decoder
-bash installer/vcn-test.sh enable --step 2                  # back to no hardware video (or: ... disable)
+bash installer/vcn-test.sh status                          # "hardware video: ON by default"
+sudo defaults write /Library/Preferences/com.apple.AppleGVA gvaForceAMDKE -bool YES   # done by install-610m.sh
+bash installer/vcn-test.sh disable                         # off: adds -rmbnovcn (default: back on)
 ```
 
-On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder and encoder only with the `gvaForceAMDKE` preference. VP9 and AV1 stay in software. If VCN hangs, the kext completes the leftover jobs so it costs one GPU restart, and video goes back to software until the next boot. Tested so far with the test clips on two boots; long playback, sleep/wake, encode and 4K are not tested yet.
+On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder and encoder only with the `gvaForceAMDKE` preference. VP9 and AV1 stay in software. If VCN hangs, the kext completes the leftover jobs so it costs one GPU restart, and video goes back to software until the next boot. Confirmed with the test clips (decode and encode) on several boots; long playback, sleep/wake with video playing and 4K are not measured yet.
 
 ---
 
@@ -107,7 +107,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). There are **70 patch files** (`0001`–`0071`, no `0052`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). There are **71 patch files** (`0001`–`0072`, no `0052`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -123,8 +123,8 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware, off by default) | ❌ | `0053` |
 | CPU-uploaded textures (striped Finder icons, broken text in Chrome/Electron) fixed: `pipeBankXor 0` in stage 3 | ✅ | patch `0057` |
 | Refresh rate from the panel's scan position (`60.01 Hz`) and vblank locked to it | ✅ | patch `0058` |
-| **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; `vcn-test.sh` step 6) | ✅ | **`0055`, `0056`, `0060`–`0069`** |
-| **Hardware Video Encode** (H.264 on VCN 3.1.1; same step 6, hang guard for encode) | ✅ | **`0070`** |
+| **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; on by default since `0072`) | ✅ | **`0055`, `0056`, `0060`–`0069`, `0072`** |
+| **Hardware Video Encode** (H.264 on VCN 3.1.1; on by default, hang guard for encode) | ✅ | **`0070`**, **`0072`** |
 
 ---
 
@@ -180,8 +180,8 @@ OpenCore (EFI/OC)
  │   └─ ATY,bin_image: native Mendocino VBIOS (102-MENDOCINO-006, 46,592 bytes)
  │                     with PCIR header device-id patched to 73ff
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
- │   └─ hardware video (optional): -rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg
- └─ Lilu + RembrandtGfx (70 patches over upstream 87a01b5)
+ │   └─ hardware video: on by default since 0072 (-rmbnovcn = off)
+ └─ Lilu + RembrandtGfx (71 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
@@ -199,7 +199,7 @@ OpenCore (EFI/OC)
 | Path | Contents |
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 70 patches in the series, applicable via `git am` onto upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 71 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, VCN probes, Wi-Fi log) and check a boot |

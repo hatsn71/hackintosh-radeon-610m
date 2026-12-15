@@ -13,9 +13,13 @@
 #   costs one GPU restart. Without it Apple replayed the hung job until the machine froze.
 #   Decode on this SMBIOS (MacBookPro16,2) also needs: defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES
 #
+#   Since kext 0072 hardware video is ON BY DEFAULT: with none of the step boot-args (and no -rmbnovcn)
+#   the kext runs step 6. A step boot-arg given explicitly makes the boot-args choose, as before.
+#
 #   bash vcn-test.sh status           show the boot-args in config.plist and the installed kext (default)
+#   bash vcn-test.sh default          remove every step boot-arg and -rmbnovcn: the kext's default (0072: step 6)
 #   bash vcn-test.sh enable [--step N] back up config.plist and the kext, then set step N (default 2)
-#   bash vcn-test.sh disable          FALLBACK: remove every test boot-arg (and -rmbvcn)
+#   bash vcn-test.sh disable          FALLBACK: remove every test boot-arg (and -rmbvcn) and add -rmbnovcn
 #   bash vcn-test.sh restore      FALLBACK: put back config.plist and RembrandtGfx.kext from the
 #                                 newest backup of this script taken with the test off
 #
@@ -39,13 +43,13 @@ KEY=":NVRAM:Add:$BOOTGUID:boot-args"
 PB=/usr/libexec/PlistBuddy
 BACKUPS=${RADEON610M_BACKUPS:-$HOME/Radeon610M-backup}
 STEP=2
-ALL_TEST_ARGS=(-rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbmmctx0 -rmbvcnagp -rmbmmhubcfg)              # every test boot-arg, by step
+ALL_TEST_ARGS=(-rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbmmctx0 -rmbvcnagp -rmbmmhubcfg -rmbnovcn)              # every test boot-arg, by step
 FALLBACK_REMOVE=(-rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbmmctx0 -rmbvcnagp -rmbmmhubcfg -rmbvcn)     # what 'disable' removes: -rmbvcn alone brings back the old VCN panic
 
 MODE=status; EFIDISK=; CONFIG=; YES=
 while [ $# -gt 0 ]; do
   case "$1" in
-    status|enable|disable|restore) MODE=$1 ;;
+    status|enable|disable|restore|default) MODE=$1 ;;
     --efi) EFIDISK=$2; shift ;;
     --config) CONFIG=$2; shift ;;
     --step) STEP=$2; shift ;;
@@ -176,7 +180,12 @@ elif has "$ARGS" -rmbvcndecode && has "$ARGS" -rmbmmhub23 && has "$ARGS" -rmbvcn
 elif has "$ARGS" -rmbmmhub23 && has "$ARGS" -rmbvcnfw; then echo "   hardware-video test:       ON, step 2 (-rmbvcnfw -rmbmmhub23)"
 elif has "$ARGS" -rmbvcnfw; then echo "   hardware-video test:       ON, step 1 (-rmbvcnfw)"
 elif has "$ARGS" -rmbmmhub23; then echo "   hardware-video test:       ON, -rmbmmhub23 only"
-else echo "   hardware-video test:       off"; fi
+elif has "$ARGS" -rmbnovcn; then echo "   hardware video:            OFF (-rmbnovcn)"
+else
+  N=$(kext_label | sed -n 's/.*kext patch 00\([0-9][0-9]\).*/\1/p')
+  if [ -n "$N" ] && [ "$N" -ge 72 ]; then echo "   hardware video:            ON by default (step 6; no VCN boot-arg)"
+  else echo "   hardware-video test:       off"; fi
+fi
 has "$ARGS" -rmbvcn && warn "-rmbvcn is set: video is shown to VideoToolbox. Until the MMHUB fix it can panic."
 if [ "$MODE" = status ]; then
   RUN=$(nvram boot-args 2>/dev/null | cut -f2- || true)
@@ -198,14 +207,23 @@ case "$MODE" in
     backup; set_args "$NEW"
     ok "step $STEP on. Restart. If the boot fails: fallback entry or rescue stick, then: bash $0 disable"
     ;;
+  default)
+    NEW=$(without "$ARGS" "${FALLBACK_REMOVE[@]}" -rmbnovcn)
+    [ "$NEW" = "$ARGS" ] && { ok "already the kext's default, nothing to do"; exit 0; }
+    step "Back to the kext's default (0072 and newer: hardware video on, step 6)"
+    echo "   new boot-args: ${NEW:-<none>}"
+    confirm "Writes config.plist (after a backup)."
+    backup; set_args "$NEW"
+    ok "default. Restart."
+    ;;
   disable)
-    NEW=$(without "$ARGS" "${FALLBACK_REMOVE[@]}")
+    NEW=$(without "$ARGS" "${FALLBACK_REMOVE[@]}" -rmbnovcn); NEW="${NEW:+$NEW }-rmbnovcn"
     [ "$NEW" = "$ARGS" ] && { ok "already off, nothing to do"; exit 0; }
     step "Turn the test off"
     echo "   new boot-args: ${NEW:-<none>}"
     confirm "Writes config.plist (after a backup)."
     backup; set_args "$NEW"
-    ok "off. Restart: the driver runs as before the test."
+    ok "off (-rmbnovcn). Restart: the driver runs without hardware video."
     ;;
   restore)
     # Every enable/disable backs up the config as it was before it wrote. The state from before the

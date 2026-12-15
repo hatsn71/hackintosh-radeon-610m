@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardware video on by default (2026-12-16)
+
+- Patch `0072` (kext label `0072`): with none of the step boot-args (`-rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg`) and no `-rmbnovcn`, the kext runs step 6: H.264/HEVC decode and H.264 encode on VCN. Giving any step boot-arg explicitly makes the boot-args choose, as before. **`-rmbnovcn` turns hardware video off.** Boot log: `vcnfw: hardware video on by default ...`.
+- `installer/install-610m.sh` (`--apply` and `--update`) sets `gvaForceAMDKE` in `/Library/Preferences/com.apple.AppleGVA` for all users, so apps use the AMD decoder/encoder on a MacBookPro SMBIOS (checked: decode stays on the hardware with only this system-wide preference).
+- `installer/vcn-test.sh default` removes the step boot-args (kext default); `disable` now adds `-rmbnovcn`.
+- Test laptop: kext `0072` installed, boot-args back to the default (no VCN step boot-args).
+
 ### Hardware video: H.264/HEVC decode and H.264 encode work, no longer experimental (2026-12-16)
 
 - On the Tahoe 26.7.3 test laptop (Lenovo V14 G4 AMN, kext `0071`, `installer/vcn-test.sh` step 6), VideoToolbox uses the 610M's VCN 3.1.1 for:

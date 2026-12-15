@@ -148,6 +148,10 @@ It runs the same macOS check, backs up the whole EFI to `~/Radeon610M-backup/` a
 GPU and VFCT detection of a first installation are skipped. With the driver running, the GPU shows as
 `0x73ff` and macOS does not publish the VFCT, so `--apply` stops there. `--undo` goes back as usual.
 
+## Hardware video
+
+Since kext `0072` H.264/HEVC decode and H.264 encode run on the GPU's video engine (VCN) by default, and the installer sets the AppleGVA preference apps need on a MacBookPro SMBIOS. `bash installer/vcn-test.sh status` shows it; `bash installer/vcn-test.sh disable` turns it off (`-rmbnovcn`), `bash installer/vcn-test.sh default` back on. VP9 and AV1 stay in software.
+
 ## Optional features
 
 ```bash
