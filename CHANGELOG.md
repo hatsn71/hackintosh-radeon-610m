@@ -9,7 +9,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Imported from [RLuf/hackintosh-radeon-610m-sequoia](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) commit `9221a35`: the GPL-2.0 source of HarveyYasuo's MendocinoPowerManagement 0.4.2 (CPU idle C1 MWAIT / C2 SystemIO and manual CPPC/EPP for the Ryzen 5 7520U) in `third_party/mendocino/`, unchanged.
 - That commit's installer pins the kext to Darwin 24.6.0 (Sequoia). XNU's `pmDispatch` ABI header (`osfmk/i386/pmCPU.h`, `PM_DISPATCH_VERSION 102`) is identical in xnu-11417.140.69 and xnu-12377.121.6 (Tahoe), so here it loads from 24.6.0 up.
 - It and AMDRyzenCPUPowerManagement both call `pmKextRegister` with a dispatch table; XNU panics on the second ("Attempt to re-register power management interface"). New `installer/power-mendocino.sh enable|disable|restore` switches between them: MendocinoPowerManagement after Lilu, AMDRyzenCPUPowerManagement and SMCAMDProcessor disabled, idle boot-arg `-rmbpmidle-c1` (or `--mode c2|hlt`); config backup in `~/Radeon610M-backup/power-*`.
-- Installed on the Tahoe test laptop (C1) together with kext `0070`. **Not yet booted.**
+- On the Tahoe test laptop (26.7.3, C1, together with kext `0070`): the first boot showed `state=pending`, because the plugin's Lilu configuration allowed Sequoia only; with the maximum kernel set to Tahoe (the one local change), `mendocino-pmctl` reports `state=registered mode=c1-mwait ABI=102 dispatch=1 owns=1 CPUs=8`, MWAIT entries rising on all 8 threads, no fallback, no panic.
+- Kext `0070` on the same boot: `vcnguard: on (3/3 VCN channel commit hooks: decode, unified, encode)`.
 
 ### Hang guard covers video encode (2026-12-16)
 
