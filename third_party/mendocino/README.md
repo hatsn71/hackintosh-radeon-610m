@@ -6,3 +6,4 @@ CPU idle provider (C1 MWAIT, optional C2 SystemIO) for the Ryzen 5 7520U / Mendo
 - Copied unchanged; only the prebuilt `MendocinoPowerManagement.kext` and `build/` were left out. CI builds the kext with the same MacKernelSDK and Lilu 1.7.2 used for RembrandtGfx.
 - License: [`LICENSE`](LICENSE) (GPL-2.0, from the origin repository) and [`MendocinoPowerManagement/LICENSE.SMCAMDProcessor`](MendocinoPowerManagement/LICENSE.SMCAMDProcessor) for the reused idle infrastructure.
 - Its own documentation (in Spanish): [`MendocinoPowerManagement/README.md`](MendocinoPowerManagement/README.md).
+- Local change: `Sources/LiluPlugin.cpp` lets Lilu start the plugin on Tahoe as well (maximum kernel `KernelVersion::Tahoe` instead of `Sequoia`); the `pmDispatch` ABI is the same in both kernels.
