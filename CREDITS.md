@@ -43,6 +43,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## MendocinoPowerManagement (GPL-2.0)
+
+- Origin: [HarveyYasuo/hp-14-em0021la-sequoia](https://github.com/HarveyYasuo/hp-14-em0021la-sequoia), commit `5a4cae73051277ff2276876cfad53ecb9428fe61` (2026-12-06), `src/MendocinoPowerManagement` (0.4.2) and `src/MendocinoTelemetry/Shared/MendocinoCpu.h`.
+- Imported unchanged into [`third_party/mendocino/`](third_party/mendocino/) via [RLuf/hackintosh-radeon-610m-sequoia](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) commit `9221a35`, with the origin's `LICENSE` and `LICENSE.SMCAMDProcessor`. Separate kext, optional ([`installer/power-mendocino.sh`](installer/power-mendocino.sh)); RembrandtGfx does not use its code.
+
 ## Hardware Programming References (No Code Copied)
 
 - **Linux `amdgpu`** (v6.12; GPL-2.0 and MIT per file): register offsets and bitfields (`dcn_3_1_6_offset.h`, `dcn_3_1_6_sh_mask.h`), documented sequences (`hubp3_program_tiling`, OPTC, PSP, and GFX programming). Identical lines: 0.
