@@ -1,0 +1,38 @@
+From 64ecef91c76e9111d0370d617035d31bd111320a Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:56:05 +0700
+Subject: [PATCH] rmbxor0 in stage 3: HwlComputePipeBankXor -> 0 in the 610M's
+ working state (striped icons, broken text)
+
+The pipeBankXor fix (managed texture uploads and the GPU disagree about the
+pipe/bank XOR of 64KB-swizzled surfaces) was skipped in every probe stage,
+stage 3 included, so the 610M ran without it. Turn it on in stage 3;
+-rmbnoxor0 still keeps Apple's code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/umdpatch.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/umdpatch.cpp b/src/RembrandtGfx/umdpatch.cpp
+index 206d26a..8b41d27 100644
+--- a/src/RembrandtGfx/umdpatch.cpp
++++ b/src/RembrandtGfx/umdpatch.cpp
+@@ -147,7 +147,13 @@ void wrapCsValidatePage(void *vp, memory_object_t pager, memory_object_offset_t
+ }  // namespace
+ 
+ void umdRoute(KernelPatcher &patcher) {
+-	gDoXor = !rmbProbe() && !checkKernelArgument("-rmbnoxor0");
++	// Patch 0057: stage 3 is the 610M's working state and runs Apple's Metal driver, so it needs the
++	// pipeBankXor fix as much as the 680M did; only stages 1 and 2 (no accelerator) leave the UMD alone.
++	// Measured on the 610M (Tahoe 26.7.3, 0055 kext, fix off): managed textures uploaded with
++	// replaceRegion read back XOR-shifted by the GPU (texel (0,0) held (16,0), (32,32), ...) at every size
++	// from 64 px, in 25 of 46 textest cases; Finder icons came out striped and text in Chrome/Electron
++	// lost pieces of glyphs (glyph atlas). With the same 8 bytes patched in the test process: 46 of 46 ok.
++	gDoXor = (!rmbProbe() || rmbStage() == 3) && !checkKernelArgument("-rmbnoxor0");
+ 	gDoWf = checkKernelArgument("-rmbwalkfence2");  // patch 0030, also in probe stages
+ 	gDoPc = checkKernelArgument("-rmbpclines256");  // patch 0031
+ 	gDoNoBin = checkKernelArgument("-rmbnobinning");  // patch 0032
+-- 
+2.50.1 (Apple Git-155)
+

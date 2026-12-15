@@ -1,0 +1,244 @@
+From cba636b4e923014d52265e964f1ada479d420b71 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:09:15 +0700
+Subject: [PATCH] gopfb: refresh measured from OTG0's scan position, vbl tick
+ locked to the real vblank (0058)
+
+The refresh rate came from frames counted over IOSleep(500), times 2: only
+even values, and 62 Hz on a 60 Hz panel when the sleep ran long (macOS
+then ran at 61.9 Hz). It is now measured from OTG_STATUS_POSITION's
+OTG_VERT_COUNT (bits 14:0) in mHz and published as is (refreshRate, AGDC
+pixel clock).
+
+'vbl '/'fstr' came from a free-running IOSleep(16) (~61.7 Hz). The tick
+thread now sleeps to OTG0's vblank start from the scan position and fires
+once per real frame; a drift-free timer covers OTG0 off, and takes over
+for the boot if 120 ticks take over 1.25x their period. -rmbvbltimer
+keeps the old tick.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 153 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 145 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index ba5229a..9eb953a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -14,6 +14,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/graphics/IOGraphicsTypes.h>
+ 
+@@ -3394,6 +3395,7 @@ namespace gopfb {
+ struct Mode {
+ 	bool ok;
+ 	uint32_t w, h, rowBytes, depth, hz, htot, vtot;
++	uint32_t milliHz;  // patch 0058: measured refresh in mHz (0 = not measured); hz is it rounded
+ 	uint64_t consolePhys, hubpMc, fbBaseMc;
+ 	// Patch 0039: OTG0 H/V_BLANK_START_END, H/V_SYNC_A, H/V_SYNC_A_CNTL, raw (dcn_3_1_6_offset.h
+ 	// 0x1b2b, 0x1b2c, 0x1b2d, 0x1b36, 0x1b37, 0x1b38).
+@@ -3431,6 +3433,53 @@ void first(int what, const char *name, void *fb, uint64_t a = 0, uint64_t b = 0)
+ 	LOG("gopfb: first %s on fb%d (%llx, %llx)", name, i, a, b);
+ }
+ 
++// Patch 0058: refresh rate in mHz from OTG0's scan position. The old count (frames in IOSleep(500),
++// times 2) could only give even numbers and read 62 Hz when the sleep ran long: boot of 2026-12-15
++// on the 82X5 measured 60 then 62 Hz on the same panel, and macOS ran at 61.9 Hz (CVDisplayLink)
++// on a 60 Hz panel (2250x1132 total, 152.82 MHz in the earlier boots). Here OTG_STATUS_POSITION's
++// OTG_VERT_COUNT (0x1b4a bits 14:0; OTG_HORZ_COUNT is bits 30:16, dcn_3_1_6_sh_mask.h) is read about
++// every 2 ms for 500 ms; each step under 4 ms is shorter than a frame up to 240 Hz, so the lines it
++// moved are unambiguous.
++// Lines / (time * vtot) = refresh, to a few mHz. Falls back to the frame counter over 1 s, timed.
++uint32_t measureMilliHz(uint32_t vtot, uint32_t &ms, uint64_t &linesOut) {
++	constexpr uint32_t D = 0x34C0;
++	ms = 0, linesOut = 0;
++	if (vtot < 2 || vtot > 0x8000 || !(mmioRead(D + 0x1b41) & 1))
++		return 0;
++	uint64_t lines = 0, ns = 0, tPrev = mach_absolute_time(), tStart = tPrev;
++	uint32_t vPrev = mmioRead(D + 0x1b4a) & 0x7fff;
++	bool posOk = vPrev < vtot;
++	for (int i = 0; posOk && i < 250; i++) {
++		IOSleep(2);
++		uint32_t v = mmioRead(D + 0x1b4a) & 0x7fff;
++		uint64_t t = mach_absolute_time(), dns;
++		if (v >= vtot) {
++			posOk = false;
++			break;
++		}
++		absolutetime_to_nanoseconds(t - tPrev, &dns);
++		if (dns < 4000000ULL)
++			lines += (v + vtot - vPrev) % vtot, ns += dns;
++		vPrev = v, tPrev = t;
++	}
++	uint64_t total;
++	absolutetime_to_nanoseconds(mach_absolute_time() - tStart, &total);
++	ms = static_cast<uint32_t>(total / 1000000);
++	uint64_t mhz = 0;
++	if (posOk && ns >= 100000000ULL && lines)
++		mhz = lines * 1000000000000ULL / (ns * vtot), linesOut = lines;
++	if (mhz < 20000 || mhz > 240000) {  // no usable position: whole frames over 1 s, timed
++		uint32_t f0 = mmioRead(D + 0x1b4c) & 0xffffff;
++		uint64_t t0 = mach_absolute_time();
++		IOSleep(1000);
++		uint32_t f1 = mmioRead(D + 0x1b4c) & 0xffffff;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &total);
++		ms += static_cast<uint32_t>(total / 1000000), linesOut = 0;
++		mhz = total ? static_cast<uint64_t>((f1 - f0) & 0xffffff) * 1000000000000ULL / total : 0;
++	}
++	return mhz >= 20000 && mhz <= 240000 ? static_cast<uint32_t>(mhz) : 0;
++}
++
+ // Read once, before the first open (stage4aOpen) and again lazily if that did not run. Only reads.
+ void sample(bool measureHz) {
+ 	constexpr uint32_t D = 0x34C0, G0 = 0x1260;
+@@ -3461,14 +3510,17 @@ void sample(bool measureHz) {
+ 		if (!pe && (vp & 0x3fff)) {  // no console: fall back to the scanout registers
+ 			m.w = vp & 0x3fff, m.h = (vp >> 16) & 0x3fff, m.rowBytes = (pitch + 1) * 4, m.depth = 32;
+ 		}
+-		if (measureHz && (mmioRead(D + 0x1b41) & 1)) {
+-			uint32_t f0 = mmioRead(D + 0x1b4c) & 0xffffff;  // OTG0_OTG_STATUS_FRAME_COUNT, 24 bits
+-			IOSleep(500);
+-			m.hz = (((mmioRead(D + 0x1b4c) & 0xffffff) - f0) & 0xffffff) * 2;
++		if (measureHz) {
++			uint32_t ms;
++			uint64_t lines;
++			m.milliHz = measureMilliHz(m.vtot, ms, lines);
++			m.hz = (m.milliHz + 500) / 1000;
++			LOG("gopfb: refresh %u.%03u Hz, measured in %u ms (%s, %llu lines)", m.milliHz / 1000, m.milliHz % 1000, ms,
++			    lines ? "OTG0 scan position" : "OTG0 frame counter", lines);
+ 		}
+ 	}
+ 	if (m.hz < 20 || m.hz > 240)
+-		m.hz = 60;  // logged below; the VBL timer only paces callbacks
++		m.hz = 60, m.milliHz = 0;  // logged below; the VBL tick then runs on a 60 Hz timer
+ 	m.ok = m.w && m.h && m.rowBytes >= m.w * 4 && (m.depth == 32 || m.depth == 24);
+ 	gMode = m;
+ 	LOG("gopfb: mode %s: %ux%u rowBytes %u %u Hz%s", m.ok ? "inherited" : "NOT usable (enableController keeps refusing)", m.w, m.h,
+@@ -3565,9 +3617,91 @@ void gopFlipProgram(uint64_t a) {
+ 		OSIncrementAtomic(&gFlipBad);
+ }
+ 
++// Patch 0058: 'vbl ' and 'fstr' fired from IOSleep(1000 / hz): IOSleep(16) at 60 Hz, a free-running
++// ~61.7 Hz (CVDisplayLink median 16.22 ms) that drifts across the panel's real 60 Hz scan, so the
++// compositor drew about 2 frames a second that were never shown and its pacing beat against the
++// panel. Now each tick is one real vblank: the thread sleeps to an absolute deadline at OTG0's
++// vblank start (the larger V_BLANK_START_END field: 1126 of 1132 lines on the 82X5) from the scan
++// position, and fires once per frame. A wake up to half a frame late still fires for that frame; a
++// tick missed altogether fires late, once, without holding back the next one. OTG0 off or no
++// position: a drift-free timer at the measured rate. `-rmbvbltimer` = the old IOSleep tick.
++// First boot of 0058 (82X5, 2026-12-15) read OTG_HORZ_COUNT (bits 30:16) as the line: the measurement
++// fell back to the frame counter (59.992 Hz, right) but the tick slept up to two frames at a time and
++// CVDisplayLink ran at ~33 Hz. Guard: every 120 ticks, if they took over 1.25x the measured period
++// (150 periods), the scan is not trusted for the rest of the boot and the timer takes over. A window
++// longer than 400 periods (system sleep, a stall) is only restarted.
++bool gVblScanOff;
++uint64_t gVblWinStart;
++uint32_t gVblWinTicks;
++bool gVblTimer;
++IOLock *gVblLock;
++uint32_t gVblEvent;
++volatile uint32_t gVblLocked, gVblLate, gVblMissed, gVblTimed, gVblWakes;
++uint64_t gVblLast, gVblNext;
++
++void vblSleepUntil(uint64_t deadline) {
++	IOLockLock(gVblLock);
++	IOLockSleepDeadline(gVblLock, &gVblEvent, deadline, THREAD_UNINT);
++	IOLockUnlock(gVblLock);
++}
++
++void vblWait() {
++	constexpr uint32_t D = 0x34C0;
++	const Mode &m = gMode;
++	if (gVblTimer || !gVblLock) {
++		IOSleep(m.hz ? 1000 / m.hz : 16);
++		return;
++	}
++	uint64_t period;
++	nanoseconds_to_absolutetime(1000000000000ULL / (m.milliHz ? m.milliHz : 60000), &period);
++	uint32_t vtot = m.vtot, vbA = m.vBlank & 0x7fff, vbB = (m.vBlank >> 16) & 0x7fff, vbStart = vbA > vbB ? vbA : vbB;
++	uint64_t t0 = mach_absolute_time();
++	if (!gVblWinStart || t0 - gVblWinStart > period * 400) {
++		gVblWinStart = t0, gVblWinTicks = 0;
++	} else if (++gVblWinTicks == 120) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(t0 - gVblWinStart, &ns);
++		if (!gVblScanOff && t0 - gVblWinStart > period * 150) {
++			gVblScanOff = true;
++			LOG("gopfb: vbl: 120 ticks took %llu ms (%u.%03u Hz expected), scan position not trusted: timer from now on",
++			    ns / 1000000, m.milliHz / 1000, m.milliHz % 1000);
++		}
++		gVblWinStart = t0, gVblWinTicks = 0;
++	}
++	bool scan = !gVblScanOff && m.ok && vtot >= 2 && vtot <= 0x8000 && vbStart && vbStart < vtot && mmioAvailable() && (mmioRead(D + 0x1b41) & 1);
++	for (;;) {
++		uint32_t v = scan ? mmioRead(D + 0x1b4a) & 0x7fff : 0xffff;
++		uint64_t now = mach_absolute_time();
++		if (v >= vtot) {  // timer: steps of one period from the last deadline, restarted when far behind
++			uint64_t next = gVblNext && gVblNext + 2 * period > now ? gVblNext + period : now + period;
++			vblSleepUntil(next);
++			gVblNext = next, gVblLast = mach_absolute_time(), gVblTimed++;
++			return;
++		}
++		gVblNext = 0;
++		uint32_t since = (v + vtot - vbStart) % vtot;  // lines since the last vblank start
++		if (since < vtot / 2 && (!gVblLast || now - gVblLast > period / 2)) {
++			gVblLast = now, gVblLocked++;
++			if (since > vtot / 8)
++				gVblLate++;
++			return;
++		}
++		if (gVblLast && now - gVblLast > period * 3 / 2) {  // late tick for the frame missed; the next
++			gVblLast = now - period / 2, gVblMissed++;           // vblank still fires (userspace model:
++			return;                                             // 0 doubles, 1 lost in 36003 at 1% 12 ms stalls)
++		}
++		vblSleepUntil(now + (vtot - since + 2) * (period / vtot));  // 2 lines past the next vblank start
++		gVblWakes++;
++	}
++}
++
+ void tickThread(void *, wait_result_t) {
++	gVblTimer = checkKernelArgument("-rmbvbltimer");
++	gVblLock = gVblTimer ? nullptr : IOLockAlloc();
++	LOG("gopfb: vbl tick %s", gVblTimer ? "on the old IOSleep timer (-rmbvbltimer)" :
++	    gVblLock ? "locked to OTG0's vblank start (0058)" : "on the old IOSleep timer (no lock)");
+ 	for (;;) {
+-		IOSleep(gMode.hz ? 1000 / gMode.hz : 16);
++		vblWait();
+ 		gTicks++;
+ 		if (gFlipOn && gFlipPtr && gMode.ok) {
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr);
+@@ -3601,6 +3735,9 @@ void tickThread(void *, wait_result_t) {
+ 		if (gTicks == 600 || gTicks % 36000 == 0)
+ 			LOG("gopfb: tick %u, amtr transactions seen %u; flips written %d rejected %d (%d by polling), last surface %llx -> mc %llx", gTicks,
+ 			    gTxnSeen, gFlipOk, gFlipBad, gFlipPolled, gFlipLast, gFlipLastMc);
++		if (gTicks == 600 || gTicks % 36000 == 0)
++			LOG("gopfb: vbl %u.%03u Hz: %u on the scan (%u over 1/8 frame late), %u missed and fired late, %u on the timer; %u sleeps",
++			    gMode.milliHz / 1000, gMode.milliHz % 1000, gVblLocked, gVblLate, gVblMissed, gVblTimed, gVblWakes);
+ 	}
+ }
+ 
+@@ -3685,7 +3822,7 @@ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayM
+ 		return kIOReturnBadArgument;
+ 	info->nominalWidth = gMode.w;
+ 	info->nominalHeight = gMode.h;
+-	info->refreshRate = gMode.hz << 16;
++	info->refreshRate = gMode.milliHz ? static_cast<uint32_t>((static_cast<uint64_t>(gMode.milliHz) << 16) / 1000) : gMode.hz << 16;
+ 	info->maxDepthIndex = 0;
+ 	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
+ 	return kIOReturnSuccess;
+@@ -4093,7 +4230,7 @@ int buildV2(const Mode &m) {
+ 		return 4;
+ 	if (vsLo != 0 || !vsW || vsW > vbLo || vf + vsW > vb)
+ 		return 5;
+-	uint64_t clock = static_cast<uint64_t>(ht) * vt * m.hz;
++	uint64_t clock = static_cast<uint64_t>(ht) * vt * (m.milliHz ? m.milliHz : m.hz * 1000) / 1000;  // 0058: measured mHz
+ 	if (!clock)
+ 		return 6;
+ 	uint8_t v2[sizeof(gV2)] {};  // built locally, published to gV2 only when complete
+-- 
+2.50.1 (Apple Git-155)
+
