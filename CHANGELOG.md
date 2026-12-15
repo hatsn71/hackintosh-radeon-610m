@@ -13,7 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - The VCN probes of `0061`-`0068` run only with `-rmbvcndiag`.
 - `installer/features.sh status|on|off|restore` turns `hwcursor`, `vcndiag`, `wifilog`, `hibernate` and `gopflip` on or off in the boot-args, with a backup, and installs a newer staged kext first when a feature needs it.
 - `tools/morning-check.sh [--encode]`: kext, boot-args, cursor, disk log, CPU idle module, decode test (and optionally one encode), power draw on battery.
-- **Not yet booted on the hardware.**
+- **On the hardware** (Tahoe 26.7.3, Lenovo V14 G4 AMN): `convertCursorImage` found, `IOFBCursorInfo` filled, cursor images converted (8x8, 32x64), registers read back as written (`CONTROL 4000301`, `SIZE 200040`, DPP `CUR0_MODE 3`); the cursor looks and moves normally. The disk log left out 557 KB of Wi-Fi lines in the first minute. The CPU idle module ran in C2 on the same boots (`mode=c2-systemio`, no fallback).
 
 ### CPU power module: MendocinoPowerManagement (2026-12-16)
 
