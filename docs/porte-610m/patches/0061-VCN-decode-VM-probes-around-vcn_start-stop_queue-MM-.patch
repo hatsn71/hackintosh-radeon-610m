@@ -1,0 +1,253 @@
+From 370b9dbb39911444355e49071447d6e4a8b49115 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:19:04 +0700
+Subject: [PATCH] VCN decode: VM probes around vcn_start/stop_queue, MM hub
+ context 0 from the GC hub's behind -rmbmmctx0 (0061)
+
+First hardware decode (0060, AppleGVA forced to AMD with gvaForceAMDKE):
+VideoToolbox returned 120 frames of zeros, VCN0Dec 366 commands submitted,
+and the MM hub faulted: reads at 0x400010000/0x400030000 in vmid 0 (the
+VCN stack and context windows, 0x20000 apart) and writes at 0xfffffffff000
+in vmid 15. 0056 left context 0 of the accelerator's MM hub table on Navi
+offsets.
+
+- vcnVmProbe logs every enabled GC and MM context and which GC VMID maps
+  each faulting address, after vcn_start_queue and before vcn_stop_queue.
+- -rmbmmctx0: before vcn_start_queue, if GC context 0 maps 0x400010000 and
+  MM context 0 does not, MM context 0 gets GC's CNTL/base/start/end and the
+  MM TLB for vmid 0 is invalidated on engine 17 with its semaphore. The
+  stage 3 MMIO rules let exactly those registers through.
+- Kext label 0061.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/mmio.cpp       |  2 +-
+ src/RembrandtGfx/rmb.hpp        |  2 +
+ src/RembrandtGfx/vcn.cpp        | 73 ++++++++++++++++++++++++++++++---
+ src/RembrandtGfx/vmwatch.cpp    | 42 +++++++++++++++++++
+ 5 files changed, 113 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 1fb0c40..a80bbd7 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0060, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0061, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 1ea1a64..6915662 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -83,7 +83,7 @@ static bool gopFlipMayWrite(uint32_t reg) {
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+ 	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) &&
+-	    !(rmbStage() == 3 && displayGopBlMayWrite(reg))) {  // stages 1-3: only what the stage lists
++	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+ 			LOG("mmio: stage %u dropped write %x = %x (#%u)", rmbStage(), reg, value, dropped);
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index d9805a6..62e2291 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -196,6 +196,7 @@ bool smuVcnPowered();
+ bool vcnDecodeWanted();
+ bool vcnDecodeReady(char *why, size_t size);
+ bool vcnHung();
++bool mmCtx0MayWrite(uint32_t reg);  // 0061 (-rmbmmctx0): MM ctx0 and invalidate engine 17 only
+ // Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
+ // moved to MMHUB 2.3 offsets for VM contexts 1-15 and the invalidate engines.
+ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+@@ -219,6 +220,7 @@ void smuClockInit();
+ bool smuLiveClocks(uint32_t &gfx, uint32_t &fclk);  // patch 0054: PMFW GFXCLK/FCLK (MHz), cached 1 s
+ void smuWatchStop();  // patch 0036: stop the -rmbsmuclkwatch thread; 0053: take GFXOFF back (power handler)  // patch 0034: live wave state (PC, STATUS, counters) at a hang
+ extern bool gWaveDump;  // -rmbwavedump
++void vcnVmProbe(const char *why);  // 0061: GC/MM contexts and who maps the VCN fault addresses
+ void mmhubDump(const char *why);  // 0 when the context is disabled
+ void gartCensus(const char *when);
+ // Save the GART at S3 entry; on wake put back PTEs that were valid then and are zero now.
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index d3c7926..8791a9e 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -41,6 +41,59 @@ constexpr uint32_t VcnFwFlags = 0x300;  // what populateFirmwareDirectory gives
+ AmdFirmware gVcnFirmware;
+ bool gVcnFw;
+ uint32_t gServed;
++bool gVcnDecode;  // -rmbvcndecode (0060); declared here for the 0061 probes
++
++// Patch 0061 (-rmbmmctx0, needs -rmbvcndecode): MM hub VM context 0 from the GC hub's, before a VCN queue
++// starts. 0056 left context 0 of the accelerator's MM hub table on Navi offsets, so whatever Apple
++// programs there after HWLibs' init lands on other registers. Copied only when the GC hub's context 0
++// maps the VCN stack window that faulted (0x400010000) and the MM hub's does not; then MM TLB for
++// vmid 0 is invalidated on engine 17 with its semaphore (Linux gmc_v10_0_flush_vm_hub). The MM hub's
++// other client, the display, reads through the FB aperture, which is not translated in vmid 0.
++bool gMmCtx0;
++}  // namespace
++// mmio.cpp's stage 3 write rules do not cover the MM hub (0x1A000+): let exactly these through.
++bool mmCtx0MayWrite(uint32_t reg) {
++	return gMmCtx0 && (reg == 0x1A740 || (reg >= 0x1A940 && reg <= 0x1A945) || (reg >= 0x1AA88 && reg <= 0x1AA8A));
++}
++namespace {
++void mmCtx0Mirror(uint32_t call) {
++	if (!gMmCtx0 || !gVcnDecode)
++		return;
++	constexpr uint32_t G = 0x1260, M = 0x1A000;
++	auto g = [](uint32_t o) { return mmioRead(G + o); };
++	auto m = [](uint32_t o) { return mmioRead(M + o); };
++	// GC (gc_10_3_0): CONTEXT0_CNTL 0x15fc, PT_BASE 0x1667/8, START 0x1687/8, END 0x16a7/8.
++	// MM (mmhub_2_3_0): CONTEXT0_CNTL 0x740, PT_BASE 0x940/1, START 0x942/3, END 0x944/5.
++	uint64_t gs = (uint64_t)g(0x1688) << 32 | g(0x1687), ge = (uint64_t)g(0x16a8) << 32 | g(0x16a7);
++	uint64_t ms = (uint64_t)m(0x943) << 32 | m(0x942), me = (uint64_t)m(0x945) << 32 | m(0x944);
++	constexpr uint64_t Page = 0x400010000ULL >> 12;
++	bool gcHas = (g(0x15fc) & 1) && Page >= gs && Page <= ge, mmHas = (m(0x740) & 1) && Page >= ms && Page <= me;
++	if (!gcHas || mmHas) {
++		if (call <= 4)
++			LOG("mmctx0: start_queue #%u: GC ctx0 %llx-%llx %s, MM ctx0 %llx-%llx %s: not copied", call, gs, ge,
++			    gcHas ? "maps 0x400010000" : "does not map 0x400010000", ms, me, mmHas ? "maps it" : "does not");
++		return;
++	}
++	uint32_t before[7] {m(0x740), m(0x940), m(0x941), m(0x942), m(0x943), m(0x944), m(0x945)};
++	mmioWrite(M + 0x940, g(0x1667)), mmioWrite(M + 0x941, g(0x1668));
++	mmioWrite(M + 0x942, g(0x1687)), mmioWrite(M + 0x943, g(0x1688));
++	mmioWrite(M + 0x944, g(0x16a7)), mmioWrite(M + 0x945, g(0x16a8));
++	mmioWrite(M + 0x740, g(0x15fc));
++	// MMVM_INVALIDATE_ENG17: SEM 0xa00 + 8*17, REQ +1, ACK +2. REQ: PER_VMID bit 0 (vmid 0), FLUSH_TYPE 0,
++	// INVALIDATE_L2_PTES/L2_PDE0/1/2/L1_PTES (bits 19-23).
++	constexpr uint32_t Sem = 0xa00 + 8 * 17, Req = Sem + 1, Ack = Sem + 2;
++	bool sem = false;
++	for (int i = 0; i < 100000 && !sem; i++)
++		sem = m(Sem) & 1;
++	mmioWrite(M + Req, 1u | (0x1Fu << 19));
++	bool ack = false;
++	for (int i = 0; i < 100000 && !ack; i++)
++		ack = m(Ack) & 1;
++	mmioWrite(M + Sem, 0);
++	LOG("mmctx0: start_queue #%u: MM ctx0 cntl/base/start/end %x %x_%x %x_%x %x_%x -> GC's %x %x_%x %x_%x %x_%x; invalidate eng17 sem %s ack %s",
++	    call, before[0], before[2], before[1], before[4], before[3], before[6], before[5], m(0x740), m(0x941), m(0x940), m(0x943),
++	    m(0x942), m(0x945), m(0x944), sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
++}
+ 
+ // VCN 3.x registers (vcn_3_0_0_offset.h, BASE_IDX 1 = discovery base 0x7E00 on the 610M and Navi 23).
+ constexpr uint32_t VcnBase1 = 0x7E00;
+@@ -64,7 +117,9 @@ uint64_t wrapGetFirmware(uint64_t dir, uint64_t type, uint64_t name, uint64_t d,
+ 
+ // Logging wrappers, measurement only: return value and the VCN power state around HWLibs' VCN init.
+ // Arguments are opaque here (HWLibs' own structs). Each logs its first calls only.
+-#define VCN_WRAP(fn, limit)                                                                            \
++#define VCN_WRAP(fn, limit) VCN_WRAP_PROBE(fn, limit, false, false, (void)0)
++// Patch 0061: probe = vcnVmProbe before (pre) or after (post) the call, first `limit` calls, -rmbvcndecode only.
++#define VCN_WRAP_PROBE(fn, limit, pre, post, hook)                                                     \
+ 	mach_vm_address_t org_##fn;                                                                    \
+ 	uint32_t calls_##fn;                                                                           \
+ 	volatile uint32_t last_##fn = 0xffffffff;                                                      \
+@@ -72,7 +127,12 @@ uint64_t wrapGetFirmware(uint64_t dir, uint64_t type, uint64_t name, uint64_t d,
+ 		uint32_t i = ++calls_##fn;                                                             \
+ 		if (i <= (limit))                                                                      \
+ 			vcnStatusLog(">> " #fn);                                                       \
++		if ((pre) && gVcnDecode && i <= (limit))                                               \
++			vcnVmProbe("before " #fn);                                                     \
++		hook;                                                                                  \
+ 		auto r = reinterpret_cast<Fn6>(org_##fn)(a, b, c, d, e, f);                            \
++		if ((post) && gVcnDecode && i <= (limit))                                              \
++			vcnVmProbe("after " #fn);                                                      \
+ 		last_##fn = static_cast<uint32_t>(r);                                                  \
+ 		if (i <= (limit)) {                                                                    \
+ 			LOG("vcnfw: << " #fn " #%u = %llx", i, r & 0xFFFFFFFF);                        \
+@@ -86,13 +146,13 @@ VCN_WRAP(engine_vcn_submit_sram, 4)
+ VCN_WRAP(engine_wait_vcn_fw_loaded, 8)
+ // Patch 0060: where a decode session starts the VCPU (HWLibs starts it on demand, not at init; step 1).
+ VCN_WRAP(vcn_create_queue, 8)
+-VCN_WRAP(vcn_start_queue, 8)
+-VCN_WRAP(vcn_stop_queue, 8)
++VCN_WRAP_PROBE(vcn_start_queue, 4, false, true, mmCtx0Mirror(i))
++VCN_WRAP_PROBE(vcn_stop_queue, 4, true, false, (void)0)
+ #undef VCN_WRAP
+ 
+ // Patch 0060 (-rmbvcndecode), step 3 of hardware video: show the video engine to VideoToolbox only on a
+ // boot where steps 1 and 2 worked, and hide it again the moment Apple's driver reports a VCN hang.
+-bool gVcnDecode, gTdrRouted, gHangRouted;
++bool gTdrRouted, gHangRouted;
+ volatile bool gVcnHung;
+ volatile bool gMmhubRemapped;
+ mach_vm_address_t orgVcnTdr, orgVcnHangDump;
+@@ -174,12 +234,13 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 		patcher.clearError();
+ 	}
+ 	gVcnDecode = checkKernelArgument("-rmbvcndecode");
++	gMmCtx0 = gVcnDecode && checkKernelArgument("-rmbmmctx0");
+ 	if (gVcnDecode) {
+ 		KernelPatcher::RouteRequest tdr {"_vcn_notify_tdr", wrapVcnTdr, orgVcnTdr};
+ 		gTdrRouted = patcher.routeMultiple(index, &tdr, 1, address, size);
+ 		patcher.clearError();
+-		LOG("vcndecode: on (-rmbvcndecode): video goes back to VideoToolbox once VCN is ready; HWLibs vcn_notify_tdr %s",
+-		    gTdrRouted ? "watched" : "NOT routed");
++		LOG("vcndecode: on (-rmbvcndecode): video goes back to VideoToolbox once VCN is ready; HWLibs vcn_notify_tdr %s; "
++		    "MM ctx0 from GC at queue start %s", gTdrRouted ? "watched" : "NOT routed", gMmCtx0 ? "on (-rmbmmctx0)" : "off");
+ 	}
+ }
+ 
+diff --git a/src/RembrandtGfx/vmwatch.cpp b/src/RembrandtGfx/vmwatch.cpp
+index 486f875..9eb3fc8 100644
+--- a/src/RembrandtGfx/vmwatch.cpp
++++ b/src/RembrandtGfx/vmwatch.cpp
+@@ -597,6 +597,48 @@ void mmhubDump(const char *why) {
+ 	LOG("mmhub: %s: enabled contexts%s", why, n ? buf : " none");
+ }
+ 
++// Patch 0061 (-rmbvcndecode), measurement only, around HWLibs vcn_start_queue / vcn_stop_queue. First
++// decode on the 610M (2026-12-15, 0060 with gvaForceAMDKE): VideoToolbox decoded 120 frames of zeros
++// while the MM hub reported VM faults: reads at 0x400010000 / 0x400030000 in vmid 0 (VCN stack and
++// context windows, 0x20000 = AMDGPU_VCN_STACK_SIZE apart) and writes at 0xfffffffff000 in vmid 15.
++// Logs every enabled GC and MM context, then which GC VMID maps each of those addresses.
++void vcnVmProbe(const char *why) {
++	char buf[600];
++	int n = 0;
++	for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 70; v++) {
++		uint32_t c = gc(ctxCntl(v));
++		if (c & 1)
++			n += snprintf(buf + n, sizeof(buf) - n, " %u:%x b%llx s%llx e%llx", v, c, reg64(ptBaseLo(v)), reg64(ptStartLo(v)),
++			              reg64(ptStartLo(v) + 0x20));
++	}
++	buf[n] = 0;
++	LOG("vcnvm: %s: GC contexts%s; GC fault status %x addr %x_%x", why, n ? buf : " none", gc(FaultStatus), gc(FaultHi), gc(FaultLo));
++	mmhubDump(why);
++	constexpr uint32_t Mm = 0x1A000;
++	n = 0;
++	for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 70; v++) {
++		uint32_t c = mmioRead(Mm + 0x740 + v);
++		if (c & 1)
++			n += snprintf(buf + n, sizeof(buf) - n, " %u:e%x_%x", v, mmioRead(Mm + 0x945 + 8 * v), mmioRead(Mm + 0x944 + 8 * v));
++	}
++	buf[n] = 0;
++	LOG("vcnvm: %s: MM context ends%s", why, n ? buf : " none");
++	const uint64_t vas[] {0x400010000ULL, 0x400030000ULL, 0xfffffffff000ULL};
++	for (auto va : vas) {
++		n = 0;
++		for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 60; v++) {
++			if (!(gc(ctxCntl(v)) & 1) || va < (reg64(ptStartLo(v)) << 12) || va > ((reg64(ptStartLo(v) + 0x20) << 12) | 0xFFF))
++				continue;
++			auto x = walk(v << 20, va >> 12, false);
++			n += snprintf(buf + n, sizeof(buf) - n, " vmid %u %s", v, x.ok ? "" : "unmapped");
++			if (x.ok)
++				n += snprintf(buf + n, sizeof(buf) - n, "%s %llx (pte %llx)", x.sys ? "sys" : "vram", x.addr, x.pte);
++		}
++		buf[n] = 0;
++		LOG("vcnvm: %s: va %llx:%s", why, va, n ? buf : " in no enabled GC context's range");
++	}
++}
++
+ // Patch 0033 (-rmbhdpwatch), called at a GPU hang: the VS/PS shader addresses the chip holds
+ // (SPI_SHADER_PGM_LO/HI_VS 0x19e8/9, _PS 0x19a8/9, gc_10_3_0_offset.h; GPU VA = LO << 8 | HI << 40),
+ // plus the addresses seen in the 3D hang IBs, walked in every enabled VMID; 64 bytes of each shader.
+-- 
+2.50.1 (Apple Git-155)
+

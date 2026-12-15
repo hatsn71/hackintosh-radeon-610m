@@ -1,0 +1,125 @@
+From 5565bc5963c28cd2357049211a59f3e678067600 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:33:50 +0700
+Subject: [PATCH 69/69] -rmbmmhubcfg: MM hub TLB/L2/fault setup copied from the
+ GC hub (0069)
+
+0068 at boot showed MMHUB 2.3's hub-wide setup at its power-on values,
+because HWLibs programs the MM hub as MMHUB 2.1 on other offsets, while the
+GC hub has what HWLibs meant:
+
+  MX_L1_TLB_CNTL  MM 1d19      GC 1d59      MM lacks ENABLE_ADVANCED_DRIVER_MODEL
+  L2_CNTL         MM c0601     GC c0603     MM lacks ENABLE_L2_FRAGMENT_PROCESSING
+  L2_CNTL3        MM 80100007  GC 80120007  MM BIGK fragment size 0, GC 4
+  PF_CNTL/CNTL2   MM 3ffffffc/a0000  GC 1ffc/0  MM: retry-fault interrupts
+
+The GART PTEs of HWLibs' VCN buffers are VALID|SYSTEM|SNOOPED, MTYPE UC,
+so snooping is not the gap there.
+
+With -rmbmmhubcfg (and -rmbvcndecode), once before the first VCN queue
+starts, those five MM registers get the GC hub's values, then all L1 TLBs
+and the L2 cache are invalidated (MMVM_L2_CNTL2 bits 0-1) and vmid 0 on
+engine 17. The stage-3 write filter lets exactly these registers through.
+
+Kext label 0069.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/vcn.cpp        | 42 +++++++++++++++++++++++++++++++--
+ 2 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 0868226..29a68d8 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1372,7 +1372,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0068, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0069, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 81dcd6d..66aae3b 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -53,10 +53,12 @@ bool gVcnDecode;  // -rmbvcndecode (0060); declared here for the 0061 probes
+ bool gMmCtx0, gMmAgp;
+ }  // namespace
+ // mmio.cpp's stage 3 write rules do not cover the MM hub (0x1A000+): let exactly these through.
++bool gMmHubCfg;  // patch 0069 (-rmbmmhubcfg)
+ bool mmCtx0MayWrite(uint32_t reg) {
+ 	bool eng17 = reg >= 0x1AA88 && reg <= 0x1AA8A;
++	bool cfg = reg == 0x1A8F3 || (reg >= 0x1A700 && reg <= 0x1A702) || reg == 0x1A708 || reg == 0x1A709;
+ 	return (gMmCtx0 && (reg == 0x1A740 || (reg >= 0x1A940 && reg <= 0x1A945) || eng17)) ||
+-	       (gMmAgp && ((reg >= 0x1A8EE && reg <= 0x1A8F1) || eng17));
++	       (gMmAgp && ((reg >= 0x1A8EE && reg <= 0x1A8F1) || eng17)) || (gMmHubCfg && (cfg || eng17));
+ }
+ namespace {
+ // MM TLB invalidate for vmid 0 on engine 17 with its semaphore (Linux gmc_v10_0_flush_vm_hub). REQ:
+@@ -84,6 +86,39 @@ bool mmInvalidateVmid0(bool &sem) {
+ // (the carve-out's physical base) for the size of FB_LOCATION; AGP_BOT = AGP_BASE = that base >> 24, so
+ // MC == physical. SYSTEM_APERTURE_LOW comes down to the base so the aperture covers it (Linux: min of
+ // fb_start and agp_start). Then vmid 0 is invalidated. The display reads the FB aperture, not changed.
++// Patch 0069 (-rmbmmhubcfg). 0068 at boot: HWLibs drives the MM hub as MMHUB 2.1 on other offsets,
++// so MMHUB 2.3's hub-wide setup is the power-on one, unlike the GC hub HWLibs did program:
++//   MX_L1_TLB_CNTL  MM 1d19 GC 1d59  (MM lacks ENABLE_ADVANCED_DRIVER_MODEL, bit 6; Linux sets it)
++//   L2_CNTL         MM c0601 GC c0603 (MM lacks ENABLE_L2_FRAGMENT_PROCESSING)
++//   L2_CNTL3        MM 80100007 GC 80120007 (MM L2_CACHE_BIGK_FRAGMENT_SIZE 0, GC 4)
++//   PF_CNTL / CNTL2 MM 3ffffffc / a0000 GC 1ffc / 0 (MM: retry-fault interrupts for every client)
++// Once, before the first VCN queue starts: copy those five registers from the GC hub (what HWLibs
++// meant for both hubs), then invalidate all L1 TLBs and the L2 cache (L2_CNTL2 bits 0-1) and vmid 0.
++void mmHubCfgMirror(uint32_t call) {
++	static bool done;
++	if (!gMmHubCfg || !gVcnDecode || done)
++		return;
++	done = true;
++	constexpr uint32_t M = 0x1A000, G = 0x1260;
++	struct Pair {
++		const char *name;
++		uint32_t mm, gc;
++	} const pairs[] {{"L1_TLB", 0x8f3, 0x1703}, {"L2_CNTL", 0x700, 0x15bc}, {"L2_CNTL3", 0x702, 0x15be}, {"PF_CNTL", 0x708, 0x15c4},
++	                 {"PF_CNTL2", 0x709, 0x15c5}};
++	char buf[400];
++	int o = 0;
++	for (auto &p : pairs) {
++		uint32_t before = mmioRead(M + p.mm), want = mmioRead(G + p.gc);
++		if (before != want)
++			mmioWrite(M + p.mm, want);
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " %s %x->%x", p.name, before, mmioRead(M + p.mm));
++	}
++	mmioWrite(M + 0x701, mmioRead(M + 0x701) | 3u);  // INVALIDATE_ALL_L1_TLBS | INVALIDATE_L2_CACHE
++	bool sem, ack = mmInvalidateVmid0(sem);
++	LOG("mmhubcfg: start_queue #%u: MM hub setup copied from the GC hub:%s; L1/L2 invalidated, eng17 sem %s ack %s", call, buf,
++	    sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
++}
++
+ void mmAgpCarve(uint32_t call) {
+ 	static bool done;
+ 	if (!gMmAgp || !gVcnDecode || done)
+@@ -189,7 +224,7 @@ VCN_WRAP(engine_vcn_submit_sram, 4)
+ VCN_WRAP(engine_wait_vcn_fw_loaded, 8)
+ // Patch 0060: where a decode session starts the VCPU (HWLibs starts it on demand, not at init; step 1).
+ VCN_WRAP(vcn_create_queue, 8)
+-VCN_WRAP_PROBE(vcn_start_queue, 4, false, true, (mmAgpCarve(i), mmCtx0Mirror(i)))
++VCN_WRAP_PROBE(vcn_start_queue, 4, false, true, (mmHubCfgMirror(i), mmAgpCarve(i), mmCtx0Mirror(i)))
+ VCN_WRAP_PROBE(vcn_stop_queue, 4, true, false, (void)0)
+ #undef VCN_WRAP
+ 
+@@ -527,6 +562,9 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 	gVcnDecode = checkKernelArgument("-rmbvcndecode");
+ 	gMmCtx0 = gVcnDecode && checkKernelArgument("-rmbmmctx0");
+ 	gMmAgp = gVcnDecode && checkKernelArgument("-rmbvcnagp");
++	gMmHubCfg = gVcnDecode && checkKernelArgument("-rmbmmhubcfg");
++	if (gMmHubCfg)
++		LOG("mmhubcfg: on (-rmbmmhubcfg): MM hub TLB/L2/fault setup copied from the GC hub before the first VCN queue starts");
+ 	if (gVcnDecode) {
+ 		KernelPatcher::RouteRequest tdr {"_vcn_notify_tdr", wrapVcnTdr, orgVcnTdr};
+ 		gTdrRouted = patcher.routeMultiple(index, &tdr, 1, address, size);
+-- 
+2.50.1 (Apple Git-155)
+

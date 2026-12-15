@@ -1,0 +1,244 @@
+From 505ded60852117d33c1e665743db39bb367f0bc1 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:48:37 +0700
+Subject: [PATCH] -rmbvcndecode: give video back to VideoToolbox once VCN is
+ ready, hide it again on a VCN hang (hardware video, step 3)
+
+noVideoEngine still hides the video properties at once, and now keeps a
+copy. With -rmbvcndecode it gives them back when this boot shows every
+piece steps 1 and 2 proved: VCN firmware served, vcn_hw_init 0, PowerUpVcn
+accepted, MM hub table on MMHUB 2.3. Not ready after 120 s: hidden for the
+boot. HWLibs vcn_notify_tdr and AMDVCN3HWEngine::dumpEngineHangState are
+watched; either one hides video again. vcn_create_queue/start_queue/
+stop_queue are logged with the VCN power and status registers. Only one
+noVideoEngine thread runs. Kext label 0060.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 42 +++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/rmb.hpp        |  5 +++
+ src/RembrandtGfx/vcn.cpp        | 55 +++++++++++++++++++++++++++++++++
+ 4 files changed, 103 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 9eb953a..09f4eec 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2644,12 +2644,18 @@ bool isVideoKey(const char *k) {
+ 	       !strcmp(k, "IODVDBundleName");
+ }
+ 
++// Patch 0060: what was stripped, so -rmbvcndecode can give it back once VCN is ready.
++OSDictionary *gHiddenVideo;
++
+ unsigned stripVideoProps(IORegistryEntry *accel) {
+ 	unsigned n = 0;
+ 	auto props = accel->dictionaryWithProperties();
+ 	auto iter = props ? OSCollectionIterator::withCollection(props) : nullptr;
+ 	while (auto key = iter ? OSDynamicCast(OSSymbol, iter->getNextObject()) : nullptr) {
+ 		if (isVideoKey(key->getCStringNoCopy())) {
++			if (gHiddenVideo)
++				if (auto v = props->getObject(key))
++					gHiddenVideo->setObject(key, v);
+ 			accel->removeProperty(key);
+ 			n++;
+ 		}
+@@ -2660,6 +2666,9 @@ unsigned stripVideoProps(IORegistryEntry *accel) {
+ }
+ 
+ void noVideoEngine(void *, wait_result_t) {
++	static volatile SInt32 running;  // 0060: one thread owns the properties (two call sites start it)
++	if (OSIncrementAtomic(&running))
++		return;
+ 	constexpr uint64_t Timeout = 120ULL * 1000 * 1000 * 1000;
+ 	auto matching = IOService::serviceMatching("AMDRadeonX6000_AMDNavi23GraphicsAccelerator");
+ 	auto accel = matching ? IOService::waitForMatchingService(matching, Timeout) : nullptr;
+@@ -2668,12 +2677,45 @@ void noVideoEngine(void *, wait_result_t) {
+ 		LOG("novcn: no accelerator");
+ 		return;
+ 	}
++	bool decode = vcnDecodeWanted();
++	if (decode)
++		gHiddenVideo = OSDictionary::withCapacity(16);
+ 	LOG("novcn: hid %u hardware video properties (VideoToolbox uses software codecs)", stripVideoProps(accel));
+ 	// The driver may publish more at runtime (engine powerUp); keep them off for the whole boot
+ 	// (patch 0028c: the hang of 26/11 00:23 came at 4 min 08 s, after the old 3 min window):
+ 	// every second for 3 min, then every 5 s.
++	// Patch 0060 (-rmbvcndecode): hidden first as always, so nothing reaches VCN before the checks. Once
++	// vcnDecodeReady (firmware, vcn_hw_init 0, PowerUpVcn, MM hub table on MMHUB 2.3), the saved
++	// properties go back and are no longer stripped; a VCN hang (vcnHung) hides them again for good.
++	// Not ready 120 s after the accelerator appeared: hidden for the rest of the boot, as without it.
++	bool shown = false, gaveUp = !decode || !gHiddenVideo;
++	char why[200];
+ 	for (int i = 0;; i++) {
+ 		IOSleep(i < 180 ? 1000 : 5000);
++		if (!gaveUp && !shown && vcnDecodeReady(why, sizeof(why))) {
++			unsigned n = 0;
++			auto iter = OSCollectionIterator::withCollection(gHiddenVideo);
++			while (auto key = iter ? OSDynamicCast(OSSymbol, iter->getNextObject()) : nullptr)
++				if (auto v = gHiddenVideo->getObject(key))
++					accel->setProperty(key, v), n++;
++			OSSafeReleaseNULL(iter);
++			shown = n > 0;
++			LOG("vcndecode: VCN ready at +%d s (%s): %u video properties given back to VideoToolbox", i + 1, why, n);
++			if (!shown)
++				gaveUp = true;
++		} else if (!gaveUp && !shown && i + 1 >= 120) {
++			vcnDecodeReady(why, sizeof(why));
++			LOG("vcndecode: VCN not ready 120 s after the accelerator (%s): video stays hidden", why);
++			gaveUp = true;
++		}
++		if (shown && vcnHung()) {
++			shown = false, gaveUp = true;
++			LOG("vcndecode: VCN hang reported: %u video properties hidden again (VideoToolbox back to software)",
++			    stripVideoProps(accel));
++			continue;
++		}
++		if (shown)
++			continue;
+ 		if (auto n = stripVideoProps(accel))
+ 			LOG("novcn: hid %u more video properties at +%d s", n, i + 1);
+ 	}
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 7c86613..1fb0c40 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0056, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0060, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 9a04a5e..d9805a6 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -191,6 +191,11 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ bool vcnFwEnabled();
+ void vcnStatusLog(const char *why);
+ bool smuVcnPowered();
++// Patch 0060 (-rmbvcndecode, vcn.cpp): step 3 of hardware video. noVideoEngine (display.cpp) gives the
++// video properties back only when vcnDecodeReady, and hides them again once vcnHung.
++bool vcnDecodeWanted();
++bool vcnDecodeReady(char *why, size_t size);
++bool vcnHung();
+ // Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
+ // moved to MMHUB 2.3 offsets for VM contexts 1-15 and the invalidate engines.
+ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 36885a3..d3c7926 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -67,11 +67,13 @@ uint64_t wrapGetFirmware(uint64_t dir, uint64_t type, uint64_t name, uint64_t d,
+ #define VCN_WRAP(fn, limit)                                                                            \
+ 	mach_vm_address_t org_##fn;                                                                    \
+ 	uint32_t calls_##fn;                                                                           \
++	volatile uint32_t last_##fn = 0xffffffff;                                                      \
+ 	uint64_t wrap_##fn(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {   \
+ 		uint32_t i = ++calls_##fn;                                                             \
+ 		if (i <= (limit))                                                                      \
+ 			vcnStatusLog(">> " #fn);                                                       \
+ 		auto r = reinterpret_cast<Fn6>(org_##fn)(a, b, c, d, e, f);                            \
++		last_##fn = static_cast<uint32_t>(r);                                                  \
+ 		if (i <= (limit)) {                                                                    \
+ 			LOG("vcnfw: << " #fn " #%u = %llx", i, r & 0xFFFFFFFF);                        \
+ 			vcnStatusLog("<< " #fn);                                                       \
+@@ -82,11 +84,46 @@ VCN_WRAP(vcn_sw_init, 4)
+ VCN_WRAP(vcn_hw_init, 4)
+ VCN_WRAP(engine_vcn_submit_sram, 4)
+ VCN_WRAP(engine_wait_vcn_fw_loaded, 8)
++// Patch 0060: where a decode session starts the VCPU (HWLibs starts it on demand, not at init; step 1).
++VCN_WRAP(vcn_create_queue, 8)
++VCN_WRAP(vcn_start_queue, 8)
++VCN_WRAP(vcn_stop_queue, 8)
+ #undef VCN_WRAP
+ 
++// Patch 0060 (-rmbvcndecode), step 3 of hardware video: show the video engine to VideoToolbox only on a
++// boot where steps 1 and 2 worked, and hide it again the moment Apple's driver reports a VCN hang.
++bool gVcnDecode, gTdrRouted, gHangRouted;
++volatile bool gVcnHung;
++volatile bool gMmhubRemapped;
++mach_vm_address_t orgVcnTdr, orgVcnHangDump;
++uint64_t wrapVcnTdr(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (!gVcnHung)
++		LOG("vcndecode: HWLibs vcn_notify_tdr: VCN timed out, video hidden from VideoToolbox again");
++	gVcnHung = true;
++	vcnStatusLog("vcn_notify_tdr");
++	return reinterpret_cast<Fn6>(orgVcnTdr)(a, b, c, d, e, f);
++}
++uint64_t wrapVcnHangDump(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (!gVcnHung)
++		LOG("vcndecode: AMDVCN3HWEngine::dumpEngineHangState: VCN hang, video hidden from VideoToolbox again");
++	gVcnHung = true;
++	vcnStatusLog("dumpEngineHangState");
++	return reinterpret_cast<Fn6>(orgVcnHangDump)(a, b, c, d, e, f);
++}
++
+ }  // namespace
+ 
+ bool vcnFwEnabled() { return gVcnFw; }
++bool vcnDecodeWanted() { return gVcnDecode; }
++bool vcnHung() { return gVcnHung; }
++// Every piece steps 1 and 2 proved on the hardware, measured again at this boot.
++bool vcnDecodeReady(char *why, size_t size) {
++	bool fw = gVcnFw && gServed > 0, hw = last_vcn_hw_init == 0, pwr = smuVcnPowered(), mm = gMmhubRemapped;
++	snprintf(why, size, "firmware %s, vcn_hw_init %x, PowerUpVcn %s, MM hub table %s, hang hooks %s/%s", fw ? "served" : "NOT served",
++	         last_vcn_hw_init, pwr ? "accepted" : "NOT accepted", mm ? "on MMHUB 2.3" : "NOT remapped", gTdrRouted ? "tdr" : "-",
++	         gHangRouted ? "dump" : "-");
++	return gVcnDecode && fw && hw && pwr && mm && !gVcnHung;
++}
+ 
+ // PGFSM and POWER_STATUS are the VCN power controller's own registers, readable while the engine is
+ // gated (Linux polls them to ungate). UVD_STATUS and VCPU_CNTL only once our PowerUpVcn was accepted.
+@@ -127,12 +164,23 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 		{"_vcn_hw_init", wrap_vcn_hw_init, org_vcn_hw_init},
+ 		{"_engine_vcn_submit_sram", wrap_engine_vcn_submit_sram, org_engine_vcn_submit_sram},
+ 		{"_engine_wait_vcn_fw_loaded", wrap_engine_wait_vcn_fw_loaded, org_engine_wait_vcn_fw_loaded},
++		{"_vcn_create_queue", wrap_vcn_create_queue, org_vcn_create_queue},
++		{"_vcn_start_queue", wrap_vcn_start_queue, org_vcn_start_queue},
++		{"_vcn_stop_queue", wrap_vcn_stop_queue, org_vcn_stop_queue},
+ 	};
+ 	for (auto &r : diag) {
+ 		if (!patcher.routeMultiple(index, &r, 1, address, size))
+ 			LOG("vcnfw: %s not routed (err %d), not logged", r.symbol, patcher.getError());
+ 		patcher.clearError();
+ 	}
++	gVcnDecode = checkKernelArgument("-rmbvcndecode");
++	if (gVcnDecode) {
++		KernelPatcher::RouteRequest tdr {"_vcn_notify_tdr", wrapVcnTdr, orgVcnTdr};
++		gTdrRouted = patcher.routeMultiple(index, &tdr, 1, address, size);
++		patcher.clearError();
++		LOG("vcndecode: on (-rmbvcndecode): video goes back to VideoToolbox once VCN is ready; HWLibs vcn_notify_tdr %s",
++		    gTdrRouted ? "watched" : "NOT routed");
++	}
+ }
+ 
+ //
+@@ -207,6 +255,7 @@ uint64_t wrapMmhubFill(uint64_t hub, uint64_t regs, uint64_t c, uint64_t d, uint
+ 	for (uint32_t j = 0; j < NumEng; j++)
+ 		for (uint32_t k = 0; k < 5; k++)
+ 			field(regs, EngOff + EngStride * j + 4 * k) = gMmhubBase1 + mm23Eng(k, j);
++	gMmhubRemapped = true;
+ 	LOG("mmhub23: fillVMRegisters #%u: MM hub table on MMHUB 2.3 offsets (base %#x, was base0 %#x): CONTEXT1 base/cntl %#x/%#x, "
+ 	    "ENG5 req/ack %#x/%#x, ENG6 req/ack %#x/%#x; header and CONTEXT0 kept (L1_TLB_CNTL %#x, CONTEXT0_CNTL %#x)",
+ 	    call, gMmhubBase1, base0, field(regs, CtxOff + CtxStride), field(regs, CtxOff + CtxStride + 24),
+@@ -249,6 +298,12 @@ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 		return;
+ 	}
+ 	patcher.clearError();
++	if (checkKernelArgument("-rmbvcndecode")) {
++		KernelPatcher::RouteRequest hang {"__ZN30AMDRadeonX6000_AMDVCN3HWEngine19dumpEngineHangStateEb", wrapVcnHangDump, orgVcnHangDump};
++		gHangRouted = patcher.routeMultiple(index, &hang, 1, address, size);
++		patcher.clearError();
++		LOG("vcndecode: AMDVCN3HWEngine::dumpEngineHangState %s", gHangRouted ? "watched" : "NOT routed");
++	}
+ 	thread_t t;
+ 	if (kernel_thread_start(mmhubLater, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+-- 
+2.50.1 (Apple Git-155)
+

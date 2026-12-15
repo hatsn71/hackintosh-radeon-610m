@@ -1,0 +1,246 @@
+From b38dbffe9628386635e29e390f3c6b26ec9d50f3 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:31:27 +0700
+Subject: [PATCH] -rmbmmhub23: the accelerator's MM hub table on MMHUB 2.3
+ offsets (hardware video, step 2)
+
+VCN reaches memory through the MM hub. AMDNavi23Hardware::newMMHub creates AMDMMHub_2_1_1, and its
+fillVMRegisters(AMD_GFX10_VM_REGS_PER_HUB *) fills the table that AMDGFX10VMM uses to program VM
+contexts and to invalidate TLBs (prepareVMInvalidateRequest: engines 5 and 6; programAndInvalidateVM
+by CPU MMIO, the SDMA VM packets by POLL_REGMEM on the ACK register). The table holds Navi MMHUB
+2.0/2.1 offsets on discovery base 0. The 610M's MMHUB (discovery v2.4.0, which Linux drives with
+mmhub_v2_3, gmc_v10_0.c) has all of these registers elsewhere, on base 1 (mmhub_2_3_0_offset.h).
+An MM-hub invalidate therefore polls a register that never acks, which is the VMPT/SDMA0_PAGE hang
+upstream described for hardware video.
+
+With -rmbmmhub23 (stage 3; off by default):
+- AMDMMHub_2_1_1::fillVMRegisters is wrapped. After Apple's fill, VM contexts 1-15 (PAGE_TABLE
+  BASE/START/END LO/HI and CNTL) and the 18 invalidate engines (ADDR_RANGE LO/HI, REQ, ACK, SEM) get
+  their MMHUB 2.3 offsets on base 1 (0x1a000 on the 610M, read from the discovery table, hw_id 34,
+  only for v2.3.x/2.4.x).
+- The header (L1_TLB_CNTL, which initializeTlbRegs writes, the L2 and fault registers) and context 0
+  (VMID 0, the GART the display reads through, which HWLibs' mmhub_2_3_0_initialize_registers already
+  set up) keep Apple's values, so nothing that runs today changes for them.
+- Before changing anything, every moved field is checked against base0 + its Navi offset. If one
+  differs (another macOS), the table is left as it is and the mismatch is logged.
+- Layouts checked: 195 remapped fields against mmhub_2_3_0_offset.h and the Navi side against
+  mmhub_2_0_0_offset.h and the disassembly; table size 0x358 = hub stride in AMDGFX10VMM. The
+  INVALIDATE_ENG REQ/ACK/SEM bit fields are identical in 2.0 and 2.3; CONTEXT_CNTL 2.3 only adds
+  bits 23-24.
+- 60 s after the route, a read-only mmhubDump logs the real MMHUB 2.3 contexts.
+
+Video stays hidden from VideoToolbox (noVideoEngine) in this step. Stage 3 build marker: patch 0056.
+Symbols checked on Tahoe 26.7.3 (25G342); not yet run on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/ipdisc.cpp     |  13 ++++
+ src/RembrandtGfx/kern_start.cpp |   7 +-
+ src/RembrandtGfx/rmb.hpp        |   4 ++
+ src/RembrandtGfx/vcn.cpp        | 121 ++++++++++++++++++++++++++++++++
+ 4 files changed, 143 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/ipdisc.cpp b/src/RembrandtGfx/ipdisc.cpp
+index 943e584..b1c5c90 100644
+--- a/src/RembrandtGfx/ipdisc.cpp
++++ b/src/RembrandtGfx/ipdisc.cpp
+@@ -397,6 +397,19 @@ void ipDiscProbe(IOService *svc) {
+ 	probe(svc, false);
+ }
+ 
++// Patch 0056: version and first two bases of instance 0 of hwId in the table read at this boot.
++bool ipDiscGet(uint32_t hwId, uint32_t &major, uint32_t &minor, uint32_t &rev, uint32_t &base0, uint32_t &base1) {
++	for (uint32_t i = 0; i < gIpCount; i++) {
++		auto &ip = gIps[i];
++		if (ip.hw != hwId || ip.inst != 0)
++			continue;
++		major = ip.major, minor = ip.minor, rev = ip.rev;
++		base0 = ip.bases >= 1 ? ip.base[0] : 0, base1 = ip.bases >= 2 ? ip.base[1] : 0;
++		return true;
++	}
++	return false;
++}
++
+ // Stage 3 preflight: is instance 0 of hwId in the table read at this boot, with this version and
+ // these first two base addresses (~0 = don't care)? False when no table passed its checks.
+ bool ipDiscIs(uint32_t hwId, uint32_t major, uint32_t minor, uint32_t rev, uint32_t base0, uint32_t base1) {
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index dced984..7c86613 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0055, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0056, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+@@ -1728,8 +1728,11 @@ static void scanKmods() {
+ 				processHWLibs(*gPatcher, kexts[i].loadIndex, kmod->address, size);
+ 			else if (i == 1)
+ 				processFramebuffer(*gPatcher, kexts[i].loadIndex, kmod->address, size);
+-			else
++			else {
+ 				probeRouteAccel(*gPatcher, kexts[i].loadIndex, kmod->address, size);
++				if (stage == 3)
++					mmhubRoute(*gPatcher, kexts[i].loadIndex, kmod->address, size);  // patch 0056 (-rmbmmhub23)
++			}
+ 		}
+ 		auto &bl = kexts[BacklightIdx];
+ 		if ((full || gopfbBacklight) && !hooked[BacklightIdx] && !strncmp(kmod->name, bl.id, KMOD_MAX_NAME) &&
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 290056f..9a04a5e 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -191,6 +191,10 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ bool vcnFwEnabled();
+ void vcnStatusLog(const char *why);
+ bool smuVcnPowered();
++// Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
++// moved to MMHUB 2.3 offsets for VM contexts 1-15 and the invalidate engines.
++void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++bool ipDiscGet(uint32_t hwId, uint32_t &major, uint32_t &minor, uint32_t &rev, uint32_t &base0, uint32_t &base1);
+ 
+ // VRAM probes (framebuffer memory size, accelerator AMDHWMemory).
+ void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index f17bf26..36885a3 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -21,6 +21,7 @@
+ #include "rmb.hpp"
+ #include "fw.hpp"
+ #include <libkern/libkern.h>
++#include <IOKit/IOLib.h>
+ 
+ namespace {
+ 
+@@ -133,3 +134,123 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 		patcher.clearError();
+ 	}
+ }
++
++//
++//  Patch 0056 (-rmbmmhub23), step 2 of hardware video.
++//
++//  VCN reaches memory through the MM hub. AMDNavi23Hardware::newMMHub creates AMDMMHub_2_1_1, whose
++//  fillVMRegisters(AMD_GFX10_VM_REGS_PER_HUB *) fills the table the accelerator programs VM contexts
++//  and sends TLB invalidations with (prepareVMInvalidateRequest: engines 5/6, CPU MMIO and SDMA
++//  POLL_REGMEM on the ACK register). It uses Navi's MMHUB 2.0/2.1 offsets on discovery base 0. The
++//  610M's MMHUB (discovery 2.4.0, driven by Linux with mmhub_v2_3) has every one of those registers
++//  elsewhere, on base 1 (mmhub_2_3_0_offset.h), so an MM-hub invalidate polls a register that never
++//  acks: the VMPT/SDMA0 hang upstream saw with hardware video.
++//
++//  Table layout (from the 26.7.3 disassembly, 0x358 bytes per hub; GC hub at vmm+0xba0, MM at +0xef8):
++//    +0x00 L1_TLB_CNTL, +0x04..+0x10 L2_CNTL..CNTL4, +0x14..+0x2c L2 protection fault regs,
++//    +0x30 + 28*i (i = 0..15): CONTEXTi PAGE_TABLE_BASE_LO/HI, START_LO/HI, END_LO/HI, CNTL,
++//    +0x1f0 + 20*j (j = 0..17): INVALIDATE_ENGj ADDR_RANGE_LO32/HI32, REQ, ACK, SEM.
++//  Only contexts 1-15 and the engines move. The header (L1_TLB_CNTL and the L2 regs, which
++//  initializeTlbRegs writes) and context 0 (VMID 0, the GART that the display reads through; HWLibs'
++//  mmhub_2_3_0_initialize_registers already set it) keep Apple's values, so what runs today is
++//  unchanged for them. Field layouts match: ENG REQ/ACK/SEM are identical in 2.0 and 2.3, and
++//  CONTEXT_CNTL 2.3 only adds bits 23-24 (secure protection fault).
++//
++namespace {
++
++bool gMmhub23;
++uint32_t gMmhubBase1;
++mach_vm_address_t orgMmhubFill;
++uint32_t gMmhubFills;
++
++// Navi offsets as AMDMMHub_2_1_1 writes them (base 0) and MMHUB 2.3 offsets (base 1).
++constexpr uint32_t CtxOff = 0x30, CtxStride = 28, EngOff = 0x1f0, EngStride = 20, NumCtx = 16, NumEng = 18;
++constexpr uint32_t NaviCtx[7] {0x72b, 0x72c, 0x74b, 0x74c, 0x76b, 0x76c, 0x6c0};  // + 2i (+ i for CNTL)
++constexpr uint32_t NaviEng[5] {0x707, 0x708, 0x6e3, 0x6f5, 0x6d1};                // + 2j, 2j, j, j, j
++constexpr uint32_t Mm23Ctx[7] {0x940, 0x941, 0x942, 0x943, 0x944, 0x945, 0x740};  // + 8i (+ i for CNTL)
++constexpr uint32_t Mm23Eng[5] {0xa03, 0xa04, 0xa01, 0xa02, 0xa00};                // + 8j
++
++uint32_t naviCtx(uint32_t f, uint32_t i) { return NaviCtx[f] + (f == 6 ? i : 2 * i); }
++uint32_t naviEng(uint32_t f, uint32_t j) { return NaviEng[f] + (f < 2 ? 2 * j : j); }
++uint32_t mm23Ctx(uint32_t f, uint32_t i) { return Mm23Ctx[f] + (f == 6 ? i : 8 * i); }
++uint32_t mm23Eng(uint32_t f, uint32_t j) { return Mm23Eng[f] + 8 * j; }
++
++uint32_t &field(uint64_t regs, uint32_t off) { return *reinterpret_cast<uint32_t *>(regs + off); }
++
++uint64_t wrapMmhubFill(uint64_t hub, uint64_t regs, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	auto r = reinterpret_cast<Fn6>(orgMmhubFill)(hub, regs, c, d, e, f);
++	uint32_t call = ++gMmhubFills;
++	if (!(r & 0xFF) || !regs) {
++		LOG("mmhub23: fillVMRegisters #%u = %llx, table not touched", call, r & 0xFF);
++		return r;
++	}
++	// Apple's base 0 for this hub, and a check that the table is laid out as measured: every field moved
++	// below must hold base0 + its Navi offset. Anything else (another macOS) leaves the table as it is.
++	uint32_t base0 = field(regs, CtxOff) - NaviCtx[0];
++	uint32_t bad = 0, badOff = 0;
++	for (uint32_t i = 1; i < NumCtx; i++)
++		for (uint32_t k = 0; k < 7; k++)
++			if (field(regs, CtxOff + CtxStride * i + 4 * k) != base0 + naviCtx(k, i) && !bad++)
++				badOff = CtxOff + CtxStride * i + 4 * k;
++	for (uint32_t j = 0; j < NumEng; j++)
++		for (uint32_t k = 0; k < 5; k++)
++			if (field(regs, EngOff + EngStride * j + 4 * k) != base0 + naviEng(k, j) && !bad++)
++				badOff = EngOff + EngStride * j + 4 * k;
++	if (bad) {
++		LOG("mmhub23: fillVMRegisters #%u: %u fields differ from the measured Navi layout (first at +%#x = %#x, base0 %#x): "
++		    "table NOT changed", call, bad, badOff, field(regs, badOff), base0);
++		return r;
++	}
++	for (uint32_t i = 1; i < NumCtx; i++)
++		for (uint32_t k = 0; k < 7; k++)
++			field(regs, CtxOff + CtxStride * i + 4 * k) = gMmhubBase1 + mm23Ctx(k, i);
++	for (uint32_t j = 0; j < NumEng; j++)
++		for (uint32_t k = 0; k < 5; k++)
++			field(regs, EngOff + EngStride * j + 4 * k) = gMmhubBase1 + mm23Eng(k, j);
++	LOG("mmhub23: fillVMRegisters #%u: MM hub table on MMHUB 2.3 offsets (base %#x, was base0 %#x): CONTEXT1 base/cntl %#x/%#x, "
++	    "ENG5 req/ack %#x/%#x, ENG6 req/ack %#x/%#x; header and CONTEXT0 kept (L1_TLB_CNTL %#x, CONTEXT0_CNTL %#x)",
++	    call, gMmhubBase1, base0, field(regs, CtxOff + CtxStride), field(regs, CtxOff + CtxStride + 24),
++	    field(regs, EngOff + EngStride * 5 + 8), field(regs, EngOff + EngStride * 5 + 12), field(regs, EngOff + EngStride * 6 + 8),
++	    field(regs, EngOff + EngStride * 6 + 12), field(regs, 0), field(regs, CtxOff + 24));
++	return r;
++}
++
++// Read-only look at the real MMHUB 2.3 contexts (vmwatch.cpp mmhubDump) once the desktop runs.
++void mmhubLater(void *, wait_result_t) {
++	IOSleep(60 * 1000);
++	mmhubDump("mmhub23 +60 s");
++}
++
++}  // namespace
++
++// Accelerator (stage 3 only).
++void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	gMmhub23 = checkKernelArgument("-rmbmmhub23");
++	if (!gMmhub23) {
++		LOG("mmhub23: off (no -rmbmmhub23): the MM hub table keeps Navi's offsets, as before");
++		return;
++	}
++	// MMHUB is hw_id 34 in the discovery table; Linux drives 2.3.0, 2.4.0 and 2.4.1 with mmhub_v2_3
++	// (gmc_v10_0.c). The 610M lists 2.4.0 with bases 0x13200 / 0x1a000.
++	uint32_t maj = 0, min = 0, rev = 0, b0 = 0, b1 = 0;
++	bool found = ipDiscGet(34, maj, min, rev, b0, b1);
++	bool ok = found && maj == 2 && (min == 3 || min == 4) && b1;
++	LOG("mmhub23: discovery MMHUB %s v%u.%u.%u bases %#x %#x: %s", found ? "found" : "NOT found", maj, min, rev, b0, b1,
++	    ok ? "MMHUB 2.3 layout, base 1 used" : "not an MMHUB 2.3-layout hub, table not changed");
++	if (!ok)
++		return;
++	gMmhubBase1 = b1;
++	KernelPatcher::RouteRequest req[] {
++		{"__ZN29AMDRadeonX6000_AMDMMHub_2_1_115fillVMRegistersEP25AMD_GFX10_VM_REGS_PER_HUB", wrapMmhubFill, orgMmhubFill},
++	};
++	if (!patcher.routeMultiple(index, req, arrsize(req), address, size)) {
++		LOG("mmhub23: fillVMRegisters NOT routed (err %d)", patcher.getError());
++		patcher.clearError();
++		return;
++	}
++	patcher.clearError();
++	thread_t t;
++	if (kernel_thread_start(mmhubLater, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++	LOG("mmhub23: on (-rmbmmhub23)");
++}
+-- 
+2.50.1 (Apple Git-155)
+

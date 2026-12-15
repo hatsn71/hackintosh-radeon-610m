@@ -1,0 +1,157 @@
+From 02f6eb3bc9ca25b96a3626985254f53dac6d3e6d Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:36:36 +0700
+Subject: [PATCH] VCN buffer trace (cgs_alloc, DPG SRAM dump) behind
+ -rmbvcndecode; disklog keeps its last 8 MB past 32 MB (0062)
+
+- 0061 showed the VCPU stack/context windows at 0x400010000/0x400030000,
+  mapped in no VMID. With -rmbvcndecode, HWLibs' internal CGS allocator
+  (_internal_cgs_alloc_memory: size, align, type, flags and both outputs,
+  first 40 calls) and the DPG indirect SRAM handed to
+  _internal_cgs_submit_sram ((register, value) pairs, first 2 submits)
+  are logged, to find which allocation that address is and how the
+  UVD_LMI_VCPU_CACHE*_64BIT_BAR writes are made.
+- disklog: a file past 32 MB at open is cut to its last 8 MB instead of
+  emptied (a frozen boot's log was lost that way on 2026-12-15).
+- Kext label 0062.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/disklog.cpp    | 32 ++++++++++++++++++++---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/vcn.cpp        | 46 +++++++++++++++++++++++++++++++++
+ 3 files changed, 76 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index 7ac0c44..3e7b32d 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -26,6 +26,9 @@ struct MsgBuf { int magic, size, bufx, bufr; char *bufc; };
+ MsgBuf **gMsgbufp;
+ 
+ constexpr off_t MaxLog = 32 << 20;
++// Patch 0062: past MaxLog the file is cut to its last KeepLog bytes, not emptied. On 2026-12-15 a frozen
++// boot's log was lost: the file had just passed 32 MB and the next boot emptied it on open.
++constexpr off_t KeepLog = 8 << 20;
+ constexpr const char *LogPath = "/private/var/log/rmb-msgbuf.log";
+ 
+ // Stall detector (bare metal: an NVMe write timeout froze all disk I/O, the kernel kept running
+@@ -154,12 +157,35 @@ void diskLogThread(void *, wait_result_t) {
+ 			struct vnode_attr va;
+ 			VATTR_INIT(&va);
+ 			VATTR_WANTED(&va, va_data_size);
+-			off = vnode_getattr(vp, &va, ctx) ? MaxLog + 1 : va.va_data_size;
++			bool sized = !vnode_getattr(vp, &va, ctx);
++			off = sized ? static_cast<off_t>(va.va_data_size) : MaxLog + 1;
+ 			if (off > MaxLog) {
+-				off = 0;
++				// Move the last KeepLog bytes to the start (source always above the destination), then cut.
++				off_t kept = 0;
++				constexpr int Chunk = 256 << 10;
++				auto buf = sized ? static_cast<char *>(IOMalloc(Chunk)) : nullptr;
++				for (off_t from = off - KeepLog; buf && kept < KeepLog;) {
++					int n = KeepLog - kept < Chunk ? static_cast<int>(KeepLog - kept) : Chunk, resid = 0;
++					if (vn_rdwr(UIO_READ, vp, buf, n, from + kept, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++					            vfs_context_proc(ctx)) || resid)
++						break;
++					off_t at = kept;
++					put(vp, ctx, at, buf, n);
++					if (at != kept + n)
++						break;
++					kept += n;
++				}
++				if (buf)
++					IOFree(buf, Chunk);
++				if (kept != KeepLog)
++					kept = 0;  // copy failed: empty the file as before
++				off = kept;
+ 				VATTR_INIT(&va);
+-				VATTR_SET(&va, va_data_size, 0);
++				VATTR_SET(&va, va_data_size, static_cast<uint64_t>(kept));
+ 				vnode_setattr(vp, &va, ctx);
++				static const char cut[] = "\n======== disklog: file was over 32 MB, kept its last 8 MB ========\n";
++				if (kept)
++					put(vp, ctx, off, cut, sizeof(cut) - 1);
+ 			}
+ 			static const char sep[] = "\n\n======== disklog: new boot ========\n";
+ 			put(vp, ctx, off, sep, sizeof(sep) - 1);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index a80bbd7..f82dec4 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1326,7 +1326,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0061, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0062, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 8791a9e..7fe89ea 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -150,6 +150,43 @@ VCN_WRAP_PROBE(vcn_start_queue, 4, false, true, mmCtx0Mirror(i))
+ VCN_WRAP_PROBE(vcn_stop_queue, 4, true, false, (void)0)
+ #undef VCN_WRAP
+ 
++// Patch 0062 (-rmbvcndecode), measurement only: where HWLibs' VCN buffer address comes from. 0061 showed
++// the VCPU's stack and context windows at 0x400010000 / 0x400030000, mapped in no VMID.
++// _internal_cgs_alloc_memory(cgs, size, align, type, *out0, *out1, flags) is the "internal" CGS
++// allocator VCN (and JPEG) use (26.7.3 disassembly: request {type, size, align, flags 1|4*bit0}, result
++// 0x28 bytes: +0 -> *out0, +0x20 -> *out1, +8 returned). _internal_cgs_submit_sram(ctx, ptr, size) hands
++// the DPG indirect SRAM to the CGS callback; for VCN 3.0 it is (register byte address, value) pairs,
++// the UVD_LMI_VCPU_CACHE*_64BIT_BAR writes among them (Linux WREG32_SOC15_DPG_MODE).
++mach_vm_address_t orgCgsAlloc, orgCgsSram;
++uint32_t gAllocLogged, gSramLogged;
++uint64_t wrapCgsAlloc(uint64_t cgs, uint64_t size, uint64_t align, uint64_t type, uint64_t out0, uint64_t out1, uint64_t flags) {
++	using Fn7 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
++	auto r = reinterpret_cast<Fn7>(orgCgsAlloc)(cgs, size, align, type, out0, out1, flags);
++	if (gAllocLogged < 40) {
++		gAllocLogged++;
++		LOG("vcnmem: cgs_alloc #%u size %#llx align %#x type %u flags %#x -> ret %llx out0 %llx out1 %llx", gAllocLogged, size,
++		    static_cast<uint32_t>(align), static_cast<uint32_t>(type), static_cast<uint32_t>(flags), r,
++		    out0 ? *reinterpret_cast<uint64_t *>(out0) : 0, out1 ? *reinterpret_cast<uint64_t *>(out1) : 0);
++	}
++	return r;
++}
++uint64_t wrapCgsSram(uint64_t ctx, uint64_t ptr, uint64_t size, uint64_t d, uint64_t e, uint64_t f) {
++	if (gSramLogged < 2 && ptr) {
++		gSramLogged++;
++		uint32_t n = static_cast<uint32_t>(size), words = n / 4 > 1024 ? 1024 : n / 4;
++		LOG("vcnmem: submit_sram #%u: %u bytes at %llx", gSramLogged, n, ptr);
++		auto w = reinterpret_cast<const uint32_t *>(ptr);
++		char buf[400];
++		for (uint32_t i = 0; i + 1 < words;) {
++			int o = snprintf(buf, sizeof(buf), "vcnmem: sram[%u]", i / 2);
++			for (uint32_t k = 0; k < 8 && i + 1 < words; k++, i += 2)
++				o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " %x=%x", w[i], w[i + 1]);
++			LOG("%s", buf);
++		}
++	}
++	return reinterpret_cast<Fn6>(orgCgsSram)(ctx, ptr, size, d, e, f);
++}
++
+ // Patch 0060 (-rmbvcndecode), step 3 of hardware video: show the video engine to VideoToolbox only on a
+ // boot where steps 1 and 2 worked, and hide it again the moment Apple's driver reports a VCN hang.
+ bool gTdrRouted, gHangRouted;
+@@ -239,6 +276,15 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 		KernelPatcher::RouteRequest tdr {"_vcn_notify_tdr", wrapVcnTdr, orgVcnTdr};
+ 		gTdrRouted = patcher.routeMultiple(index, &tdr, 1, address, size);
+ 		patcher.clearError();
++		KernelPatcher::RouteRequest mem[] {
++			{"_internal_cgs_alloc_memory", wrapCgsAlloc, orgCgsAlloc},
++			{"_internal_cgs_submit_sram", wrapCgsSram, orgCgsSram},
++		};
++		for (auto &r : mem) {
++			if (!patcher.routeMultiple(index, &r, 1, address, size))
++				LOG("vcnmem: %s not routed (err %d)", r.symbol, patcher.getError());
++			patcher.clearError();
++		}
+ 		LOG("vcndecode: on (-rmbvcndecode): video goes back to VideoToolbox once VCN is ready; HWLibs vcn_notify_tdr %s; "
+ 		    "MM ctx0 from GC at queue start %s", gTdrRouted ? "watched" : "NOT routed", gMmCtx0 ? "on (-rmbmmctx0)" : "off");
+ 	}
+-- 
+2.50.1 (Apple Git-155)
+

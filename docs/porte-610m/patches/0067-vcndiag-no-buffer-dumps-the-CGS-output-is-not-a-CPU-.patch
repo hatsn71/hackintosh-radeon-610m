@@ -1,0 +1,88 @@
+From 60efa0cc100d066f76726ef80e60da850373eb12 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:16:57 +0700
+Subject: [PATCH] vcndiag: no buffer dumps, the CGS output is not a CPU mapping
+ (0067)
+
+The 0066 decode test panicked in vcnDiag: a page fault one byte past a
+256-byte kalloc element (GZAlloc, out-of-bounds, high confidence).
+_internal_cgs_alloc_memory's second output is a pointer to a small object,
+not a CPU mapping of the GPU buffer, and vcnDiag read `size` bytes from it.
+0065's freeze was most likely the same read. The buffer dumps are gone;
+vcndiag keeps Apple's register set, the ring sampler and the IV totals.
+
+Kext label 0067.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/vcn.cpp        | 33 +++------------------------------
+ 2 files changed, 4 insertions(+), 31 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 066f5ad..16091d9 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1372,7 +1372,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0066, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0067, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 340591f..e6477fe 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -383,28 +383,6 @@ const VcnReg VcnRegs[] {
+ 	{"NC1_BAR_HI", 0x43b},  {"CACHE_VMIDS_MULTI", 0x49f}, {"NC_VMIDS_MULTI", 0x4a0}, {"IB_VMID", 0x4b1},
+ };
+ 
+-void dumpWords(const char *why, const char *what, uint64_t cpu, uint64_t size, uint32_t maxWords) {
+-	if (!kernelPtr(cpu) || !size) {
+-		LOG("vcndiag: %s: %s: no CPU pointer", why, what);
+-		return;
+-	}
+-	auto w = reinterpret_cast<volatile uint32_t *>(cpu);
+-	uint32_t words = static_cast<uint32_t>(size / 4), nz = 0;
+-	for (uint32_t i = 0; i < words; i++)
+-		nz += w[i] != 0;
+-	uint32_t show = words < maxWords ? words : maxWords;
+-	char buf[420];
+-	int o = snprintf(buf, sizeof(buf), "vcndiag: %s: %s (%u dwords, %u non-zero):", why, what, words, nz);
+-	for (uint32_t i = 0; i < show; i++) {
+-		if (o > (int)sizeof(buf) - 12) {
+-			LOG("%s", buf);
+-			o = snprintf(buf, sizeof(buf), "vcndiag: %s: %s +%#x:", why, what, i * 4);
+-		}
+-		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " %x", w[i]);
+-	}
+-	LOG("%s", buf);
+-}
+-
+ volatile bool gDiagRun;
+ volatile uint32_t gDiagGen;
+ void vcnSampler(void *arg, wait_result_t) {
+@@ -444,14 +422,9 @@ void vcnDiagImpl(const char *why) {
+ 	}
+ 	if (o)
+ 		LOG("vcndiag: %s: regs %u:%s", why, line, buf);
+-	for (uint32_t i = 0; i < AllocKeep && i < gAllocLogged; i++) {
+-		auto &a = gAlloc[i];
+-		if (a.type != 2)  // 0065b: system (GART) memory only; VRAM through the BAR is not read
+-			continue;
+-		char what[64];
+-		snprintf(what, sizeof(what), "alloc #%u size %llx type %u gpu %llx", i + 1, a.size, a.type, a.gpu);
+-		dumpWords(why, what, a.cpu, a.size, i == 2 ? 24 : 32);
+-	}
++	// 0067: no buffer dumps. _internal_cgs_alloc_memory's second output is not a CPU mapping of the
++	// buffer but a pointer to a 256-byte kalloc object: reading `size` bytes from it ran past that
++	// object (GZAlloc caught it: panic in vcnDiag, 2026-12-16; 0065's freeze was most likely the same).
+ 	if (!strncmp(why, "after", 5)) {
+ 		gDiagRun = true;
+ 		thread_t t;
+-- 
+2.50.1 (Apple Git-155)
+

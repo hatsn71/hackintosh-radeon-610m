@@ -1,0 +1,147 @@
+From e43ee1312b2111ebbaa95fba8eae8435fed1d39c Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:21 +0700
+Subject: [PATCH 68/69] MM hub TLB/L2 setup next to the GC hub's, GART PTEs of
+ the VCN buffers (0068)
+
+Measurement only. 0067's hang run: the VCPU never fetched from its ring and
+touched small vmid-0 addresses; other runs completed every job but wrote no
+picture. Linux does not wait for the firmware in DPG start, so that is not
+the gap. Two things HWLibs may leave wrong on an APU are logged instead:
+
+- mmhubDump: MMMC_VM_MX_L1_TLB_CNTL, MMVM_L2_CNTL..CNTL5 and the protection
+  fault controls at MMHUB 2.3 offsets, next to the GC hub's
+  (GCMC_VM_MX_L1_TLB_CNTL, GCVM_L2_*). HWLibs drives the MM hub as MMHUB 2.1
+  on other offsets, so its hub-wide writes never reached MMHUB 2.3 (that is
+  how the AGP aperture was found off).
+- vcndiag: the GART PTEs (context 0, via the table HWLibs' clean_pt gave)
+  of HWLibs' system buffers and of the decode channel's fence. Linux sets
+  VALID|SYSTEM|SNOOPED for cached system pages.
+- vcndiag also runs once at "mmhub23 +60 s", so a boot alone gives the data.
+
+Kext label 0068.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/kern_start.cpp | 14 +++++++++++++-
+ src/RembrandtGfx/rmb.hpp        |  1 +
+ src/RembrandtGfx/vcn.cpp        | 24 ++++++++++++++++++++++++
+ src/RembrandtGfx/vmwatch.cpp    |  8 ++++++++
+ 4 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 16091d9..0868226 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1372,7 +1372,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0067, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0068, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+@@ -1481,6 +1481,17 @@ static uint64_t wrap_gc_golden_settings_execution(uint64_t a, uint64_t b, uint64
+ // path from the start: hold [gvm]+0xe70 at 1 for the duration of the clean only, then restore it.
+ // -rmbgpuclean: leave Apple's DMA fill.
+ static mach_vm_address_t org_vm_clean_primary_page_table;
++// Patch 0068: the GART table (context 0) as HWLibs' clean_pt saw it: CPU pointer and size.
++static uint64_t gGartCpu, gGartBytes;
++// One GART PTE by GPU address. Context 0 starts at GCVM_CONTEXT0_PAGE_TABLE_START (page number).
++bool gartPte(uint64_t va, uint64_t &pte) {
++	uint64_t startPage = (uint64_t)mmioRead(0x1260 + 0x1688) << 32 | mmioRead(0x1260 + 0x1687);
++	uint64_t idx = (va >> 12) - startPage;
++	if (!gGartCpu || (va >> 12) < startPage || (idx + 1) * 8 > gGartBytes)
++		return false;
++	pte = reinterpret_cast<volatile uint64_t *>(gGartCpu)[idx];
++	return true;
++}
+ static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	uint64_t gvm = vm ? *reinterpret_cast<const uint64_t *>(vm) : 0;
+ 	// Only while GC VM context 0 is still off (GCVM_CONTEXT0_CNTL bit 0 clear): that is the state
+@@ -1511,6 +1522,7 @@ static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64
+ 	// the CPU side. Linux does mb() after its CPU writes (amdgpu_gart.c). clflush is harmless on an
+ 	// uncached or write-combining mapping and covers the cached case. Sanity bound: 16 MB.
+ 	if (cpu && first + rest <= 0x1000000) {
++		gGartCpu = cpu, gGartBytes = first + rest;  // 0068: for gartPte
+ 		for (uint64_t p = cpu & ~63ull; p < cpu + first + rest; p += 64)
+ 			asm volatile("clflush (%0)" : : "r"(p) : "memory");
+ 		asm volatile("mfence" : : : "memory");
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 1db84d7..cbfbc18 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -197,6 +197,7 @@ bool vcnDecodeWanted();
+ bool vcnDecodeReady(char *why, size_t size);
+ bool vcnHung();
+ bool mmCtx0MayWrite(uint32_t reg);
++bool gartPte(uint64_t va, uint64_t &pte);  // 0068: one GART (context 0) PTE by GPU address
+ void vcnDiag(const char *why);  // 0065: VCN registers, HWLibs buffers, ring sampler (-rmbvcndecode)
+ void ivCaptureDump(const char *why);  // 0063: raw IVs of MM hub VM faults (client 0x12) and VCN (0x10)  // 0061 (-rmbmmctx0): MM ctx0 and invalidate engine 17 only
+ // Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index e6477fe..81dcd6d 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -422,6 +422,29 @@ void vcnDiagImpl(const char *why) {
+ 	}
+ 	if (o)
+ 		LOG("vcndiag: %s: regs %u:%s", why, line, buf);
++	// Patch 0068: the GART PTEs of HWLibs' system buffers and of the decode channel's fence. Linux sets
++	// VALID|SYSTEM|SNOOPED (bits 0-2) for cached system pages; without SNOOPED the hub does not snoop
++	// the CPU caches, so it can read stale lines or its writes can be hidden by them.
++	{
++		char pb[400];
++		int po = 0;
++		auto add = [&](const char *tag, uint64_t va) {
++			uint64_t pte = 0;
++			if (va && po < (int)sizeof(pb) - 60)
++				po += gartPte(va, pte) ? snprintf(pb + po, sizeof(pb) - static_cast<size_t>(po), " %s %llx=%llx", tag, va, pte)
++				                       : snprintf(pb + po, sizeof(pb) - static_cast<size_t>(po), " %s %llx=?", tag, va);
++		};
++		for (uint32_t i = 0; i < AllocKeep && i < gAllocLogged; i++) {
++			char tag[8];
++			snprintf(tag, sizeof(tag), "#%u", i + 1);
++			if (gAlloc[i].type == 2)
++				add(tag, gAlloc[i].gpu);
++		}
++		if (auto ch = gVcnCh[0])
++			add("fence", *reinterpret_cast<uint64_t *>(ch + 0xc8));
++		pb[po] = 0;
++		LOG("vcndiag: %s: GART PTEs%s", why, po ? pb : " none");
++	}
+ 	// 0067: no buffer dumps. _internal_cgs_alloc_memory's second output is not a CPU mapping of the
+ 	// buffer but a pointer to a 256-byte kalloc object: reading `size` bytes from it ran past that
+ 	// object (GZAlloc caught it: panic in vcnDiag, 2026-12-16; 0065's freeze was most likely the same).
+@@ -608,6 +631,7 @@ uint64_t wrapMmhubFill(uint64_t hub, uint64_t regs, uint64_t c, uint64_t d, uint
+ void mmhubLater(void *, wait_result_t) {
+ 	IOSleep(60 * 1000);
+ 	mmhubDump("mmhub23 +60 s");
++	vcnDiag("mmhub23 +60 s");  // 0068: GART PTEs and VCN status once at boot, no decode needed
+ }
+ 
+ }  // namespace
+diff --git a/src/RembrandtGfx/vmwatch.cpp b/src/RembrandtGfx/vmwatch.cpp
+index b3a1be9..a18145a 100644
+--- a/src/RembrandtGfx/vmwatch.cpp
++++ b/src/RembrandtGfx/vmwatch.cpp
+@@ -595,6 +595,14 @@ void mmhubDump(const char *why) {
+ 	}
+ 	buf[n] = 0;
+ 	LOG("mmhub: %s: enabled contexts%s", why, n ? buf : " none");
++	// Patch 0068: the hub-wide TLB and L2 setup, MM hub (MMHUB 2.3 offsets, Linux mmhub_2_3_0_offset.h)
++	// next to the GC hub's (gc_10_3_0_offset.h, programmed by HWLibs). HWLibs drives the MM hub as
++	// MMHUB 2.1 on other offsets, so its hub-wide writes never reached MMHUB 2.3 (the AGP aperture was
++	// found off that way). Linux mmhub_v2_3: MX_L1_TLB_CNTL = ENABLE_L1_TLB, SYSTEM_ACCESS_MODE 3,
++	// ENABLE_ADVANCED_DRIVER_MODEL, MTYPE UC; L2_CNTL enables the L2 cache and fragment processing.
++	LOG("mmhub: %s: MM L1_TLB %x L2_CNTL %x %x %x %x %x PF_CNTL %x %x TOP_OF_DRAM %x | GC L1_TLB %x L2_CNTL %x %x %x %x %x PF_CNTL %x %x",
++	    why, mm(0x8f3), mm(0x700), mm(0x701), mm(0x702), mm(0x718), mm(0x720), mm(0x708), mm(0x709), mm(0x8d4), gc(0x1703), gc(0x15bc),
++	    gc(0x15bd), gc(0x15be), gc(0x15d4), gc(0x15dc), gc(0x15c4), gc(0x15c5));
+ }
+ 
+ // Patch 0061 (-rmbvcndecode), measurement only, around HWLibs vcn_start_queue / vcn_stop_queue. First
+-- 
+2.50.1 (Apple Git-155)
+
