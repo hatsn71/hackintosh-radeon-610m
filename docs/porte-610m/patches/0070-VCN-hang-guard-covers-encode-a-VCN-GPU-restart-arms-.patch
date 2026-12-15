@@ -1,0 +1,138 @@
+From 8bdd53baead645281d5071e71becce285eb1a39c Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 01:24:55 +0700
+Subject: [PATCH] VCN hang guard covers encode; a VCN GPU restart arms it too
+ (0070)
+
+With gvaForceAMDKE, VideoToolbox also offers the VCN H.264 encoder (Chrome
+lists it as hardware encode), but encode was never tested and the 0064
+guard only learned the decode and unified channels.
+
+- AMDVCN2EncChannel::commitIndirectCommandBuffer is hooked as well
+  (VCN0Enc, and VCN0EncLLQ through AMDVCN2EncLLQChannel, which inherits
+  it). Same AMDHWChannel fields: initializeFence reads +0xc8. Up to 6
+  channels are kept.
+- Apple's resetHardware takes a mask of 1 << HW channel
+  (resetHardwareAndReplay shifts by the channel's HW index); VCN0Dec,
+  VCN0Enc and VCN0EncLLQ are HW channels 15, 16 and 17. A reset with any
+  of 0x38000 now marks VCN hung (video hidden again) and arms the guard,
+  even if neither vcn_notify_tdr nor dumpEngineHangState runs.
+
+Kext label 0070.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/probe.cpp      |  1 +
+ src/RembrandtGfx/rmb.hpp        |  1 +
+ src/RembrandtGfx/vcn.cpp        | 28 ++++++++++++++++++++++++++--
+ 4 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 29a68d8..59d3d0b 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1372,7 +1372,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0069, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0070, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 7810ddf..497db23 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -234,6 +234,7 @@ uint64_t wrapResetHardware(uint64_t self, uint64_t b, uint64_t c, uint64_t d, ui
+ 		smuClockLog("hang");  // patch 0035, no-op without -rmbsmuclk
+ 	}
+ 	auto r = reinterpret_cast<Fn6>(orgResetHardware)(self, b, c, d, e, f);
++	vcnGuardNoteReset(b);  // patch 0070
+ 	syncSdmaAddrConfig("after resetHardware");
+ 	return r;
+ }
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index cbfbc18..bf3d2f7 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -198,6 +198,7 @@ bool vcnDecodeReady(char *why, size_t size);
+ bool vcnHung();
+ bool mmCtx0MayWrite(uint32_t reg);
+ bool gartPte(uint64_t va, uint64_t &pte);  // 0068: one GART (context 0) PTE by GPU address
++void vcnGuardNoteReset(uint64_t mask);  // 0070: a GPU restart of VCN channels 15-17 arms the hang guard
+ void vcnDiag(const char *why);  // 0065: VCN registers, HWLibs buffers, ring sampler (-rmbvcndecode)
+ void ivCaptureDump(const char *why);  // 0063: raw IVs of MM hub VM faults (client 0x12) and VCN (0x10)  // 0061 (-rmbmmctx0): MM ctx0 and invalidate engine 17 only
+ // Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 66aae3b..96de722 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -309,7 +309,14 @@ uint64_t wrapVcnHangDump(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_
+ // (getCommandSubmitTimestamp = +0x80 + 1), +0x84 last read (getCommandLastReadTimestamp), +0xc0 CPU
+ // pointer to the fence dword (timestampUpdated reads it), +0xc8 its GPU address (initializeFence).
+ // Channels are learned from AMDVCN2DecChannel / AMDVCN3UnifiedChannel::commitIndirectCommandBuffer.
+-constexpr unsigned MaxVcnCh = 4;
++// Patch 0070: also AMDVCN2EncChannel::commitIndirectCommandBuffer (VCN0Enc, and VCN0EncLLQ, whose class
++// AMDVCN2EncLLQChannel inherits it), same AMDHWChannel fields (initializeFence reads +0xc8). Encode is
++// offered to apps with gvaForceAMDKE (Chrome lists a hardware H.264 encoder) but was never tested, so
++// an encode hang must not loop either. And a second trigger: Apple's GPU restart resets a channel set
++// as a mask of 1 << HW channel (resetAndReplay: shl by the channel's HW index); VCN0Dec / VCN0Enc /
++// VCN0EncLLQ are HW channels 15 / 16 / 17 (gpuRestart report), so resetHardware with any of
++// 0x38000 arms the guard even if neither vcn_notify_tdr nor dumpEngineHangState runs.
++constexpr unsigned MaxVcnCh = 6;
+ uint8_t *volatile gVcnCh[MaxVcnCh];
+ volatile bool gVcnGuard, gVcnGuardArmed;
+ mach_vm_address_t orgVcnCommitDec, orgVcnCommitUni;
+@@ -336,6 +343,11 @@ uint64_t wrapVcnCommitDec(uint64_t self, uint64_t info) {
+ 	vcnNoteChannel(self, "VCN2Dec");
+ 	return reinterpret_cast<Fn2>(orgVcnCommitDec)(self, info);
+ }
++mach_vm_address_t orgVcnCommitEnc;
++uint64_t wrapVcnCommitEnc(uint64_t self, uint64_t info) {
++	vcnNoteChannel(self, "VCN2Enc");
++	return reinterpret_cast<Fn2>(orgVcnCommitEnc)(self, info);
++}
+ uint64_t wrapVcnCommitUni(uint64_t self, uint64_t info) {
+ 	vcnNoteChannel(self, "VCN3Unified");
+ 	return reinterpret_cast<Fn2>(orgVcnCommitUni)(self, info);
+@@ -494,6 +506,16 @@ void vcnDiagImpl(const char *why) {
+ 
+ }  // namespace
+ 
++// Patch 0070: Apple's resetHardware mask is 1 << HW channel; 15-17 are VCN0Dec, VCN0Enc, VCN0EncLLQ.
++void vcnGuardNoteReset(uint64_t mask) {
++	if (!(mask & 0x38000) || !gVcnGuard)
++		return;
++	if (!gVcnHung)
++		LOG("vcndecode: resetHardware(%llx) resets a VCN channel: VCN hang, video hidden from VideoToolbox again", mask);
++	gVcnHung = true;
++	vcnGuardArm("resetHardware");
++}
++
+ void vcnDiag(const char *why) {
+ 	if (gVcnDecode)
+ 		vcnDiagImpl(why);
+@@ -712,6 +734,8 @@ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 				 orgVcnCommitDec},
+ 				{"__ZN36AMDRadeonX6000_AMDVCN3UnifiedChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+ 				 wrapVcnCommitUni, orgVcnCommitUni},
++				{"__ZN32AMDRadeonX6000_AMDVCN2EncChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO", wrapVcnCommitEnc,
++				 orgVcnCommitEnc},
+ 			};
+ 			unsigned ok = 0;
+ 			for (auto &r : commit) {
+@@ -719,7 +743,7 @@ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 				patcher.clearError();
+ 			}
+ 			gVcnGuard = ok > 0;
+-			LOG("vcnguard: %s (%u/2 VCN channel commit hooks): after a VCN hang the CPU completes the VCN jobs left",
++			LOG("vcnguard: %s (%u/3 VCN channel commit hooks: decode, unified, encode): after a VCN hang the CPU completes the VCN jobs left",
+ 			    gVcnGuard ? "on" : "OFF", ok);
+ 		} else
+ 			LOG("vcnguard: off (-rmbvcnnoguard)");
+-- 
+2.50.1 (Apple Git-155)
+
