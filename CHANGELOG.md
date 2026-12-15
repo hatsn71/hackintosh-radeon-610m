@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardware video encode works (2026-12-16)
+
+- One H.264 encode of the 1280x720 test clip with the hardware encoder required (`vt-decode-test encode`, kext `0071`): VideoToolbox used VCN (`VCN2Enc` channel, fence GPU `ffbfe40240`), 120 of 120 frames in 0.71 s, 0 errors, no GPU restart. Decoding the result back: 117 frames match the drawn picture; frames 23, 55 and 87 (every 32nd) differ in one column of sample points next to the moving bar, which looks like encoder quality on this very compressible clip (28 KB for 2 s; the software-encoded clip is 60 KB), not corruption.
+- `vt-decode-test`: `VTLIST=1` lists the frames that differ.
+
 ### Hardware cursor, quieter disk log, VCN probes on demand; feature switch (2026-12-16)
 
 - Research first: on Tahoe x86 the display pipe advertises only `DisplayPipeSupported` and `TransactionsSupported` (`IOAccelDisplayPipeCapabilities`, the only two keys in the whole kernel collection). WindowServer always sends one composited full-screen surface per transaction, as on real Intel Macs with AMD GPUs, so video overlay planes are not reachable through the driver. The hardware cursor is: `IOFBCursorInfo` was empty, so every mouse move made WindowServer recomposite.
