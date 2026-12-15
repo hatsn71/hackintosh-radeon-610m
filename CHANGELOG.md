@@ -9,7 +9,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - MendocinoPowerManagement leaves the P-states alone; without CPPC the processor runs the firmware's policy (boost on). Its CPPC user client (`-rmbcppc-epp`) can switch the 7520U to CPPC autonomous mode (write-once `ENABLE`, min 16, max 166, desired 0) and set the energy/performance preference (EPP).
 - `installer/power-mendocino.sh cppc-on [--profile efficiency|balanced-efficiency|balanced|performance]` adds `-rmbcppc-epp` (`features.sh on cppc`) and a LaunchDaemon (`com.local.mendocino-cppc`, log `/var/log/mendocino-cppc.log`) that runs `mendocino-pmctl --cppc-auto` and `--cppc-profile P` at boot and re-applies P when the CPU reports another EPP (firmware restores it on a wake). `cppc-off` removes both; `cppc-status` shows what the CPU reports.
 - `installer/features.sh`: new feature `cppc` (`-rmbcppc-epp`).
-- Test laptop: `cppc-on --profile balanced-efficiency` (EPP 192). `--cppc-auto` only initializes on the exact capability values seen on the HP the module comes from (`CPPC_CAP1 0xa66a2a10`); this laptop's values are read at the next boot. **Not yet booted.**
+- `--cppc-auto` only acts with a root-owned opt-in marker (`/Library/PrivilegedHelperTools/com.hkvm.mendocino-telemetry/enable-cppc-auto`) and only on the exact values seen on the HP the module comes from; `cppc-on` writes the marker, `cppc-off` removes it.
+- **On the Lenovo V14 G4 AMN (Tahoe 26.7.3):** the same capabilities as the HP (highest 166, nominal 106, lowest-nonlinear 42, lowest 16; disabled request `0xfff0`). `cppc-auto: verified 8/8 ENABLE=1 min=16 max=166 desired=0 EPP=128`, then `balanced-efficiency` applied: EPP 192 on all 8 threads, C2 idle still on.
 
 ### Hardware video on by default (2026-12-16)
 
