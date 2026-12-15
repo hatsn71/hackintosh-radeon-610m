@@ -135,6 +135,19 @@ Measured on the Lenovo IdeaPad 1 82X5 (details in the [README](../README.md) and
 - internal panel composited by the GPU (WindowServer from ~49% to ~3% CPU);
 - dynamic GPU clock, up to 1900 MHz under load.
 
+## Updating the driver
+
+With the driver already installed, only the kext changes:
+
+```bash
+bash install-610m.sh --update --kext RembrandtGfx.kext   # or the release .zip; without --kext: the latest release
+```
+
+It runs the same macOS check, backs up the whole EFI to `~/Radeon610M-backup/` and replaces only
+`EFI/OC/Kexts/RembrandtGfx.kext`. `config.plist` (GPU properties, boot-args) is not changed, and the
+GPU and VFCT detection of a first installation are skipped. With the driver running, the GPU shows as
+`0x73ff` and macOS does not publish the VFCT, so `--apply` stops there. `--undo` goes back as usual.
+
 ## Uninstall
 
 `bash install-610m.sh --undo` restores the `EFI/OC` from before the installation. Backups stay in `~/Radeon610M-backup/`; delete them when you no longer need them.

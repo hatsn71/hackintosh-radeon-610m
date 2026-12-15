@@ -1,0 +1,162 @@
+From 59c1d32f8926168362dc07a0009d9ecb735849d7 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Tue, 15 Dec 2026 20:45:34 +0700
+Subject: [PATCH] disklog: wait on an event instead of a 10 ms poll, flush
+ every 5 s outside boot and wake (0059)
+
+The writer woke every 10 ms and flushed (fsync + F_FULLFSYNC) every 0.5 s:
+about 100 idle wakeups and 2 full NVMe cache flushes a second, for a log
+that is mostly Wi-Fi and TCP lines. It now sleeps on gSyncReq with a
+250 ms deadline (sync and sleep requests wake it at once, shutdown is
+still seen within 250 ms), flushes every 0.5 s for 10 min after boot and
+2 min after a wake, and every 5 s otherwise. -rmbdisklogfast keeps 0.5 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/disklog.cpp | 73 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 65 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index 9a21ec5..7ac0c44 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -1,6 +1,7 @@
+ //
+-//  Kernel message buffer → /private/var/log/rmb-msgbuf.log, fsynced every 0.5 s, appended across
+-//  boots (a hung boot's log survives the next one; reset past 32 MB).
++//  Kernel message buffer → /private/var/log/rmb-msgbuf.log, appended across boots (a hung boot's
++//  log survives the next one; reset past 32 MB). Flushed every 0.5 s for 10 min after boot and 2 min
++//  after a wake, every 5 s otherwise (patch 0059; `-rmbdisklogfast` = always 0.5 s).
+ //  Bare metal has no serial port and a hung boot is powered off before logd flushes, so this
+ //  file is the only record of RembrandtGfx/AMD driver messages. Read it from Linux with
+ //  apfs-fuse (Data volume). `-rmbnodisklog` turns it off.
+@@ -10,6 +11,7 @@
+ #include "rmb.hpp"
+ #include <IOKit/IOLib.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
+ #include <sys/vnode.h>
+ #include <sys/fcntl.h>
+ #include <sys/mount.h>
+@@ -49,6 +51,48 @@ volatile unsigned gSyncReq, gSyncDone;
+ int *gInShutdown;
+ bool shuttingDown() { return gInShutdown && *gInShutdown; }
+ 
++// Patch 0059. The writer polled every 10 ms (for sync requests and system_inshutdown) and flushed
++// every 0.5 s with F_FULLFSYNC: on the 82X5 (Tahoe 26.7.3, 2026-12-15) about 100 of kernel_task's
++// ~300 idle wakeups a second and 2 full NVMe cache flushes a second, for ~214 KB a minute that was
++// 97% Wi-Fi and TCP lines. Now it sleeps on gSyncReq (diskLogSync/diskLogSleep wake it at once) with
++// a 250 ms deadline, so shutdown is still seen within 250 ms and the file closed before the Data
++// volume unmounts (10-27). Hangs cluster at boot (GPU init, login) and wake (vbs_post): 0.5 s there,
++// 5 s in between, and still F_FULLFSYNC on every flush.
++IOLock *gLogLock;
++bool gLogFast;  // -rmbdisklogfast
++constexpr uint64_t FastAfterBootS = 600, FastAfterWakeS = 120, ShutdownPollMs = 250;
++volatile uint64_t gFastUntilNs;  // uptime (ns) until which the 0.5 s interval applies
++
++uint64_t uptimeNs() {
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++void logKick() {
++	if (gLogLock)
++		IOLockWakeup(gLogLock, const_cast<unsigned *>(&gSyncReq), false);
++}
++
++// Until a sync request, shutdown, or intervalMs since the last flush; during sleep entry 10 ms as before.
++void waitNextFlush() {
++	if (gSleepPause) {
++		IOSleep(10);
++		return;
++	}
++	uint64_t now = uptimeNs();
++	uint64_t intervalMs = gLogFast || now < gFastUntilNs ? 500 : 5000, end = now + intervalMs * 1000000ULL;
++	while (gSyncReq == gSyncDone && !shuttingDown() && !gSleepPause && (now = uptimeNs()) < end) {
++		uint64_t stepNs = end - now < ShutdownPollMs * 1000000ULL ? end - now : ShutdownPollMs * 1000000ULL, deadline;
++		nanoseconds_to_absolutetime(stepNs, &deadline);
++		deadline += mach_absolute_time();
++		IOLockLock(gLogLock);
++		if (gSyncReq == gSyncDone)
++			IOLockSleepDeadline(gLogLock, const_cast<unsigned *>(&gSyncReq), deadline, THREAD_UNINT);
++		IOLockUnlock(gLogLock);
++	}
++}
++
+ void put(vnode_t vp, vfs_context_t ctx, off_t &off, const char *p, int len) {
+ 	if (len <= 0)
+ 		return;
+@@ -64,11 +108,10 @@ void diskLogThread(void *, wait_result_t) {
+ 	off_t off = 0;
+ 	int last = 0;
+ 	char *lastBuf = nullptr;
+-	unsigned ticks = 0;
++	uint64_t aliveAt = 0;
+ 	for (;;) {
+ 		// Sleep entry: every 10 ms, so the lines just before a hang reach the disk.
+-		for (int i = 0; i < (gSleepPause ? 1 : 50) && gSyncReq == gSyncDone && !shuttingDown(); i++)
+-			IOSleep(10);
++		waitNextFlush();
+ 		bool closing = shuttingDown();
+ 		if (closing && !vp)
+ 			return;
+@@ -79,8 +122,10 @@ void diskLogThread(void *, wait_result_t) {
+ 			continue;
+ 		}
+ 		// Heartbeat: if the file ends without one of these near its last line, the machine hung.
+-		if (vp && ++ticks % 20 == 0)
+-			printf("disklog: alive %u s\n", ticks / 2);
++		if (vp && uptimeNs() >= aliveAt + 10000000000ULL) {
++			aliveAt = uptimeNs();
++			printf("disklog: alive %llu s\n", aliveAt / 1000000000ULL);
++		}
+ 		int x = mb->bufx;
+ 		gBusyAt = mach_absolute_time();
+ 		if (vp && mb->bufc != lastBuf) {
+@@ -388,6 +433,7 @@ void diskLogSleep(bool sleeping) {
+ 		gSleepAt = mach_absolute_time();
+ 		printf("RembrandtGfx: sleep: disklog flush, writer on%s\n", gStallPanic ? ", sleep-entry panic at 35 s" : "");
+ 		unsigned req = ++gSyncReq;
++		logKick();
+ 		for (int i = 0; i < 300 && static_cast<int>(gSyncDone - req) < 0; i++)
+ 			IOSleep(10);
+ 		gSleepPause = true;
+@@ -397,6 +443,8 @@ void diskLogSleep(bool sleeping) {
+ 			gBusyAt = mach_absolute_time();
+ 		gSleepPause = false;
+ 		gSleepAt = 0;
++		gFastUntilNs = uptimeNs() + FastAfterWakeS * 1000000000ULL;  // 0059: wake is where hangs were
++		logKick();
+ 		printf("RembrandtGfx: wake: stall panic back on\n");
+ 	}
+ }
+@@ -407,6 +455,7 @@ void diskLogSync(unsigned ms) {
+ 	if (!gMsgbufp)
+ 		return;
+ 	unsigned req = ++gSyncReq;
++	logKick();
+ 	for (unsigned i = 0; i < ms / 10 && static_cast<int>(gSyncDone - req) < 0; i++)
+ 		IOSleep(10);
+ }
+@@ -438,8 +487,16 @@ void diskLogStart(KernelPatcher &patcher) {
+ 	patcher.clearError();
+ 	if (!gInShutdown)
+ 		LOG("disklog: _system_inshutdown not found, log stays open at shutdown");
++	gLogFast = checkKernelArgument("-rmbdisklogfast");
++	gFastUntilNs = uptimeNs() + FastAfterBootS * 1000000000ULL;
++	gLogLock = IOLockAlloc();
++	if (!gLogLock) {
++		LOG("disklog: no lock, not started");
++		return;
++	}
+ 	thread_t t;
+ 	if (kernel_thread_start(diskLogThread, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+-	LOG("disklog: writing kernel log to %s", LogPath);
++	LOG("disklog: writing kernel log to %s, flushed every %s (0059)", LogPath,
++	    gLogFast ? "0.5 s (-rmbdisklogfast)" : "0.5 s for 10 min after boot and 2 min after wake, 5 s otherwise");
+ }
+-- 
+2.50.1 (Apple Git-155)
+

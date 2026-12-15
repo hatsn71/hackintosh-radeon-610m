@@ -160,7 +160,10 @@ XHCI = [
 # Metal driver (dyld cache), umdpatch.cpp. (name, pattern, boot-arg, used in the working state)
 UMD = [
     ("pipeBankXor 0 (HwlComputePipeBankXor)", bytes([0x48, 0x63, 0x04, 0x87, 0x48, 0x01, 0xf8, 0x8b, 0x76, 0x04, 0x83,
-     0xe6, 0x07, 0x8b, 0x04, 0xb0, 0x80, 0xc1, 0x02, 0xd3, 0xe0, 0x89, 0x42, 0x04]), "default (off: -rmbnoxor0)", True),
+     0xe6, 0x07, 0x8b, 0x04, 0xb0, 0x80, 0xc1, 0x02, 0xd3, 0xe0, 0x89, 0x42, 0x04]), "default (off: -rmbnoxor0)", True,
+     # umdpatch.cpp's xorRep at offset 13 (xor %eax,%eax + nops); on in stage 3 since patch 0057.
+     bytes([0x48, 0x63, 0x04, 0x87, 0x48, 0x01, 0xf8, 0x8b, 0x76, 0x04, 0x83, 0xe6, 0x07, 0x31, 0xc0, 0x0f, 0x1f,
+            0x40, 0x00, 0x66, 0x90, 0x89, 0x42, 0x04])),
     ("WALK_FENCE_SIZE render pipeline", bytes([0x48, 0xc7, 0x43, 0x48, 0xb8, 0x01, 0x02, 0x06]), "-rmbwalkfence2", False),
     ("WALK_FENCE_SIZE blt draw", bytes([0x81, 0xc9, 0xb0, 0x01, 0x02, 0x06]), "-rmbwalkfence2", False),
     ("GE_PC_ALLOC lines 512 -> 256", bytes([0x8b, 0x47, 0x78, 0x89, 0xc1, 0xc1, 0xe1, 0x09, 0xff, 0xc9, 0xba, 0xff,
@@ -168,7 +171,10 @@ UMD = [
     ("PA_SC_BINNER_CNTL_0 binning off", bytes([0xb9, 0x00, 0xe0, 0xff, 0x19, 0xba, 0x00, 0xe0, 0x7f, 0x18, 0x0f, 0x44,
      0xd1]), "-rmbnobinning", False),
     ("GE_PC_ALLOC 0x3ff -> 0x7e", bytes([0xb8, 0xff, 0x03, 0x00, 0x00, 0x23, 0x87, 0xac, 0x00, 0x00, 0x00, 0x8d, 0x04,
-     0x45, 0x01, 0x00, 0x00, 0x00]), "-rmbpcalloc7e", True),
+     0x45, 0x01, 0x00, 0x00, 0x00]), "-rmbpcalloc7e", True,
+     # umdpatch.cpp's replacement: with the driver running, the kext patches these pages as they are
+     # paged in (cs_validate_page), and reading the cache file returns them patched.
+     bytes([0xb8, 0x3f, 0x00, 0x00, 0x00, 0x23, 0x87, 0xac, 0x00, 0x00, 0x00, 0x8d, 0x04, 0x45, 0x00, 0x00, 0x00, 0x00])),
 ]
 
 # --------------------------------------------------------------------- output
@@ -305,47 +311,72 @@ UMD_IMAGE = "/System/Library/Extensions/AMDRadeonX6000MTLDriver.bundle/Contents/
 
 
 def image_text_in_cache(files, path):
-    """__TEXT of image `path` inside the dyld shared cache (main file + subcaches)."""
-    maps = []  # (vmaddr, size, fileoff, mmap)
+    """__TEXT of image `path` inside the dyld shared cache (main file + subcaches).
+
+    Read with pread, not mmap: on Tahoe 26.7.3 the caches live in the Preboot cryptex
+    (/System/Volumes/Preboot/Cryptexes/OS), and touching an mmap of a subcache there killed
+    Python with SIGBUS ("Bus error: 10") while pread of the same bytes works."""
+    maps = []  # (vmaddr, size, fileoff, fd)
+    fds = []
     main = None
-    for a in files:
-        f = open(a, "rb")
-        d = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        if not d[:7] == b"dyld_v1":
-            continue
-        mo, mc = struct.unpack_from("<II", d, 0x10)
-        for i in range(mc):
-            va, size, fo = struct.unpack_from("<QQQ", d, mo + i * 32)
-            maps.append((va, size, fo, d))
+
+    def pread(fd, n, off):
+        b = os.pread(fd, n, off)
+        if len(b) != n:
+            raise OSError("short read: %d of %d bytes at %#x" % (len(b), n, off))
+        return b
+
+    try:
+        for a in files:
+            fd = os.open(a, os.O_RDONLY)
+            fds.append(fd)
+            head = os.pread(fd, 0x200, 0)
+            if not head[:7] == b"dyld_v1":
+                continue
+            mo, mc = struct.unpack_from("<II", head, 0x10)
+            m = pread(fd, mc * 32, mo)
+            for i in range(mc):
+                va, size, fo = struct.unpack_from("<QQQ", m, i * 32)
+                maps.append((va, size, fo, fd))
+            if main is None:
+                main = (fd, head)
         if main is None:
-            main = d
-
-    def read(vm, n):
-        for va, size, fo, d in maps:
-            if va <= vm and vm + n <= va + size:
-                return bytes(d[fo + vm - va:fo + vm - va + n])
-        return None
-
-    io, ic = struct.unpack_from("<II", main, 0x1C0)
-    if not ic:
-        io, ic = struct.unpack_from("<II", main, 0x18)
-    for i in range(ic):
-        addr, _, _, po = struct.unpack_from("<QQQI", main, io + i * 32)
-        if main[po:main.find(b"\0", po)].decode("latin1") != path:
-            continue
-        hdr = read(addr, 32)
-        magic, _, _, _, ncmds, sizeofcmds = struct.unpack_from("<IiiIII", hdr)
-        if magic != 0xFEEDFACF:
             return None
-        lcs = read(addr + 32, sizeofcmds)
-        p = 0
-        for _ in range(ncmds):
-            cmd, size = struct.unpack_from("<II", lcs, p)
-            if cmd == 0x19 and lcs[p + 8:p + 24].split(b"\0")[0] == b"__TEXT":
-                va, vs = struct.unpack_from("<QQ", lcs, p + 24)
-                return read(va, vs)
-            p += size
-    return None
+
+        def read(vm, n):
+            for va, size, fo, fd in maps:
+                if va <= vm and vm + n <= va + size:
+                    return pread(fd, n, fo + vm - va)
+            return None
+
+        mfd, head = main
+        io, ic = struct.unpack_from("<II", head, 0x1C0)
+        if not ic:
+            io, ic = struct.unpack_from("<II", head, 0x18)
+        imgs = pread(mfd, ic * 32, io)
+        want = path.encode("latin1")
+        for i in range(ic):
+            addr, _, _, po = struct.unpack_from("<QQQI", imgs, i * 32)
+            if os.pread(mfd, len(want) + 1, po) != want + b"\0":
+                continue
+            hdr = read(addr, 32)
+            if hdr is None:
+                return None
+            magic, _, _, _, ncmds, sizeofcmds = struct.unpack_from("<IiiIII", hdr)
+            if magic != 0xFEEDFACF:
+                return None
+            lcs = read(addr + 32, sizeofcmds)
+            p = 0
+            for _ in range(ncmds):
+                cmd, size = struct.unpack_from("<II", lcs, p)
+                if cmd == 0x19 and lcs[p + 8:p + 24].split(b"\0")[0] == b"__TEXT":
+                    va, vs = struct.unpack_from("<QQ", lcs, p + 24)
+                    return read(va, vs)
+                p += size
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def check_umd():
@@ -363,13 +394,19 @@ def check_umd():
         fail("AMDRadeonX6000MTLDriver is not in the dyld shared cache")
         return
     ok("AMDRadeonX6000MTLDriver: __TEXT of %d KB" % (len(text) // 1024))
-    for name, pattern, arg, used in UMD:
+    def count(pattern):
         n, i = 0, text.find(pattern)
         while i != -1:
             n += 1
             i = text.find(pattern, i + 1)
+        return n
+
+    for name, pattern, arg, used, *patched in UMD:
+        n = count(pattern)
         msg = "%s [%s]: %d place(s)" % (name, arg, n)
-        if n == 1:
+        if n == 0 and patched and count(patched[0]) == 1:
+            ok("%s [%s]: already patched (RembrandtGfx is running and patched it as it was paged in)" % (name, arg))
+        elif n == 1:
             ok(msg)
         elif used:
             fail(msg + ", the code expects exactly 1")
