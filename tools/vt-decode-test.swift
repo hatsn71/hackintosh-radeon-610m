@@ -5,6 +5,8 @@
 //   /tmp/vt-decode-test gen  clip.mov [codec]  write a 2 s 1280x720 test clip (h264 default, or hevc)
 //   /tmp/vt-decode-test decode clip.mov [sw]  decode every frame, hardware decoder REQUIRED (sw: allowed
 //                                             to fall back), and compare each frame with what gen drew
+//   /tmp/vt-decode-test encode out.mov [codec] encode the same 2 s clip with the hardware encoder REQUIRED
+//                                             (h264 default, or hevc); then "decode out.mov sw" checks it
 // Patch 0060 step 3 (-rmbvcndecode): "check" should say yes for H.264 and HEVC, and "decode" should
 // decode all 120 frames with 0 mismatches; `ioreg` then shows "HWChannel VCN0Dec Commands Completed" > 0.
 import AVFoundation
@@ -141,10 +143,67 @@ func decode(_ path: String, requireHw: Bool) -> Int32 {
     return decoded == idx && bad == 0 && errors == 0 ? 0 : 3
 }
 
+// Hardware encode (VCN0Enc). VTCompressionSession with the hardware encoder required; the samples are
+// written as they come (passthrough) so the clip can be checked with "decode out.mov sw".
+func encode(_ path: String, _ codec: String) -> Int32 {
+    let url = URL(fileURLWithPath: path)
+    try? FileManager.default.removeItem(at: url)
+    let type = codec == "hevc" ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+    var session: VTCompressionSession?
+    let spec: [String: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+    let st = VTCompressionSessionCreate(allocator: nil, width: Int32(W), height: Int32(H), codecType: type, encoderSpecification: spec as CFDictionary,
+                                        imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+                                        compressionSessionOut: &session)
+    if st != noErr { print("VTCompressionSessionCreate (hardware required): error \(st)"); return 2 }
+    var hw: CFBoolean?
+    VTSessionCopyProperty(session!, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, allocator: nil, valueOut: &hw)
+    print("session created, using hardware encoder: \(hw.map { CFBooleanGetValue($0) } ?? false)")
+    VTSessionSetProperty(session!, key: kVTCompressionPropertyKey_AverageBitRate, value: 8_000_000 as CFNumber)
+    VTSessionSetProperty(session!, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 30 as CFNumber)
+    let lock = NSLock()
+    var samples: [CMSampleBuffer] = [], errors = 0, firstErr: OSStatus = 0
+    var pool: CVPixelBufferPool?
+    CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                       kCVPixelBufferWidthKey as String: W, kCVPixelBufferHeightKey as String: H,
+                                       kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &pool)
+    let t0 = Date()
+    for i in 0..<Frames {
+        var pb: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool!, &pb)
+        draw(pb!, i)
+        let s2 = VTCompressionSessionEncodeFrame(session!, imageBuffer: pb!, presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: Fps),
+                                                 duration: CMTime(value: 1, timescale: Fps), frameProperties: nil, infoFlagsOut: nil) { status, _, sb in
+            lock.lock(); defer { lock.unlock() }
+            if status != noErr || sb == nil { errors += 1; if firstErr == 0 { firstErr = status }; return }
+            samples.append(sb!)
+        }
+        if s2 != noErr { errors += 1; if firstErr == 0 { firstErr = s2 } }
+    }
+    VTCompressionSessionCompleteFrames(session!, untilPresentationTimeStamp: .invalid)
+    VTCompressionSessionInvalidate(session!)
+    let secs = Date().timeIntervalSince(t0)
+    var bytes = 0
+    for sb in samples { bytes += CMSampleBufferGetTotalSampleSize(sb) }
+    if let first = samples.first, let w = try? AVAssetWriter(outputURL: url, fileType: .mov) {
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: CMSampleBufferGetFormatDescription(first))
+        input.expectsMediaDataInRealTime = false
+        w.add(input); w.startWriting(); w.startSession(atSourceTime: .zero)
+        for sb in samples { while !input.isReadyForMoreMediaData { usleep(1000) }; input.append(sb) }
+        input.markAsFinished()
+        let done = DispatchSemaphore(value: 0)
+        w.finishWriting { done.signal() }
+        done.wait()
+    }
+    print(String(format: "encoded %d of %d frames in %.2f s, %d bytes; %d errors (first %d); written to %@", samples.count, Frames, secs, bytes,
+                 errors, firstErr, path))
+    return samples.count == Frames && errors == 0 ? 0 : 3
+}
+
 let a = CommandLine.arguments
 switch a.count > 1 ? a[1] : "" {
 case "check": check()
 case "gen" where a.count > 2: gen(a[2], a.count > 3 ? a[3] : "h264")
 case "decode" where a.count > 2: exit(decode(a[2], requireHw: !(a.count > 3 && a[3] == "sw")))
-default: print("usage: vt-decode-test check | gen clip.mov [h264|hevc] | decode clip.mov [sw]"); exit(1)
+case "encode" where a.count > 2: exit(encode(a[2], a.count > 3 ? a[3] : "h264"))
+default: print("usage: vt-decode-test check | gen clip.mov [h264|hevc] | decode clip.mov [sw] | encode out.mov [h264|hevc]"); exit(1)
 }

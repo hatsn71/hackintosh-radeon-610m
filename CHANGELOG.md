@@ -4,6 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hang guard covers video encode (2026-12-16)
+
+- With `gvaForceAMDKE` VideoToolbox also offers the VCN H.264 encoder (Chrome lists hardware encode), but encode has not been tested and the `0064` guard only knew the decode channels.
+- Patch `0070` (kext label `0070`):
+  - `AMDVCN2EncChannel::commitIndirectCommandBuffer` is hooked too (`VCN0Enc`, and `VCN0EncLLQ` through its subclass), so an encode hang also costs one GPU restart instead of a restart loop.
+  - Second trigger: Apple's `resetHardware` mask is `1 << HW channel`, and `VCN0Dec` / `VCN0Enc` / `VCN0EncLLQ` are channels 15 / 16 / 17. A reset with any of `0x38000` marks VCN hung (video back to software) and arms the guard, even when neither `vcn_notify_tdr` nor `dumpEngineHangState` runs.
+- `tools/vt-decode-test.swift encode out.mov [h264|hevc]`: encode the test clip with the hardware encoder required; `decode out.mov sw` then checks the picture.
+- **Not yet booted on the hardware; encode not yet run.**
+
 ### Hardware video decode works on the 610M (2026-12-16, step 6, kext `0069`)
 
 - With `-rmbmmhubcfg` (patch `0069`) on top of step 5, VideoToolbox decoded the H.264 and HEVC 1280x720 test clips **on VCN with every frame correct** (`tools/vt-decode-test.swift`: 120 of 120 frames, 0 differ, 0 errors). No MM hub VM fault and no GPU restart. The missing piece was the MM hub's hub-wide TLB/L2/fault setup, which HWLibs writes at MMHUB 2.1 offsets.
