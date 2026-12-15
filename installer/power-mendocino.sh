@@ -11,6 +11,14 @@
 #                                                   set the idle boot-arg (-rmbpmidle-c1 by default)
 #   bash power-mendocino.sh disable                 back to AMDRyzenCPUPowerManagement + SMCAMDProcessor
 #   bash power-mendocino.sh restore                 put back the config.plist from the newest backup of this script
+#   bash power-mendocino.sh cppc-on [--profile P]   CPPC autonomous mode + an EPP profile at every boot: adds
+#                                                   -rmbcppc-epp (features.sh) and a LaunchDaemon that runs
+#                                                   'mendocino-pmctl --cppc-auto' and '--cppc-profile P', and
+#                                                   re-applies P when the EPP changed (a wake). P: efficiency,
+#                                                   balanced-efficiency (default), balanced, performance
+#   bash power-mendocino.sh cppc-off                remove the LaunchDaemon and -rmbcppc-epp (CPPC stays on
+#                                                   until the next boot: ENABLE is write-once)
+#   bash power-mendocino.sh cppc-status             what the CPU reports (mendocino-pmctl --cppc-status)
 #
 # Without an idle boot-arg MendocinoPowerManagement does not register at all. Its pmDispatch ABI
 # (PM_DISPATCH_VERSION 102) is the same in xnu-11417 (Sequoia) and xnu-12377 (Tahoe). With it, the
@@ -24,21 +32,23 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BACKUPS=${RADEON610M_BACKUPS:-$HOME/Radeon610M-backup}
 IDLE_ARGS=(-rmbpmidle-c1 -rmbpmidle-c2 -rmbpmidle-hlt)
 
-MODE=status; EFIDISK=; CONFIG=; YES=; IDLE=c1; PMKEXT=
+MODE=status; EFIDISK=; CONFIG=; YES=; IDLE=c1; PMKEXT=; PROFILE=balanced-efficiency
 while [ $# -gt 0 ]; do
   case "$1" in
-    status|enable|disable|restore) MODE=$1 ;;
+    status|enable|disable|restore|cppc-on|cppc-off|cppc-status) MODE=$1 ;;
+    --profile) PROFILE=$2; shift ;;
     --mode) IDLE=$2; shift ;;
     --kext) PMKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --config) CONFIG=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
 done
 case "$IDLE" in c1|c2|hlt) ;; *) echo "--mode must be c1, c2 or hlt"; exit 2 ;; esac
+case "$PROFILE" in efficiency|balanced-efficiency|balanced|performance) ;; *) echo "--profile must be efficiency, balanced-efficiency, balanced or performance"; exit 2 ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
 ok() { printf '   ok  %s\n' "$*"; }
@@ -50,6 +60,81 @@ confirm() {
 }
 
 [ "$(uname -s)" = Darwin ] || stop "this script runs on macOS."
+
+# ---------------------------------------------------------------- CPPC (no EFI needed except the boot-arg)
+CTL=/usr/local/bin/mendocino-pmctl
+LABEL=com.local.mendocino-cppc
+DAEMON=/Library/LaunchDaemons/$LABEL.plist
+RUNNER=/usr/local/libexec/mendocino-cppc.sh
+case "$MODE" in
+  cppc-status)
+    [ -x "$CTL" ] || stop "$CTL is missing (build third_party/mendocino/MendocinoPowerManagement and install build/mendocino-pmctl there)."
+    sudo "$CTL" --cppc-status; R=$?
+    [ -f "$DAEMON" ] && echo "   daemon: $DAEMON ($(sed -n 's/.*--profile-\([a-z-]*\).*/\1/p' "$DAEMON" | head -1))" || echo "   daemon: not installed"
+    exit $R ;;
+  cppc-on)
+    [ -x "$CTL" ] || stop "$CTL is missing (build third_party/mendocino/MendocinoPowerManagement and install build/mendocino-pmctl there)."
+    step "CPPC + EPP profile '$PROFILE' at every boot"
+    bash "$HERE/features.sh" on cppc ${YES:+--yes} || stop "could not add -rmbcppc-epp."
+    T=$(mktemp -d /tmp/mendocino-cppc.XXXXXX)
+    cat > "$T/runner" <<'SH'
+#!/bin/sh
+# Installed by power-mendocino.sh cppc-on. CPPC autonomous mode (write-once ENABLE, min 16, max 166,
+# desired 0) through MendocinoPowerManagement's checks, then the EPP profile given as $1, re-applied
+# when the EPP the CPU reports is not the profile's any more (firmware restores it on a wake).
+P=${1:-balanced-efficiency}
+CTL=/usr/local/bin/mendocino-pmctl
+case "$P" in performance) W=0 ;; balanced) W=128 ;; balanced-efficiency) W=192 ;; *) W=255 ;; esac
+i=0; until "$CTL" --cppc-status >/dev/null 2>&1 || [ $i -ge 60 ]; do i=$((i + 1)); sleep 2; done
+echo "$(date '+%F %T') boot: $("$CTL" --cppc-auto 2>&1 | tail -1)"
+"$CTL" --cppc-profile "$P" >/dev/null 2>&1 && echo "$(date '+%F %T') EPP profile $P ($W) applied" ||
+  echo "$(date '+%F %T') EPP profile $P NOT applied: $("$CTL" --cppc-status 2>&1 | head -1)"
+while sleep 60; do
+  E=$("$CTL" --cppc-status 2>/dev/null | awk 'NR > 2 && NF > 11 {print $12}' | sort -u | tr '\n' ' ')
+  [ "$E" = "$W " ] && continue
+  "$CTL" --cppc-profile "$P" >/dev/null 2>&1 && echo "$(date '+%F %T') EPP was '$E', $P re-applied" ||
+    echo "$(date '+%F %T') EPP is '$E', $P NOT re-applied: $("$CTL" --cppc-status 2>&1 | head -1)"
+done
+SH
+    cat > "$T/plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>$LABEL</string>
+	<key>ProgramArguments</key><array><string>/bin/sh</string><string>$RUNNER</string><string>$PROFILE</string></array>
+	<key>EnvironmentVariables</key><dict><key>MPM_PROFILE</key><string>--profile-$PROFILE</string></dict>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>60</integer>
+	<key>ProcessType</key><string>Background</string>
+	<key>StandardOutPath</key><string>/var/log/mendocino-cppc.log</string>
+	<key>StandardErrorPath</key><string>/var/log/mendocino-cppc.log</string>
+</dict>
+</plist>
+PL
+    plutil -lint "$T/plist" >/dev/null || stop "the LaunchDaemon plist does not parse."
+    sudo launchctl bootout system/$LABEL 2>/dev/null || true
+    sudo mkdir -p /usr/local/libexec
+    sudo install -m 755 -o root -g wheel "$T/runner" "$RUNNER"
+    sudo install -m 644 -o root -g wheel "$T/plist" "$DAEMON"
+    rm -rf "$T"
+    ok "LaunchDaemon $LABEL installed (profile $PROFILE, log /var/log/mendocino-cppc.log)"
+    if sudo "$CTL" --cppc-status >/dev/null 2>&1; then
+      sudo launchctl bootstrap system "$DAEMON" && ok "daemon started now"
+    else
+      ok "it starts at the next boot (this boot has no -rmbcppc-epp yet). Restart."
+    fi
+    exit 0 ;;
+  cppc-off)
+    step "Remove the CPPC daemon and -rmbcppc-epp"
+    sudo launchctl bootout system/$LABEL 2>/dev/null || true
+    sudo rm -f "$DAEMON" "$RUNNER"
+    ok "daemon removed (CPPC stays on until the next boot: ENABLE is write-once)"
+    bash "$HERE/features.sh" off cppc ${YES:+--yes} || true
+    exit 0 ;;
+esac
+
 MP=; MOUNTED=; SUDO=sudo
 cleanup() { [ -n "$MOUNTED" ] && diskutil unmount "$MP" >/dev/null 2>&1 || true; }
 trap cleanup EXIT

@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### CPU power: CPPC + EPP profile at every boot (2026-12-16)
+
+- MendocinoPowerManagement leaves the P-states alone; without CPPC the processor runs the firmware's policy (boost on). Its CPPC user client (`-rmbcppc-epp`) can switch the 7520U to CPPC autonomous mode (write-once `ENABLE`, min 16, max 166, desired 0) and set the energy/performance preference (EPP).
+- `installer/power-mendocino.sh cppc-on [--profile efficiency|balanced-efficiency|balanced|performance]` adds `-rmbcppc-epp` (`features.sh on cppc`) and a LaunchDaemon (`com.local.mendocino-cppc`, log `/var/log/mendocino-cppc.log`) that runs `mendocino-pmctl --cppc-auto` and `--cppc-profile P` at boot and re-applies P when the CPU reports another EPP (firmware restores it on a wake). `cppc-off` removes both; `cppc-status` shows what the CPU reports.
+- `installer/features.sh`: new feature `cppc` (`-rmbcppc-epp`).
+- Test laptop: `cppc-on --profile balanced-efficiency` (EPP 192). `--cppc-auto` only initializes on the exact capability values seen on the HP the module comes from (`CPPC_CAP1 0xa66a2a10`); this laptop's values are read at the next boot. **Not yet booted.**
+
 ### Hardware video on by default (2026-12-16)
 
 - Patch `0072` (kext label `0072`): with none of the step boot-args (`-rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg`) and no `-rmbnovcn`, the kext runs step 6: H.264/HEVC decode and H.264 encode on VCN. Giving any step boot-arg explicitly makes the boot-args choose, as before. **`-rmbnovcn` turns hardware video off.** Boot log: `vcnfw: hardware video on by default ...`.
