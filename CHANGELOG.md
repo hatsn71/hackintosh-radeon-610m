@@ -4,6 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardware cursor, quieter disk log, VCN probes on demand; feature switch (2026-12-16)
+
+- Research first: on Tahoe x86 the display pipe advertises only `DisplayPipeSupported` and `TransactionsSupported` (`IOAccelDisplayPipeCapabilities`, the only two keys in the whole kernel collection). WindowServer always sends one composited full-screen surface per transaction, as on real Intel Macs with AMD GPUs, so video overlay planes are not reachable through the driver. The hardware cursor is: `IOFBCursorInfo` was empty, so every mouse move made WindowServer recomposite.
+- Patch `0071` (kext label `0071`):
+  - **`-rmbhwcursor`**, off by default: hardware cursor on fb0. IOGraphics' `IOFramebuffer::convertCursorImage` (resolved from IOGraphicsFamily, which is only read) fills a 256x256 un-premultiplied ARGB image in VRAM at +15 MB (inside the 16 MB console reservation); the HUBP0 cursor block and DPP0 `CNVC_CUR0_CURSOR0_CONTROL` are programmed as Linux `hubp2_cursor_set_attributes` / `_set_position`. Cursors with inverting pixels stay in software. Log: `hwcursor:` (the first images read back CONTROL, SIZE, ADDR and the cursor memory power state).
+  - disklog leaves out Wi-Fi lines (about 3/4 of the 308 KB/min) unless they also carry this kext's or a panic's text; `-rmbwifilog` keeps them. The heartbeat counts what was left out.
+  - The VCN probes of `0061`-`0068` run only with `-rmbvcndiag`.
+- `installer/features.sh status|on|off|restore` turns `hwcursor`, `vcndiag`, `wifilog`, `hibernate` and `gopflip` on or off in the boot-args, with a backup, and installs a newer staged kext first when a feature needs it.
+- `tools/morning-check.sh [--encode]`: kext, boot-args, cursor, disk log, CPU idle module, decode test (and optionally one encode), power draw on battery.
+- **Not yet booted on the hardware.**
+
 ### CPU power module: MendocinoPowerManagement (2026-12-16)
 
 - Imported from [RLuf/hackintosh-radeon-610m-sequoia](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) commit `9221a35`: the GPL-2.0 source of HarveyYasuo's MendocinoPowerManagement 0.4.2 (CPU idle C1 MWAIT / C2 SystemIO and manual CPPC/EPP for the Ryzen 5 7520U) in `third_party/mendocino/`, unchanged.

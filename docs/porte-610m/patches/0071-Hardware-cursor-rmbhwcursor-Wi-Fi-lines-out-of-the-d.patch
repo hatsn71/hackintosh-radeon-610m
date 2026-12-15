@@ -1,0 +1,459 @@
+From 0c94820895f13bd3f6adef940bb9570b224d3015 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:14:32 +0700
+Subject: [PATCH] Hardware cursor (-rmbhwcursor), Wi-Fi lines out of the disk
+ log, VCN probes behind -rmbvcndiag (0071)
+
+- Hardware cursor on fb0 (gopfb), off by default. getAttribute('crsr')
+  answers kIOFBHWCursorSupported; setCursorImage converts the image with
+  IOGraphics' IOFramebuffer::convertCursorImage (resolved from
+  IOGraphicsFamily, which is only read) into a 256x256 un-premultiplied
+  ARGB buffer in VRAM at +15 MB (inside the 16 MB console reservation,
+  written through BAR0) and programs the HUBP0 cursor block
+  (CURSOR_SURFACE_ADDRESS, SIZE, CONTROL: mode 3, pitch, lines per chunk;
+  HUBPREQ0_CURSOR_SETTINGS) and DPP0 CNVC_CUR0_CURSOR0_CONTROL, as Linux
+  hubp2_cursor_set_attributes / dpp3_set_cursor_attributes.
+  setCursorState writes CURSOR_POSITION and, for a position above or left
+  of the screen, CURSOR_HOT_SPOT. Images with inverting pixels fall back to
+  the software cursor. The stage-3 write filter lets exactly these
+  registers through (gHwCursorWrites).
+- disklog leaves out whole Wi-Fi lines (InterfaceLogs, p2p/AWDL, LQM,
+  IO80211, socket stats: about 3/4 of the 308 KB/min) unless they also
+  carry this kext's or a panic's text; a line cut by a flush is finished
+  unfiltered. -rmbwifilog keeps everything. The heartbeat counts what was
+  left out.
+- The 0061-0068 VCN probes (VM walks, register dumps, 10 ms ring sampler)
+  run only with -rmbvcndiag, now that decode works; the hang guard, AGP and
+  MM hub setup are unchanged.
+
+Kext label 0071.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/disklog.cpp    |  60 +++++++++++--
+ src/RembrandtGfx/display.cpp    | 146 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  19 ++++-
+ src/RembrandtGfx/mmio.cpp       |  12 ++-
+ src/RembrandtGfx/rmb.hpp        |   3 +
+ src/RembrandtGfx/vcn.cpp        |  11 ++-
+ 6 files changed, 236 insertions(+), 15 deletions(-)
+
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index dd59ce0..c3fc482 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -126,6 +126,53 @@ bool dataMountedFor2s(uint64_t nowNs) {
+ 	return nowNs >= seenAt + 2000000000ULL;
+ }
+ 
++// Patch 0071: Wi-Fi chatter out of the file (3/4 of what reached it on 2026-12-16: the MediaTek
++// driver's "InterfaceLogs", IO80211's AWDL/p2p and LQM lines, socket stats), 308 KB/min. Whole lines
++// are dropped, except lines that also carry this kext's or a panic's text (the msgbuf glues messages
++// together). A line cut by a flush is finished unfiltered. `-rmbwifilog` keeps everything.
++bool gWifiQuiet;
++bool gMidLine;  // the last chunk written ended inside a line
++uint64_t gWifiDropped;
++bool wifiNoise(const char *l, int n) {
++	static const char *const keep[] = {"RembrandtGfx", "panic", "Mendocino", "disklog", "vcn", "GPU"};
++	static const char *const pats[] = {"InterfaceLogs.", "com.apple.p2p.", "LQM-WIFI", "so_gencnt:", "AWDL ", "IO80211",
++		"Scan Updated", "peerChannelSteer", "AirportMtk"};
++	auto has = [&](const char *p) {
++		for (int i = 0, m = static_cast<int>(strlen(p)); i + m <= n; i++)
++			if (l[i] == p[0] && !strncmp(l + i, p, static_cast<size_t>(m)))
++				return true;
++		return false;
++	};
++	for (auto p : pats)
++		if (has(p)) {
++			for (auto k : keep)
++				if (has(k))
++					return false;
++			return true;
++		}
++	return false;
++}
++void putText(vnode_t vp, vfs_context_t ctx, off_t &off, const char *p, int len) {
++	if (!gWifiQuiet) {
++		put(vp, ctx, off, p, len);
++		return;
++	}
++	int i = 0;
++	while (i < len) {
++		int j = i;
++		while (j < len && p[j] != '\n')
++			j++;
++		bool whole = j < len;  // ends with a newline inside this chunk
++		int n = whole ? j - i + 1 : len - i;
++		if (gMidLine || !whole || !wifiNoise(p + i, n))
++			put(vp, ctx, off, p + i, n);
++		else
++			gWifiDropped += static_cast<uint64_t>(n);
++		gMidLine = !whole;
++		i += n;
++	}
++}
++
+ void diskLogThread(void *, wait_result_t) {
+ 	vfs_context_t ctx = vfs_context_create(nullptr);
+ 	vnode_t vp = nullptr;
+@@ -148,7 +195,7 @@ void diskLogThread(void *, wait_result_t) {
+ 		// Heartbeat: if the file ends without one of these near its last line, the machine hung.
+ 		if (vp && uptimeNs() >= aliveAt + 10000000000ULL) {
+ 			aliveAt = uptimeNs();
+-			printf("disklog: alive %llu s\n", aliveAt / 1000000000ULL);
++			printf("disklog: alive %llu s (Wi-Fi lines left out: %llu KB)\n", aliveAt / 1000000000ULL, gWifiDropped >> 10);
+ 		}
+ 		int x = mb->bufx;
+ 		gBusyAt = mach_absolute_time();
+@@ -219,8 +266,8 @@ void diskLogThread(void *, wait_result_t) {
+ 			static const char sep[] = "\n\n======== disklog: new boot ========\n";
+ 			put(vp, ctx, off, sep, sizeof(sep) - 1);
+ 			if (mb->bufc[x])  // wrapped: oldest text starts at the write pointer
+-				put(vp, ctx, off, mb->bufc + x, mb->size - x);
+-			put(vp, ctx, off, mb->bufc, x);
++				putText(vp, ctx, off, mb->bufc + x, mb->size - x);
++			putText(vp, ctx, off, mb->bufc, x);
+ 			lastBuf = mb->bufc;
+ 			uint64_t ns;
+ 			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+@@ -233,10 +280,10 @@ void diskLogThread(void *, wait_result_t) {
+ 			continue;
+ 		} else if (x == last) {
+ 		} else if (x > last) {
+-			put(vp, ctx, off, mb->bufc + last, x - last);
++			putText(vp, ctx, off, mb->bufc + last, x - last);
+ 		} else {
+-			put(vp, ctx, off, mb->bufc + last, mb->size - last);
+-			put(vp, ctx, off, mb->bufc, x);
++			putText(vp, ctx, off, mb->bufc + last, mb->size - last);
++			putText(vp, ctx, off, mb->bufc, x);
+ 		}
+ 		last = x;
+ 		VNOP_FSYNC(vp, MNT_WAIT, ctx);
+@@ -543,6 +590,7 @@ void diskLogStart(KernelPatcher &patcher) {
+ 	if (!gInShutdown)
+ 		LOG("disklog: _system_inshutdown not found, log stays open at shutdown");
+ 	gLogFast = checkKernelArgument("-rmbdisklogfast");
++	gWifiQuiet = !checkKernelArgument("-rmbwifilog");  // patch 0071
+ 	gFastUntilNs = uptimeNs() + FastAfterBootS * 1000000000ULL;
+ 	gLogLock = IOLockAlloc();
+ 	if (!gLogLock) {
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 09f4eec..79365a7 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4056,18 +4056,147 @@ IOReturn setGammaTable(void *fb, UInt32, UInt32, UInt32, void *, bool) {
+ 	first(20, "setGammaTable", fb);
+ 	return kIOReturnSuccess;
+ }
+-IOReturn setCursorImage(void *fb, void *) {
++// Patch 0071 (-rmbhwcursor): hardware cursor on fb0. IOFramebuffer (IOGraphics-600) asks
++// getAttribute('crsr'); with bit 0 set it calls setCursorImage(0) once while "testing" to collect the
++// formats (convertCursorImage records our descriptor in IOFBCursorInfo and returns false), then
++// setCursorImage(frame) for each new image and setCursorState(x, y, visible) for each move, x/y being
++// the top-left of the converted image (cursor location - hot spot - the hot-spot adjust that
++// convertCursorImage put into the image). convertCursorImage writes un-premultiplied ARGB8888, rows of
++// cursorWidth pixels (it shrinks width/height to a power of two that still fits the image).
++// DCN 3.1.6 (Linux dcn20_hubp.c hubp2_cursor_set_attributes / _set_position, dcn30_dpp.c
++// dpp3_set_cursor_attributes): HUBP0 fetches the image from the MC address in CURSOR_SURFACE_ADDRESS
++// (pitch 64/128/256 px), DPP0 blends it; mode 3 = CURSOR_MODE_COLOR_UN_PRE_MULTIPLIED_ALPHA. The image
++// lives in VRAM at +15 MB, inside the 16 MB console reservation ('fbrs', NdrvReserve) that nothing else
++// uses past the 8 MB console; the CPU writes it through BAR0 (consolePhys is VRAM offset 0). Negative
++// positions go to CURSOR_HOT_SPOT (8 bits), so the cursor can leave the screen on the top/left.
++// Inverting pixels are not supported: convertCursorImage fails for them and IOFramebuffer draws that
++// cursor in software, as before.
++constexpr uint32_t CurMax = 256, CurBytes = CurMax * CurMax * 4;
++constexpr uint64_t CurVramOff = 0xF00000;
++bool gHwCursor, gCurReady, gCurImage;
++mach_vm_address_t gConvertCursor;
++IOMemoryMap *gCurMap;
++uint8_t *gCurCpu, *gCurStage;
++uint64_t gCurMc;
++uint32_t gCurCtl;  // CURSOR_CONTROL without CURSOR_ENABLE
++volatile uint32_t gCurImages, gCurFails, gCurMoves;
++using FnConvertCursor = bool (*)(void *, void *, IOHardwareCursorDescriptor *, IOHardwareCursorInfo *);
++
++bool hwCursorPrepare() {
++	if (gCurReady)
++		return true;
++	if (!gHwCursor || !gConvertCursor || !gMode.ok || !gMode.consolePhys || !gMode.fbBaseMc ||
++	    static_cast<uint64_t>(gMode.rowBytes) * gMode.h > CurVramOff)
++		return false;
++	if (!gCurStage)
++		gCurStage = static_cast<uint8_t *>(IOMalloc(CurBytes));
++	if (!gCurMap) {
++		auto md = IOMemoryDescriptor::withPhysicalAddress(gMode.consolePhys + CurVramOff, CurBytes, kIODirectionInOut);
++		if (md) {
++			gCurMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++			md->release();
++		}
++	}
++	if (!gCurStage || !gCurMap) {
++		LOG("hwcursor: staging %s, VRAM map %s: hardware cursor off", gCurStage ? "ok" : "FAILED", gCurMap ? "ok" : "FAILED");
++		gHwCursor = false;
++		return false;
++	}
++	gCurCpu = reinterpret_cast<uint8_t *>(gCurMap->getVirtualAddress());
++	gCurMc = gMode.fbBaseMc + CurVramOff;
++	bzero(gCurCpu, CurBytes);
++	gCurReady = true;
++	LOG("hwcursor: image buffer VRAM +%llx (MC %llx, phys %llx), up to %ux%u ARGB", CurVramOff, gCurMc, gMode.consolePhys + CurVramOff,
++	    CurMax, CurMax);
++	return true;
++}
++
++IOReturn setCursorImage(void *fb, void *image) {
+ 	first(21, "setCursorImage", fb);
+-	return kIOReturnUnsupported;
++	if (!gHwCursor || fbIndex(fb) != 0 || !hwCursorPrepare())
++		return kIOReturnUnsupported;
++	IOHardwareCursorDescriptor desc {};
++	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
++	desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
++	desc.width = desc.height = CurMax;
++	desc.bitDepth = 32;
++	IOHardwareCursorInfo info {};
++	info.majorVersion = kHardwareCursorInfoMajorVersion;
++	info.minorVersion = kHardwareCursorInfoMinorVersion;
++	info.hardwareCursorData = gCurStage;
++	if (!reinterpret_cast<FnConvertCursor>(gConvertCursor)(fb, image, &desc, &info)) {
++		if (image && OSIncrementAtomic(&gCurFails) < 8)
++			LOG("hwcursor: image %p not convertible (inverting pixels or too large): IOFramebuffer draws it in software", image);
++		return kIOReturnUnsupported;
++	}
++	uint32_t w = info.cursorWidth, h = info.cursorHeight;
++	if (!w || !h || w > CurMax || h > CurMax)
++		return kIOReturnUnsupported;
++	uint32_t pitch = w <= 64 ? 64 : w <= 128 ? 128 : 256, pitchCode = pitch == 64 ? 0 : pitch == 128 ? 1 : 2;
++	// hubp2_get_lines_per_chunk for ARGB: <=32 px: 16 lines (4), <=64: 8 (3), <=128: 4 (2), else 2 (1).
++	uint32_t lpc = w <= 32 ? 4 : w <= 64 ? 3 : w <= 128 ? 2 : 1;
++	for (uint32_t y = 0; y < h; y++) {
++		memcpy(gCurCpu + y * pitch * 4, gCurStage + y * w * 4, w * 4);
++		if (pitch > w)
++			bzero(gCurCpu + (y * pitch + w) * 4, (pitch - w) * 4);
++	}
++	asm volatile("sfence" ::: "memory");  // write-combined VRAM: the image is out before the HUBP reads it
++	constexpr uint32_t D = 0x34C0;
++	gCurCtl = (3u << 8) | (pitchCode << 16) | (lpc << 24);  // CURSOR_MODE 3, CURSOR_PITCH, CURSOR_LINES_PER_CHUNK
++	bool on = mmioRead(D + 0x678) & 1;
++	mmioWrite(D + 0x67a, static_cast<uint32_t>(gCurMc >> 32) & 0xffff);  // CURSOR_SURFACE_ADDRESS_HIGH
++	mmioWrite(D + 0x679, static_cast<uint32_t>(gCurMc));                 // CURSOR_SURFACE_ADDRESS
++	mmioWrite(D + 0x67b, (w << 16) | h);                                  // CURSOR_SIZE: WIDTH 24:16, HEIGHT 8:0
++	mmioWrite(D + 0x65c, 3u << 8);                                        // HUBPREQ0_CURSOR_SETTINGS: CHUNK_HDL_ADJUST 3
++	mmioWrite(D + 0x678, gCurCtl | (on ? 1u : 0u));                        // CURSOR_CONTROL
++	mmioWrite(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));                      // CNVC_CUR0_CURSOR0_CONTROL: CUR0_MODE 3
++	gCurImage = true;
++	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurImages)) + 1;
++	if (n <= 4 || n % 500 == 0)  // read back: a dropped write or a powered-down cursor memory shows here
++		LOG("hwcursor: image #%u %ux%u (pitch %u), hot spot %u,%u; CONTROL %x SIZE %x ADDR %x_%x MEM_PWR ctrl %x status %x, DPP %x", n, w,
++		    h, pitch, info.cursorHotSpotX, info.cursorHotSpotY, mmioRead(D + 0x678), mmioRead(D + 0x67b), mmioRead(D + 0x67a),
++		    mmioRead(D + 0x679), mmioRead(D + 0x680), mmioRead(D + 0x681), mmioRead(D + 0xcf1));
++	return kIOReturnSuccess;
+ }
+-IOReturn setCursorState(void *fb, SInt32, SInt32, bool) {
++IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 	first(22, "setCursorState", fb);
+-	return kIOReturnUnsupported;
++	if (!gHwCursor || !gCurReady || !gCurImage || fbIndex(fb) != 0)
++		return kIOReturnUnsupported;
++	constexpr uint32_t D = 0x34C0;
++	if (!visible) {
++		mmioWrite(D + 0x678, gCurCtl);
++		mmioWrite(D + 0xcf1, 3u << 4);
++		return kIOReturnSuccess;
++	}
++	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
++	if (hx > 255 || hy > 255 || x >= static_cast<SInt32>(gMode.w) || y >= static_cast<SInt32>(gMode.h)) {  // all off screen
++		mmioWrite(D + 0x678, gCurCtl);
++		mmioWrite(D + 0xcf1, 3u << 4);
++		return kIOReturnSuccess;
++	}
++	uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
++	mmioWrite(D + 0x67c, (px << 16) | py);  // CURSOR_POSITION: X 29:16, Y 13:0
++	mmioWrite(D + 0x67d, (hx << 16) | hy);  // CURSOR_HOT_SPOT: X 23:16, Y 7:0
++	mmioWrite(D + 0x67f, hx & 0x1fff);      // CURSOR_DST_OFFSET: X, as hubp2_cursor_set_position (-src_x_offset when left of 0)
++	mmioWrite(D + 0x678, gCurCtl | 1);
++	mmioWrite(D + 0xcf1, (3u << 4) | 1);
++	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurMoves)) + 1;
++	if (n <= 3)
++		LOG("hwcursor: move #%u to %d,%d (position %u,%u hot spot %u,%u)", n, x, y, px, py, hx, hy);
++	return kIOReturnSuccess;
+ }
+ IOReturn getAttribute(void *fb, IOSelect sel, uintptr_t *value) {
+ 	first(23, "getAttribute", fb, sel);
+ 	if (sel == 'amtr')
+ 		return gTxnPending[fbIndex(fb) & 3] ? kIOReturnNotReady : kIOReturnSuccess;  // *value untouched, as Apple's
++	if (sel == kIOHardwareCursorAttribute && gHwCursor && gConvertCursor && fbIndex(fb) == 0 && gMode.ok) {  // patch 0071
++		if (value)
++			*value = 1;  // kIOFBHWCursorSupported
++		static bool once;
++		if (!once)
++			once = true, LOG("hwcursor: getAttribute(fb0, 'crsr') -> hardware cursor supported");
++		return kIOReturnSuccess;
++	}
+ 	if (sel == 'fbrs') {  // patch 0028b: size of the console reservation (reserveNDRVSpace), see publishFbProps
+ 		if (!value)
+ 			return kIOReturnBadArgument;
+@@ -4404,6 +4533,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		patcher.clearError();
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
++	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
++	LOG("hwcursor: %s", gHwCursor ? "on (-rmbhwcursor): fb0 offers a hardware cursor once IOGraphics' convertCursorImage is found" : "off");
+ 	LOG("gopfb: HUBP0 flip on 'amtr' %s", gFlipOn ? "ON (only 0x3aca/0x3acb)" : "off");
+ 	// Patch 0028c: boot of 26/11 00:19 hung at 248.97 s in _engine_initialize -> _engine_vcn_fw_loaded
+ 	// (1 s timeout) while VTDecoderXPCService decoded video, then VMPT/SDMA0 never completed
+@@ -4685,3 +4816,10 @@ uint32_t extLink() { return gExtLink; }
+ void pwrseqDiagBoot() { psDiagBoot(); }
+ void pwrseqWakeArm() { psWakeArm(); }
+ void pwrseqWakeTick() { psWakeTick(); }
++
++// Patch 0071: IOGraphicsFamily's IOFramebuffer::convertCursorImage (resolved by kern_start.cpp).
++bool displayHwCursorWanted() { return checkKernelArgument("-rmbhwcursor"); }
++void displaySetConvertCursor(mach_vm_address_t fn) {
++	gopfb::gConvertCursor = fn;
++	LOG("hwcursor: IOFramebuffer::convertCursorImage %s", fn ? "found" : "NOT found (hardware cursor stays off)");
++}
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 59d3d0b..533ef69 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -21,6 +21,7 @@ static const char *pathHWServices[] {"/System/Library/Extensions/AMDRadeonX6000H
+ static const char *pathBacklight[] {"/System/Library/Extensions/AppleBacklight.kext/Contents/MacOS/AppleBacklight"};
+ static const char *pathPCI[] {"/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"};
+ static const char *pathBacklightExpert[] {"/System/Library/Extensions/AppleBacklightExpert.kext/Contents/MacOS/AppleBacklightExpert"};
++static const char *pathIOGraphics[] {"/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily"};
+ static KernelPatcher::KextInfo kexts[] {
+ 	{"com.apple.kext.AMDRadeonX6000HWLibs", pathHWLibs, arrsize(pathHWLibs), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ 	{"com.apple.kext.AMDRadeonX6000Framebuffer", pathFB, arrsize(pathFB), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+@@ -30,10 +31,13 @@ static KernelPatcher::KextInfo kexts[] {
+ 	{"com.apple.iokit.IOPCIFamily", pathPCI, arrsize(pathPCI), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ 	// Patch 0051: last, so the indices above do not move.
+ 	{"com.apple.driver.AppleBacklightExpert", pathBacklightExpert, arrsize(pathBacklightExpert), {true}, {}, KernelPatcher::KextInfo::Unloaded},
++	// Patch 0071: IOFramebuffer::convertCursorImage for the hardware cursor (-rmbhwcursor); nothing is patched.
++	{"com.apple.iokit.IOGraphicsFamily", pathIOGraphics, arrsize(pathIOGraphics), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ };
+ constexpr size_t BacklightIdx = 4;
+ constexpr size_t PciIdx = 5;
+ constexpr size_t BacklightExpertIdx = 6;
++constexpr size_t IOGraphicsIdx = 7;
+ static auto &kextHWLibs = kexts[0];
+ 
+ // Only hook functions whose first instructions are position-independent: Lilu copies them into
+@@ -1372,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0070, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0071, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+@@ -1808,6 +1812,19 @@ static void scanKmods() {
+ 			LOG("found %s, size %zx", ble.id, size);
+ 			displayRouteBacklightExpert(*gPatcher, ble.loadIndex, kmod->address, size);
+ 		}
++		auto &iog = kexts[IOGraphicsIdx];
++		static int hwCursorCache = -1;
++		if (hwCursorCache < 0)
++			hwCursorCache = displayHwCursorWanted();
++		if (hwCursorCache && (full || stage == 3) && !hooked[IOGraphicsIdx] && !strncmp(kmod->name, iog.id, KMOD_MAX_NAME) &&
++		    kinfoReady(IOGraphicsIdx)) {
++			hooked[IOGraphicsIdx] = true;
++			auto size = gPatcher->updateRunningInfo(iog.loadIndex, kmod->address, kmod->size);
++			LOG("found %s, size %zx", iog.id, size);
++			displaySetConvertCursor(gPatcher->solveSymbol(iog.loadIndex,
++			    "__ZN13IOFramebuffer18convertCursorImageEPvP26IOHardwareCursorDescriptorP20IOHardwareCursorInfo", kmod->address, size));
++			gPatcher->clearError();
++		}
+ 		auto &pci = kexts[PciIdx];
+ 		if (!hooked[PciIdx] && !strncmp(kmod->name, pci.id, KMOD_MAX_NAME) && kinfoReady(PciIdx)) {
+ 			hooked[PciIdx] = true;
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 6915662..4f2e0a2 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -81,8 +81,18 @@ static bool gopFlipMayWrite(uint32_t reg) {
+ 	return gGopFlipWrites && rmbStage() == 3 && rmbStage3Armed() && (reg == 0x3aca || reg == 0x3acb || reg == 0x3aa6 || reg == 0x3aa7);  // + HUBP0 ADDR/TILING_CONFIG (0040)
+ }
+ 
++// Patch 0071 (-rmbhwcursor): the HUBP0 cursor block (CURSOR0_0_CURSOR_CONTROL..DST_OFFSET 0x678-0x67f,
++// HUBPREQ0_CURSOR_SETTINGS 0x65c) and DPP0's CNVC_CUR0_CURSOR0_CONTROL / COLOR0 / COLOR1 (0xcf1-0xcf3),
++// on DCN base 0x34C0 (dcn_3_1_6_offset.h). Nothing else of the DCN.
++bool gHwCursorWrites;
++static bool hwCursorMayWrite(uint32_t reg) {
++	constexpr uint32_t D = 0x34C0;
++	return gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       (reg == D + 0x65c || (reg >= D + 0x678 && reg <= D + 0x67f) || (reg >= D + 0xcf1 && reg <= D + 0xcf3));
++}
++
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index bf3d2f7..8e87029 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -59,6 +59,9 @@ void mmioWrite(uint32_t reg, uint32_t value);
+ // Patch 0038: set by display.cpp (gopfb) with -rmbgopflip; lets stage 3 write HUBP0's primary surface
+ // address (0x3aca/0x3acb) and nothing else of the display engine. Defined in mmio.cpp.
+ extern bool gGopFlipWrites;
++extern bool gHwCursorWrites;  // patch 0071
++bool displayHwCursorWanted();                              // 0071: -rmbhwcursor on the gopfb path
++void displaySetConvertCursor(mach_vm_address_t fn);        // 0071: IOFramebuffer::convertCursorImage
+ void applyGcGolden();
+ void haltGfxEngines(const char *why);
+ void smuExitReset(const char *tag);
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 96de722..2ef5694 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -43,6 +43,7 @@ AmdFirmware gVcnFirmware;
+ bool gVcnFw;
+ uint32_t gServed;
+ bool gVcnDecode;  // -rmbvcndecode (0060); declared here for the 0061 probes
++bool gVcnDiag;    // -rmbvcndiag (0071): the 0061-0068 probes and dumps
+ 
+ // Patch 0061 (-rmbmmctx0, needs -rmbvcndecode): MM hub VM context 0 from the GC hub's, before a VCN queue
+ // starts. 0056 left context 0 of the accelerator's MM hub table on Navi offsets, so whatever Apple
+@@ -205,11 +206,11 @@ uint64_t wrapGetFirmware(uint64_t dir, uint64_t type, uint64_t name, uint64_t d,
+ 		uint32_t i = ++calls_##fn;                                                             \
+ 		if (i <= (limit))                                                                      \
+ 			vcnStatusLog(">> " #fn);                                                       \
+-		if ((pre) && gVcnDecode && i <= (limit))                                               \
++		if ((pre) && gVcnDecode && gVcnDiag && i <= (limit))                                   \
+ 			vcnVmProbe("before " #fn);                                                     \
+ 		hook;                                                                                  \
+ 		auto r = reinterpret_cast<Fn6>(org_##fn)(a, b, c, d, e, f);                            \
+-		if ((post) && gVcnDecode && i <= (limit))                                              \
++		if ((post) && gVcnDecode && gVcnDiag && i <= (limit))                                  \
+ 			vcnVmProbe("after " #fn);                                                      \
+ 		last_##fn = static_cast<uint32_t>(r);                                                  \
+ 		if (i <= (limit)) {                                                                    \
+@@ -582,6 +583,9 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 		patcher.clearError();
+ 	}
+ 	gVcnDecode = checkKernelArgument("-rmbvcndecode");
++	// Patch 0071: decode works since 0069, so the per-queue VM probes, register dumps and the 10 ms ring
++	// sampler of 0061-0068 (they delay the first four decode sessions of a boot) run only with -rmbvcndiag.
++	gVcnDiag = checkKernelArgument("-rmbvcndiag");
+ 	gMmCtx0 = gVcnDecode && checkKernelArgument("-rmbmmctx0");
+ 	gMmAgp = gVcnDecode && checkKernelArgument("-rmbvcnagp");
+ 	gMmHubCfg = gVcnDecode && checkKernelArgument("-rmbmmhubcfg");
+@@ -691,7 +695,8 @@ uint64_t wrapMmhubFill(uint64_t hub, uint64_t regs, uint64_t c, uint64_t d, uint
+ void mmhubLater(void *, wait_result_t) {
+ 	IOSleep(60 * 1000);
+ 	mmhubDump("mmhub23 +60 s");
+-	vcnDiag("mmhub23 +60 s");  // 0068: GART PTEs and VCN status once at boot, no decode needed
++	if (gVcnDiag)
++		vcnDiag("mmhub23 +60 s");  // 0068: GART PTEs and VCN status once at boot, no decode needed
+ }
+ 
+ }  // namespace
+-- 
+2.50.1 (Apple Git-155)
+
