@@ -17,7 +17,10 @@ PluginConfiguration ADDPR(config) {
 	nullptr, 0,
 	nullptr, 0,
 	KernelVersion::Sequoia,
-	KernelVersion::Sequoia,
+	// Local change (hackintosh-radeon-610m): Tahoe too. XNU's pmDispatch ABI (PM_DISPATCH_VERSION 102,
+	// osfmk/i386/pmCPU.h) is identical in xnu-11417.140.69 and xnu-12377.121.6. With Sequoia..Sequoia
+	// Lilu never started the plugin on Tahoe 26.7.3 (mendocino-pmctl: state=pending).
+	KernelVersion::Tahoe,
 	pluginStart
 };
 
