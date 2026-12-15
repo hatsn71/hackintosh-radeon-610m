@@ -87,6 +87,22 @@ On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder only with the `gva
 | **Firmware** | **PSP & SMU 13.0.8** |
 | **Video Memory** | `2048 MB` UMA reserved from system RAM |
 
+### Tahoe test machine (real hardware)
+
+Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal:
+
+| Part | Details |
+|---|---|
+| **Laptop** | Lenovo V14 G4 AMN |
+| **CPU / GPU** | AMD Ryzen 5 7520U (4 cores / 8 threads, Mendocino) with Radeon 610M (`1002:1506`, shown as `0x73ff`, `2048 MB` UMA) |
+| **Memory** | 16 GB |
+| **Display** | Internal 14" eDP panel, `1920×1080 @ 60 Hz` (measured `60.01 Hz`, `OTG0` total `2250×1132`) |
+| **Storage** | Micron `MTFDKCD512QGN` 512 GB NVMe |
+| **Wi-Fi / Bluetooth** | MediaTek MT7922 (`AirportMtkWlan`, `AirportMtkBtPatcher`) |
+| **Ethernet** | Realtek RTL8111 |
+| **macOS / SMBIOS** | macOS Tahoe 26.7.3 (`25G342`), OpenCore with SMBIOS `MacBookPro16,2` |
+| **Other kexts** | Lilu, VirtualSMC, AMDRyzenCPUPowerManagement, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox |
+
 ---
 
 ## Capabilities & Milestone Matrix
