@@ -1,0 +1,144 @@
+From be0397dc792c88b80fce75eb2bc4f50238d8e0d8 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 06:29:56 +0700
+Subject: [PATCH] Hardware video on by default: VCN step 6 without boot-args,
+ -rmbnovcn to turn it off (0072)
+
+Step 6 (-rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg)
+decoded H.264/HEVC and encoded H.264 on VCN with no VM fault and no GPU
+restart on Tahoe 26.7.3 over several boots. With none of those five
+boot-args and no -rmbnovcn, all five are now on (vcnArg/vcnDefaultOn).
+Any one given explicitly makes the boot-args choose, as before, so
+installer/vcn-test.sh steps 1-6 keep their meaning. -rmbmmctx0,
+-rmbvcndiag and -rmbvcnnoguard are unchanged. The boot log says which way
+it went ("vcnfw: hardware video on by default ...").
+
+Kext label 0072.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/rmb.hpp        |  2 ++
+ src/RembrandtGfx/smu.cpp        |  2 +-
+ src/RembrandtGfx/vcn.cpp        | 33 +++++++++++++++++++++++++++------
+ 4 files changed, 31 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 533ef69..40ba9db 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0071, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0072, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 8e87029..d989e94 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -196,6 +196,8 @@ void vcnStatusLog(const char *why);
+ bool smuVcnPowered();
+ // Patch 0060 (-rmbvcndecode, vcn.cpp): step 3 of hardware video. noVideoEngine (display.cpp) gives the
+ // video properties back only when vcnDecodeReady, and hides them again once vcnHung.
++bool vcnArg(const char *name);  // 0072: a step-6 VCN boot-arg, or on by default when no VCN boot-arg is given
++bool vcnDefaultOn();
+ bool vcnDecodeWanted();
+ bool vcnDecodeReady(char *why, size_t size);
+ bool vcnHung();
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 32b6145..7dede7d 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -345,7 +345,7 @@ void smuClockInit() {
+ 	gGfxRange = checkKernelArgument("-rmbgfxrange");        // patch 0036
+ 	gGfxOff = checkKernelArgument("-rmbgfxoff");            // patch 0053
+ 	gClkStats = !checkKernelArgument("-rmbnoclkstats");     // patch 0054
+-	gVcnPower = checkKernelArgument("-rmbvcnfw");            // patch 0055
++	gVcnPower = vcnArg("-rmbvcnfw");                         // patch 0055; 0072: on by default
+ 	gSmuClk = checkKernelArgument("-rmbsmuclk") || gSmuClkWatch;
+ 	if ((gSmuClk || gGfxRange || gGfxOff || gClkStats) && !gSmuLock) {
+ 		gSmuLock = IOLockAlloc();
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 2ef5694..944a980 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -42,6 +42,25 @@ constexpr uint32_t VcnFwFlags = 0x300;  // what populateFirmwareDirectory gives
+ AmdFirmware gVcnFirmware;
+ bool gVcnFw;
+ uint32_t gServed;
++// Patch 0072: hardware video on by default. Step 6 of installer/vcn-test.sh (-rmbvcnfw -rmbmmhub23
++// -rmbvcndecode -rmbvcnagp -rmbmmhubcfg) decoded H.264/HEVC and encoded H.264 on VCN without a fault or
++// a GPU restart on Tahoe 26.7.3, so with none of these boot-args (and no -rmbnovcn) all five are on.
++// Any one of them given explicitly means the boot-args choose, as before (vcn-test.sh steps 1-6).
++}  // namespace
++static const char *const VcnStepArgs[] {"-rmbvcnfw", "-rmbmmhub23", "-rmbvcndecode", "-rmbvcnagp", "-rmbmmhubcfg"};
++bool vcnDefaultOn() {
++	static int cached = -1;
++	if (cached < 0) {
++		bool explicitArgs = false;
++		for (auto a : VcnStepArgs)
++			explicitArgs |= checkKernelArgument(a);
++		cached = !explicitArgs && !checkKernelArgument("-rmbnovcn");
++	}
++	return cached;
++}
++bool vcnArg(const char *name) { return checkKernelArgument(name) || vcnDefaultOn(); }
++namespace {
++
+ bool gVcnDecode;  // -rmbvcndecode (0060); declared here for the 0061 probes
+ bool gVcnDiag;    // -rmbvcndiag (0071): the 0061-0068 probes and dumps
+ 
+@@ -547,7 +566,9 @@ void vcnStatusLog(const char *why) {
+ 
+ // HWLibs (stage 3 only).
+ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	gVcnFw = checkKernelArgument("-rmbvcnfw");
++	gVcnFw = vcnArg("-rmbvcnfw");
++	LOG("vcnfw: hardware video %s", vcnDefaultOn() ? "on by default (no VCN boot-arg; -rmbnovcn turns it off)"
++	                                                 : "set by the boot-args (explicit VCN step or -rmbnovcn)");
+ 	if (!gVcnFw) {
+ 		LOG("vcnfw: off (no -rmbvcnfw): VCN gets no firmware, as before");
+ 		return;
+@@ -582,13 +603,13 @@ void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ 			LOG("vcnfw: %s not routed (err %d), not logged", r.symbol, patcher.getError());
+ 		patcher.clearError();
+ 	}
+-	gVcnDecode = checkKernelArgument("-rmbvcndecode");
++	gVcnDecode = vcnArg("-rmbvcndecode");
+ 	// Patch 0071: decode works since 0069, so the per-queue VM probes, register dumps and the 10 ms ring
+ 	// sampler of 0061-0068 (they delay the first four decode sessions of a boot) run only with -rmbvcndiag.
+ 	gVcnDiag = checkKernelArgument("-rmbvcndiag");
+ 	gMmCtx0 = gVcnDecode && checkKernelArgument("-rmbmmctx0");
+-	gMmAgp = gVcnDecode && checkKernelArgument("-rmbvcnagp");
+-	gMmHubCfg = gVcnDecode && checkKernelArgument("-rmbmmhubcfg");
++	gMmAgp = gVcnDecode && vcnArg("-rmbvcnagp");
++	gMmHubCfg = gVcnDecode && vcnArg("-rmbmmhubcfg");
+ 	if (gMmHubCfg)
+ 		LOG("mmhubcfg: on (-rmbmmhubcfg): MM hub TLB/L2/fault setup copied from the GC hub before the first VCN queue starts");
+ 	if (gVcnDecode) {
+@@ -703,7 +724,7 @@ void mmhubLater(void *, wait_result_t) {
+ 
+ // Accelerator (stage 3 only).
+ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	gMmhub23 = checkKernelArgument("-rmbmmhub23");
++	gMmhub23 = vcnArg("-rmbmmhub23");
+ 	if (!gMmhub23) {
+ 		LOG("mmhub23: off (no -rmbmmhub23): the MM hub table keeps Navi's offsets, as before");
+ 		return;
+@@ -727,7 +748,7 @@ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 		return;
+ 	}
+ 	patcher.clearError();
+-	if (checkKernelArgument("-rmbvcndecode")) {
++	if (vcnArg("-rmbvcndecode")) {
+ 		KernelPatcher::RouteRequest hang {"__ZN30AMDRadeonX6000_AMDVCN3HWEngine19dumpEngineHangStateEb", wrapVcnHangDump, orgVcnHangDump};
+ 		gHangRouted = patcher.routeMultiple(index, &hang, 1, address, size);
+ 		patcher.clearError();
+-- 
+2.50.1 (Apple Git-155)
+

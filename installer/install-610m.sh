@@ -106,6 +106,16 @@ resolve_kext() {
   ok "kext: $KEXT ($(shasum -a 256 "$KEXT/Contents/MacOS/RembrandtGfx" | cut -c1-16)…)"
 }
 
+# Hardware video (kext 0072+, on by default): on a Mac model whose board-id AppleGVA does not pair with
+# an AMD GPU (MacBookPro16,2 and most SMBIOS), apps use the AMD decoder/encoder only with this
+# preference. Written for all users (/Library/Preferences), as the test laptop runs it since 2026-12-16.
+gva_pref() {
+  local P=/Library/Preferences/com.apple.AppleGVA
+  if [ "$(defaults read "$P" gvaForceAMDKE 2>/dev/null)" = 1 ]; then ok "AppleGVA gvaForceAMDKE already on (hardware video for apps)"; return; fi
+  sudo defaults write "$P" gvaForceAMDKE -bool YES && ok "AppleGVA gvaForceAMDKE on for all users (hardware video for apps; undo: sudo defaults delete $P gvaForceAMDKE)" ||
+    warn "could not write $P; hardware video stays in software for apps until: sudo defaults write $P gvaForceAMDKE -bool YES"
+}
+
 kext_label() {  # "kext patch 00NN" of a kext's binary
   local l; l=$(strings "$1/Contents/MacOS/RembrandtGfx" 2>/dev/null | grep -Eo 'kext patch 00[0-9]+[a-z]?' | head -1 || true)
   echo "${l:-unknown label}"
@@ -174,6 +184,7 @@ PY
   sudo ditto "$KEXT" "$OC/Kexts/RembrandtGfx.kext"
   cmp -s "$KEXT/Contents/MacOS/RembrandtGfx" "$OC/Kexts/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx" || stop "the copied kext does not match. Run: bash $0 --undo"
   ok "RembrandtGfx.kext replaced ($(kext_label "$OC/Kexts/RembrandtGfx.kext"))"
+  gva_pref
   cat <<END
 
 Done. Restart the computer.
@@ -252,6 +263,7 @@ python3 -I "$PY" config "$W/config.plist" --rom "$W/610m-73ff-aug.rom" --gpu-pat
 sudo cp "$W/config.plist" "$OC/config.plist"
 cmp -s "$W/config.plist" "$OC/config.plist" || stop "the written config.plist does not match. Run: bash $0 --undo"
 ok "config.plist written"
+gva_pref
 cat <<END
 
 Done. Restart the computer.
