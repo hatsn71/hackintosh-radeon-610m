@@ -113,7 +113,10 @@ func decode(_ path: String, requireHw: Bool) -> Int32 {
                 if abs(Int(y[sy * row + sx]) - expectedLuma(sx, sy, frame)) > 24 { miss += 1 }
             } }
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-            if miss > 4 { bad += 1 }
+            if miss > 4 {
+                bad += 1
+                if ProcessInfo.processInfo.environment["VTLIST"] != nil { print("  frame \(frame) differs: \(miss) of the sampled points") }
+            }
             if frame == 30 && ProcessInfo.processInfo.environment["VTDUMP"] != nil {
                 CVPixelBufferLockBaseAddress(pb, .readOnly)
                 let yy = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
