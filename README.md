@@ -2,14 +2,14 @@
 
 # Hackintosh Radeon 610M — macOS Tahoe
 
-**Metal 3D, GPU-Composited Display & Hardware Video Decode on AMD Radeon 610M (Mendocino) under macOS Tahoe 26**
+**Metal 3D, GPU-Composited Display & Hardware Video Decode/Encode on AMD Radeon 610M (Mendocino) under macOS Tahoe 26**
 
 [![macOS Tahoe 26.7.3](https://img.shields.io/badge/macOS-Tahoe%2026.7.3-000000?style=flat-square&logo=apple&logoColor=white)](https://github.com/hatsn71/hackintosh-radeon-610m)
 [![macOS Sequoia 15.8.1](https://img.shields.io/badge/macOS-Sequoia%2015.8.1-555555?style=flat-square&logo=apple&logoColor=white)](https://github.com/hatsn71/hackintosh-radeon-610m)
 [![GPU AMD Radeon 610M](https://img.shields.io/badge/GPU-AMD%20Radeon%20610M%20(1002%3A1506)-ED1C24?style=flat-square&logo=amd&logoColor=white)](https://github.com/hatsn71/hackintosh-radeon-610m)
 [![Architecture RDNA 2 GC 10.3.7](https://img.shields.io/badge/Arch-RDNA%202%20%C2%B7%20GC%2010.3.7%20%C2%B7%202%20CUs-ED1C24?style=flat-square)](https://github.com/hatsn71/hackintosh-radeon-610m)
 [![Acceleration Metal 3D + WindowServer](https://img.shields.io/badge/Accel-Metal%203D%20%2B%20WindowServer-2ea043?style=flat-square)](https://github.com/hatsn71/hackintosh-radeon-610m)
-[![Video decode H.264 + HEVC on VCN](https://img.shields.io/badge/Video-H.264%20%2B%20HEVC%20decode%20(VCN)-2ea043?style=flat-square)](docs/vcn/RESEARCH.md)
+[![Video H.264 + HEVC decode, H.264 encode on VCN](https://img.shields.io/badge/Video-H.264%20%2B%20HEVC%20decode%2C%20H.264%20encode%20(VCN)-2ea043?style=flat-square)](docs/vcn/RESEARCH.md)
 [![License GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-0969da?style=flat-square)](LICENSE)
 
 
@@ -22,7 +22,7 @@
 
 On **November 26, 2026**, full **Metal 3D rendering** and **GPU-composited WindowServer display** ran bare-metal for the first time on the **AMD Radeon 610M (`1002:1506`)** inside a **Lenovo IdeaPad 1 82X5 (Ryzen 5 7520U)** running **macOS Sequoia 15.8.1**.
 
-The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and GPU composition, on a **Lenovo V14 G4 AMN (Ryzen 5 7520U)**. On **December 16, 2026**, the 610M's video engine (**VCN 3.1.1**) decoded **H.264 and HEVC** for VideoToolbox for the first time: every frame of the test clips came out correct, with no VM fault and no GPU restart.
+The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and GPU composition, on a **Lenovo V14 G4 AMN (Ryzen 5 7520U)**. On **December 16, 2026**, the 610M's video engine (**VCN 3.1.1**) decoded **H.264 and HEVC** and encoded **H.264** for VideoToolbox for the first time: every decoded frame of the test clips came out identical to the source, with no VM fault and no GPU restart.
 
 Out of the box, macOS ships zero support for AMD Mendocino (`GC 10.3.7`): `ioreg -c IOAccelerator` comes up empty, no Apple kext matches `0x1506`, and existing community AMD APU efforts — such as NootedRed (Vega) and Radeonized for the 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — do not support the 610M.
 
@@ -36,7 +36,7 @@ This project applies a **68-patch series** on top of **RembrandtGfx** (a [Lilu](
 | **GPU Clocks** | **`400 MHz`** most of the time at the desktop (74% of a 23-min sample, `200–533 MHz` otherwise) → **`1900 MHz`** boost under load (`GFXCLK` via SMU `13.0.8`); shown live in `ioreg` / Stats / iStat Menus since `0054` |
 | **Compositor Efficiency** | `WindowServer` CPU dropped from **~49%** (software rendering) to **~3%** (Metal hardware composition), **`0`** GPU errors, **`0`** kernel panics |
 | **Interrupt Latency** | **`~1.8 ms`** Metal command round-trip (`IH` ring / `MSI`) |
-| **Hardware Video Decode** | **H.264 & HEVC** on VCN 3.1.1 through VideoToolbox: `120 / 120` frames of 1280×720 test clips identical to the source picture, **`0`** MM hub VM faults, **`0`** GPU restarts (two boots, Tahoe 26.7.3) |
+| **Hardware Video** | Decode **H.264 & HEVC** and encode **H.264** on VCN 3.1.1 through VideoToolbox: `120 / 120` decoded frames of 1280×720 test clips identical to the source picture, `120 / 120` frames encoded, **`0`** MM hub VM faults, **`0`** GPU restarts (Tahoe 26.7.3) |
 | **Display Timing** | Refresh measured from the panel's scan position: **`60.01 Hz`** (was reported as 62 Hz), vblank tick locked to the real vblank |
 
 ---
@@ -61,9 +61,9 @@ Patch `0049` lets the kext load on **macOS Tahoe 26**. Apple still ships the Nav
 python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 610M
 ```
 
-### Hardware video decode (experimental)
+### Hardware video decode and encode
 
-H.264 and HEVC decode on VCN is off by default and is turned on in steps with boot-args ([`installer/vcn-test.sh`](installer/vcn-test.sh), research log in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md)). Step 6 is the one that works:
+H.264/HEVC decode and H.264 encode on VCN are off by default and are turned on in steps with boot-args ([`installer/vcn-test.sh`](installer/vcn-test.sh), research log in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md)). Step 6 is the one that works:
 
 ```bash
 bash installer/vcn-test.sh enable --step 6                  # -rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg, needs kext 0069
@@ -71,7 +71,7 @@ defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES   # on a MacBookPro SM
 bash installer/vcn-test.sh enable --step 2                  # back to no hardware video (or: ... disable)
 ```
 
-On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder only with the `gvaForceAMDKE` preference. VP9 and AV1 stay in software. If VCN hangs, the kext completes the leftover jobs so it costs one GPU restart, and video goes back to software until the next boot. Tested so far with the test clips on two boots; long playback, sleep/wake, encode and 4K are not tested yet.
+On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder and encoder only with the `gvaForceAMDKE` preference. VP9 and AV1 stay in software. If VCN hangs, the kext completes the leftover jobs so it costs one GPU restart, and video goes back to software until the next boot. Tested so far with the test clips on two boots; long playback, sleep/wake, encode and 4K are not tested yet.
 
 ---
 
@@ -83,7 +83,7 @@ On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder only with the `gva
 | **PCI ID & Spoof Target** | `1002:1506` → spoofed as `1002:73ff` (Navi 23 / AMD Radeon RX 6600) |
 | **Graphics Core** | **GC 10.3.7** — `1 SE`, `1 SA`, `1 RB`, **`2 Compute Units`** (`TTL: SE=1, SA/SE=1, numActiveRB=1, numActiveCU=2`) |
 | **Display Engine** | **DCN 3.1.6** — internal eDP panel BOE `NT156WHM-N44` (`1366×768 @ 60 Hz`) |
-| **Video Engine** | **VCN 3.1.1** (decode H.264 / HEVC), MM hub **MMHUB 2.3** |
+| **Video Engine** | **VCN 3.1.1** (decode H.264 / HEVC, encode H.264), MM hub **MMHUB 2.3** |
 | **Firmware** | **PSP & SMU 13.0.8** |
 | **Video Memory** | `2048 MB` UMA reserved from system RAM |
 
@@ -123,7 +123,8 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware, off by default) | ❌ | `0053` |
 | CPU-uploaded textures (striped Finder icons, broken text in Chrome/Electron) fixed: `pipeBankXor 0` in stage 3 | ✅ | patch `0057` |
 | Refresh rate from the panel's scan position (`60.01 Hz`) and vblank locked to it | ✅ | patch `0058` |
-| **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; step 6 boot-args, experimental) | ✅ | **`0055`, `0056`, `0060`–`0069`** |
+| **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; `vcn-test.sh` step 6) | ✅ | **`0055`, `0056`, `0060`–`0069`** |
+| **Hardware Video Encode** (H.264 on VCN 3.1.1; same step 6, hang guard for encode) | ✅ | **`0070`** |
 
 ---
 
@@ -155,7 +156,7 @@ createAgdc (-rmbagdc)
 
 With tiled `64KB_R_X` surfaces, the panel repeated scanlines because UEFI GOP had initialized request/swath/DET state for linear scanout. Patch `0047` (kext label **`0041`**, `-rmbgoplinear`) forces display surfaces (`ADDR2_SURFACE_FLAGS` bit `5`, `display`, verified against Mesa's `addrinterface.h`) to linear mode inside `getPreferredSwizzleMode2`, delivering clean, tear-free Metal composition on the internal panel.
 
-### 3. Hardware Video Decode on VCN 3.1.1 (`0055` → `0069`)
+### 3. Hardware Video on VCN 3.1.1 (`0055` → `0070`)
 
 Apple's Navi 23 stack has a VCN 3 driver, but on the 610M it never produced a picture. Each layer was found by a test boot:
 
@@ -165,6 +166,7 @@ Apple's Navi 23 stack has a VCN 3 driver, but on the 610M it never produced a pi
 4. **`0063`**: the PSP fills the VCPU's firmware and stack windows with **physical** addresses, which Linux reaches through the MM hub's AGP aperture. It was off; `-rmbvcnagp` turns it on over the VRAM carve-out.
 5. **`0064`**: when VCN hung, Apple's GPU restart replayed the hung job into a stopped queue until the machine froze. The kext now completes the leftover VCN jobs itself, so a hang costs one restart.
 6. **`0069`**: the MM hub's hub-wide TLB, L2 and fault setup was still the power-on one, because HWLibs writes it at MMHUB 2.1 offsets too. `-rmbmmhubcfg` copies it from the GC hub before the first VCN queue starts, and decode works.
+7. **`0070`**: the hang guard covers the encode channels too; H.264 encode then ran on VCN on the first try.
 
 ---
 
@@ -184,7 +186,7 @@ OpenCore (EFI/OC)
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
      ├─ umdpatch: runtime dyld shared-cache fixes for Apple's user-space Metal driver
-     └─ vcn: VCN firmware, MMHUB 2.3 setup and hang guard for hardware video decode
+     └─ vcn: VCN firmware, MMHUB 2.3 setup and hang guard for hardware video decode and encode
 ```
 
 > [!WARNING]
@@ -198,10 +200,10 @@ OpenCore (EFI/OC)
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
 | [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 68 patches in the series, applicable via `git am` onto upstream `87a01b5` |
-| [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video decode research log and the step-by-step boot-args switch |
+| [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, VCN probes, Wi-Fi log) and check a boot |
-| [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode check), `metal-textest.swift`, `displaylink-rate.swift` |
+| [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode/encode check), `metal-textest.swift`, `displaylink-rate.swift` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
 | [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
 | [`CHANGELOG.md`](CHANGELOG.md) | Detailed patch-by-patch changelog and kext label mapping |

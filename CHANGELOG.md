@@ -4,6 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardware video: H.264/HEVC decode and H.264 encode work, no longer experimental (2026-12-16)
+
+- On the Tahoe 26.7.3 test laptop (Lenovo V14 G4 AMN, kext `0071`, `installer/vcn-test.sh` step 6), VideoToolbox uses the 610M's VCN 3.1.1 for:
+  - **decode, H.264 and HEVC**: 120 of 120 frames of the 1280x720 test clips identical to the drawn picture, on several boots;
+  - **encode, H.264**: 120 of 120 frames, read back correctly (3 frames with a slight difference next to the moving bar, encoder quality at a very low bitrate).
+- No MM hub VM fault and no GPU restart in any of those runs. If VCN ever hangs, the hang guard (`0064`, `0070`) completes the leftover decode and encode jobs, so it costs one GPU restart, and video falls back to software until the next boot.
+- Still opt-in, like every boot-arg of this driver: `bash installer/vcn-test.sh enable --step 6`, and on a MacBookPro SMBIOS `defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES`. VP9 and AV1 stay in software (Apple's VCN path has no decoder for them). Not measured yet: long playback, sleep/wake with video playing, 4K.
+
 ### Hardware video encode works (2026-12-16)
 
 - One H.264 encode of the 1280x720 test clip with the hardware encoder required (`vt-decode-test encode`, kext `0071`): VideoToolbox used VCN (`VCN2Enc` channel, fence GPU `ffbfe40240`), 120 of 120 frames in 0.71 s, 0 errors, no GPU restart. Decoding the result back: 117 frames match the drawn picture; frames 23, 55 and 87 (every 32nd) differ in one column of sample points next to the moving bar, which looks like encoder quality on this very compressible clip (28 KB for 2 s; the software-encoded clip is 60 KB), not corruption.
@@ -40,7 +48,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Hardware video decode works on the 610M (2026-12-16, step 6, kext `0069`)
 
 - With `-rmbmmhubcfg` (patch `0069`) on top of step 5, VideoToolbox decoded the H.264 and HEVC 1280x720 test clips **on VCN with every frame correct** (`tools/vt-decode-test.swift`: 120 of 120 frames, 0 differ, 0 errors). No MM hub VM fault and no GPU restart. The missing piece was the MM hub's hub-wide TLB/L2/fault setup, which HWLibs writes at MMHUB 2.1 offsets.
-- Still experimental: one boot so far; real players, long playback, sleep/wake, encode and 4K are untested. On the `MacBookPro16,2` SMBIOS apps use the AMD decoder only with `defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES`.
+- First boot with it; later boots and encode are confirmed in the entry "H.264/HEVC decode and H.264 encode work" above. On the `MacBookPro16,2` SMBIOS apps use the AMD decoder only with `defaults write com.apple.AppleGVA gvaForceAMDKE -bool YES`.
 - `installer/vcn-test.sh enable --step 6`.
 - On the test laptop `gvaForceAMDKE` is now left on for daily use (2026-12-16); undo with `defaults delete com.apple.AppleGVA gvaForceAMDKE`.
 
@@ -52,7 +60,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `vcndiag:` logs the GART PTEs of HWLibs' system buffers and of the decode channel's fence (Linux sets `VALID|SYSTEM|SNOOPED` for cached system pages).
   - Both are logged once at boot ("mmhub23 +60 s"); no decode is needed.
 - **Boot result:** the GART PTEs of HWLibs' VCN buffers are `VALID|SYSTEM|SNOOPED`, MTYPE UC, so snooping is fine there. The MM hub's hub-wide setup is still the power-on one, unlike the GC hub's: `MX_L1_TLB_CNTL` 1d19 vs 1d59 (no `ENABLE_ADVANCED_DRIVER_MODEL`), `L2_CNTL` c0601 vs c0603 (no fragment processing), `L2_CNTL3` BIGK fragment size 0 vs 4, and retry-fault interrupts on for every client (`PF_CNTL` 3ffffffc / `PF_CNTL2` a0000 vs 1ffc / 0).
-- Patch `0069` (kext label `0069`), **experimental**, `-rmbmmhubcfg`: once, before the first VCN queue starts, those five MM registers get the GC hub's values, then all L1 TLBs, the L2 cache and vmid 0 are invalidated. `installer/vcn-test.sh enable --step 6` = step 5 + `-rmbmmhubcfg`.
+- Patch `0069` (kext label `0069`), `-rmbmmhubcfg` (part of step 6): once, before the first VCN queue starts, those five MM registers get the GC hub's values, then all L1 TLBs, the L2 cache and vmid 0 are invalidated. `installer/vcn-test.sh enable --step 6` = step 5 + `-rmbmmhubcfg`.
 - Installed with step 6 on; see the entry above for the result.
 
 ### VCN diag: the freeze and panic were the diag's own buffer read (2026-12-16)
@@ -119,7 +127,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Hardware video, step 3: video back to VideoToolbox behind `-rmbvcndecode` (2026-12-15)
 
-- Patch `0060` (kext label `0060`, log `vcndecode:`), **experimental, off by default**. `noVideoEngine` still hides the 8 video properties when the accelerator appears, and now keeps a copy. With `-rmbvcndecode` it gives them back once the boot shows every piece steps 1 and 2 proved: VCN firmware served, `vcn_hw_init` 0, `PowerUpVcn` accepted, and the MM hub table on MMHUB 2.3. If that is not the case after 120 s, video stays hidden.
+- Patch `0060` (kext label `0060`, log `vcndecode:`), off by default (step 3 and later of `vcn-test.sh`). `noVideoEngine` still hides the 8 video properties when the accelerator appears, and now keeps a copy. With `-rmbvcndecode` it gives them back once the boot shows every piece steps 1 and 2 proved: VCN firmware served, `vcn_hw_init` 0, `PowerUpVcn` accepted, and the MM hub table on MMHUB 2.3. If that is not the case after 120 s, video stays hidden.
 - HWLibs `_vcn_notify_tdr` and `AMDVCN3HWEngine::dumpEngineHangState` are watched. Either one hides video again for the rest of the boot.
 - `vcn_create_queue`, `vcn_start_queue` and `vcn_stop_queue` are logged with the VCN power and status registers.
 - Only one `noVideoEngine` thread runs (two call sites start it).
@@ -177,14 +185,14 @@ Running the installer again on the Lenovo V14 G4 AMN (Tahoe 26.7.3, driver `0054
 
 Step 1 passed on the Lenovo V14 G4 AMN (Tahoe 26.7.3): PSP accepted the VCN image (`LOAD_IP_FW type=14 … size 0x8c550 ret=0 tos=0`), `PowerUpVcn resp 1`, and `ioreg` shows `"VCN Version"=0x04121022` (was 0). Desktop boot unchanged; see `docs/vcn/RESEARCH.md` section 10.
 
-- Patch `0056` (kext label `0056`, log `mmhub23:`), **experimental, off by default**. The accelerator programs VM contexts and sends TLB invalidations for the MM hub, which VCN uses, from a table that `AMDMMHub_2_1_1::fillVMRegisters` fills with Navi MMHUB 2.0/2.1 offsets. The 610M's MMHUB (2.4.0, driven by Linux as 2.3) has those registers elsewhere, so an MM-hub invalidate never gets its ACK: the VMPT/SDMA hang behind the old VCN panic. With `-rmbmmhub23`, contexts 1–15 and the 18 invalidate engines move to MMHUB 2.3 offsets on discovery base 1 (`0x1a000`). The header (L1 TLB, L2, fault registers) and context 0 (GART, display) keep Apple's values.
+- Patch `0056` (kext label `0056`, log `mmhub23:`), off by default (step 2 and later of `vcn-test.sh`). The accelerator programs VM contexts and sends TLB invalidations for the MM hub, which VCN uses, from a table that `AMDMMHub_2_1_1::fillVMRegisters` fills with Navi MMHUB 2.0/2.1 offsets. The 610M's MMHUB (2.4.0, driven by Linux as 2.3) has those registers elsewhere, so an MM-hub invalidate never gets its ACK: the VMPT/SDMA hang behind the old VCN panic. With `-rmbmmhub23`, contexts 1–15 and the 18 invalidate engines move to MMHUB 2.3 offsets on discovery base 1 (`0x1a000`). The header (L1 TLB, L2, fault registers) and context 0 (GART, display) keep Apple's values.
 - The table is only changed when every moved field matches the measured Navi layout. All 195 new offsets were checked against `mmhub_2_3_0_offset.h`.
 - Video stays hidden from VideoToolbox. **Passed on the hardware** (with kext `0060`): the table moved to exactly the expected offsets, with no GPU hang or VM fault during 10+ minutes of desktop use (`docs/vcn/RESEARCH.md` section 11, results).
 - `installer/vcn-test.sh enable` now takes `--step 1|2` (default 2: `-rmbvcnfw -rmbmmhub23`), refuses a kext older than the step needs, and `disable` removes every test boot-arg.
 
 ### Hardware video, step 1: VCN firmware and power-up behind `-rmbvcnfw` (2026-12-15)
 
-Chrome, Safari and QuickTime decode video on the CPU: `VTIsHardwareDecodeSupported` says no for H.264, HEVC, VP9 and AV1. Three things keep the 610M's video engine (VCN 3.1.1) off; the research is in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md). Patch `0055` (kext label `0055`, log `vcnfw:`) addresses the first two. **Experimental and off by default:** without `-rmbvcnfw` the kext behaves as `0054`.
+Chrome, Safari and QuickTime decode video on the CPU: `VTIsHardwareDecodeSupported` says no for H.264, HEVC, VP9 and AV1. Three things keep the 610M's video engine (VCN 3.1.1) off; the research is in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md). Patch `0055` (kext label `0055`, log `vcnfw:`) addresses the first two. **Off by default** (step 1 and later of `vcn-test.sh`): without `-rmbvcnfw` the kext behaves as `0054`.
 
 - **Firmware:** HWLibs asks its firmware directory for `ativvaxy_vcn3_1.dat`, which Apple registers for no device ("AMD Error: Firmware ativvaxy_vcn3_1.dat not found in directory, for deviceId 0x000073ff"; `SWIP_Firmware_Info` "VCN Version"=0). `AMDFirmwareDirectory::getFirmware` is wrapped to answer that name with the embedded Linux `yellow_carp_vcn.bin` payload. Apple's `.dat` images have the same PSP-signed layout (`$PS1` at `+0x10`), and `vcn_3_1_2.bin` is the same file. The build downloads it with the other firmware.
 - **Power:** `smu_hw_init` sends `PowerUpVcn` (`0x07`) and `PowerUpJpeg` (`0x22`), as Linux does on every APU. The PMFW keeps VCN power gated otherwise.
