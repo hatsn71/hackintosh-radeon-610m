@@ -26,7 +26,7 @@ The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and
 
 Out of the box, macOS ships zero support for AMD Mendocino (`GC 10.3.7`): `ioreg -c IOAccelerator` comes up empty, no Apple kext matches `0x1506`, and existing community AMD APU efforts — such as NootedRed (Vega) and Radeonized for the 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — do not support the 610M.
 
-This project applies a **68-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
+This project applies a **70-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
 
 ### Measured Highlights
 
@@ -79,35 +79,35 @@ On the `MacBookPro16,2` SMBIOS, AppleGVA uses the AMD decoder and encoder only w
 
 | Component | Specification |
 |---|---|
-| **Host Machines** | Lenovo IdeaPad 1 (`82X5`) on Sequoia; Lenovo V14 G4 AMN on Tahoe; both AMD Ryzen 5 7520U (Mendocino) |
+| **Host Machine** | Lenovo IdeaPad 1 (`82X5`), AMD Ryzen 5 7520U (Mendocino) |
 | **PCI ID & Spoof Target** | `1002:1506` → spoofed as `1002:73ff` (Navi 23 / AMD Radeon RX 6600) |
 | **Graphics Core** | **GC 10.3.7** — `1 SE`, `1 SA`, `1 RB`, **`2 Compute Units`** (`TTL: SE=1, SA/SE=1, numActiveRB=1, numActiveCU=2`) |
 | **Display Engine** | **DCN 3.1.6** — internal eDP panel BOE `NT156WHM-N44` (`1366×768 @ 60 Hz`) |
-| **Video Engine** | **VCN 3.1.1** (decode H.264 / HEVC, encode H.264), MM hub **MMHUB 2.3** |
 | **Firmware** | **PSP & SMU 13.0.8** |
 | **Video Memory** | `2048 MB` UMA reserved from system RAM |
 
-### Tahoe test machine (real hardware)
+### Tahoe Test Machine
 
 Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal:
 
-| Part | Details |
+| Component | Specification |
 |---|---|
-| **Laptop** | Lenovo V14 G4 AMN |
-| **CPU / GPU** | AMD Ryzen 5 7520U (4 cores / 8 threads, Mendocino) with Radeon 610M (`1002:1506`, shown as `0x73ff`, `2048 MB` UMA) |
-| **Memory** | 16 GB |
-| **Display** | Internal 14" eDP panel, `1920×1080 @ 60 Hz` (measured `60.01 Hz`, `OTG0` total `2250×1132`) |
-| **Storage** | Micron `MTFDKCD512QGN` 512 GB NVMe |
-| **Wi-Fi / Bluetooth** | MediaTek MT7922 (`AirportMtkWlan`, `AirportMtkBtPatcher`) |
-| **Ethernet** | Realtek RTL8111 |
-| **macOS / SMBIOS** | macOS Tahoe 26.7.3 (`25G342`), OpenCore with SMBIOS `MacBookPro16,2` |
-| **Other kexts** | Lilu, VirtualSMC, AMDRyzenCPUPowerManagement, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox |
+| **Host Machine** | Lenovo V14 G4 AMN, AMD Ryzen 5 7520U (Mendocino, 4 cores / 8 threads), 16 GB RAM, macOS Tahoe 26.7.3 (`25G342`), SMBIOS `MacBookPro16,2` |
+| **PCI ID & Spoof Target** | `1002:1506` → spoofed as `1002:73ff` (Navi 23 / AMD Radeon RX 6600) |
+| **Graphics Core** | **GC 10.3.7** — `1 SE`, `1 SA`, `1 RB`, **`2 Compute Units`** |
+| **Display Engine** | **DCN 3.1.6** — internal 14" eDP panel (`1920×1080 @ 60 Hz`, measured `60.01 Hz`, `OTG0` total `2250×1132`), hardware cursor |
+| **Video Engine** | **VCN 3.1.1** — decode H.264 / HEVC, encode H.264; MM hub **MMHUB 2.3** |
+| **Firmware** | **PSP & SMU 13.0.8** |
+| **Video Memory** | `2048 MB` UMA reserved from system RAM |
+| **CPU Power** | MendocinoPowerManagement, idle C2 (`-rmbpmidle-c2`) |
+| **Storage & Network** | Micron `MTFDKCD512QGN` 512 GB NVMe; MediaTek MT7922 Wi-Fi / Bluetooth; Realtek RTL8111 Ethernet |
+| **Other Kexts** | Lilu, VirtualSMC, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox, AirportMtkWlan |
 
 ---
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). There are **68 patch files** (`0001`–`0069`, no `0052`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). There are **70 patch files** (`0001`–`0071`, no `0052`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -181,7 +181,7 @@ OpenCore (EFI/OC)
  │                     with PCIR header device-id patched to 73ff
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
  │   └─ hardware video (optional): -rmbvcnfw -rmbmmhub23 -rmbvcndecode -rmbvcnagp -rmbmmhubcfg
- └─ Lilu + RembrandtGfx (68 patches over upstream 87a01b5)
+ └─ Lilu + RembrandtGfx (70 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
@@ -199,7 +199,7 @@ OpenCore (EFI/OC)
 | Path | Contents |
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 68 patches in the series, applicable via `git am` onto upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 70 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, VCN probes, Wi-Fi log) and check a boot |
