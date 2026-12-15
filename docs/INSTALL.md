@@ -148,6 +148,16 @@ It runs the same macOS check, backs up the whole EFI to `~/Radeon610M-backup/` a
 GPU and VFCT detection of a first installation are skipped. With the driver running, the GPU shows as
 `0x73ff` and macOS does not publish the VFCT, so `--apply` stops there. `--undo` goes back as usual.
 
+## Optional features
+
+```bash
+bash installer/features.sh status
+bash installer/features.sh on hwcursor      # hardware mouse cursor (kext 0071 or newer; installs it when needed)
+bash installer/features.sh off hibernate    # drop the inert -rmbhibernate
+bash installer/features.sh restore          # config.plist (and kext) from before the last change
+bash tools/morning-check.sh                 # what the current boot shows
+```
+
 ## CPU power module (optional)
 
 `MendocinoPowerManagement.kext` (source in [`third_party/mendocino/`](../third_party/mendocino/), build it with `make` there) lets the processor rest in C1 (MWAIT), or C2 with `--mode c2`, when idle. It replaces AMDRyzenCPUPowerManagement and SMCAMDProcessor: both register the kernel's CPU power interface, and a second registration panics the kernel, so the script disables them. CPU temperature sensors, AMD Power Gadget and its boost control go away with them.
