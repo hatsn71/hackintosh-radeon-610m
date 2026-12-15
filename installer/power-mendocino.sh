@@ -66,6 +66,7 @@ CTL=/usr/local/bin/mendocino-pmctl
 LABEL=com.local.mendocino-cppc
 DAEMON=/Library/LaunchDaemons/$LABEL.plist
 RUNNER=/usr/local/libexec/mendocino-cppc.sh
+MARKERDIR=/Library/PrivilegedHelperTools/com.hkvm.mendocino-telemetry
 case "$MODE" in
   cppc-status)
     [ -x "$CTL" ] || stop "$CTL is missing (build third_party/mendocino/MendocinoPowerManagement and install build/mendocino-pmctl there)."
@@ -115,6 +116,10 @@ SH
 PL
     plutil -lint "$T/plist" >/dev/null || stop "the LaunchDaemon plist does not parse."
     sudo launchctl bootout system/$LABEL 2>/dev/null || true
+    # mendocino-pmctl --cppc-auto only acts with this root-owned opt-in marker (autoConfigurationEnabled).
+    sudo mkdir -p "$MARKERDIR" && sudo chown root:wheel /Library/PrivilegedHelperTools "$MARKERDIR" &&
+      sudo chmod 755 "$MARKERDIR" && sudo touch "$MARKERDIR/enable-cppc-auto" && sudo chown root:wheel "$MARKERDIR/enable-cppc-auto" &&
+      sudo chmod 644 "$MARKERDIR/enable-cppc-auto" || stop "could not write the --cppc-auto opt-in marker in $MARKERDIR."
     sudo mkdir -p /usr/local/libexec
     sudo install -m 755 -o root -g wheel "$T/runner" "$RUNNER"
     sudo install -m 644 -o root -g wheel "$T/plist" "$DAEMON"
@@ -129,7 +134,8 @@ PL
   cppc-off)
     step "Remove the CPPC daemon and -rmbcppc-epp"
     sudo launchctl bootout system/$LABEL 2>/dev/null || true
-    sudo rm -f "$DAEMON" "$RUNNER"
+    sudo rm -f "$DAEMON" "$RUNNER" "$MARKERDIR/enable-cppc-auto"
+    sudo rmdir "$MARKERDIR" 2>/dev/null || true
     ok "daemon removed (CPPC stays on until the next boot: ENABLE is write-once)"
     bash "$HERE/features.sh" off cppc ${YES:+--yes} || true
     exit 0 ;;
