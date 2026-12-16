@@ -4,6 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: L as Linux brings the firmware up, firmware diagnostics (2026-12-16)
+
+- Patch `0085` (kext label `0085`), against Linux `amdgpu_dm_dmub.c` (`dm_dmub_hw_init`) and `dmub_dcn31.c`:
+  - no VBIOSSMC messages after the release any more. `0080`-`0084` sent `DisallowZstatesEntry` (answered `0xfe`) and `SetDisplayIdleOptimizations(0)` 5 ms after it, while the firmware starts and may use the same mailbox; `vbiosSmcSend` clears the response register first. Linux sends neither at that point. This is a candidate for the random hangs;
+  - boot options as Linux gives DCN 3.1.6: `enable_dpia` (bit 7), plus `z10_disable` (bit 6) kept for the eDP; no `skip_phy_init_panel_sequence` (bit 5);
+  - `fwDiag`, as `dmub_dcn31_get_diagnostic_data`: CNTL/CNTL2, SEC_CNTL, INTERRUPT_STATUS, TIMER, GPINT, the three fault addresses, inbox 1, SCRATCH0-15 and the VBIOSSMC mailbox. Logged after `L`, on `rmb-hdmi=f` and whenever a command is not consumed.
+- `features.sh on hdmiout` now needs `0085`. sha256 `58383d8d6741858a4cd1d367c52812b1b6b62d4cf1b6db5480ec7d6b401637da`.
+
 ### HDMI bring-up: the Linux firmware hangs at random points (2026-12-16)
 
 - First run of `0084` (`L` 97 s after boot): PSP load and release as before (`SCRATCH0 3` at once), but the firmware stopped answering right after it started. GPINT `GET_FW_VERSION` was not acked, `QUERY_FEATURE_CAPS` and later `TRANSMITTER_CONTROL INIT` were not consumed, and `DMCUB_CNTL` read `900c6` (busy). Its trace buffer held 15 start-up entries and nothing after: code `1` (main begin), `ed` (`17`, `5`), then four `ea`/`eb`/`ec` groups with `p0` = 0, 1, 2, 4 (PHY A, B, C, E; `ec` `p0` = `a`, `0`, `6`, `6`), then `11`.
