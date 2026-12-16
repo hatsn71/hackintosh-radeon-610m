@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the GOP lights the eDP without DMUB, which firmware runs? (2026-12-16)
+
+- First run of `0078` (start of boot, before any request): the GOP left 15 commands in inbox 1, all VBIOS (type 128) with sub types Linux does not define: 12 (no payload), 10 (`0x5000`, then `0x6000`/`0x6800`/`0x7000` three times), 14 (`0xff`, `900`), 6 (`0,1` then `0,0`), 16 (`0x4c00`, `0x5000`). No `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL` or `TRANSMITTER_CONTROL`. The VBIOS (`102-MENDOCINO-006`) has only 8 ATOM command tables, none of them for the DIG or the pixel clock. So the GOP programs the eDP's PHY itself, and the firmware it started takes Linux-format commands and ignores them (`0077`: consumed in 1 ms, no effect; `QUERY_FEATURE_CAPS` came back as sent).
+- DIG0 (eDP, lit) against DIG1: `FE_CNTL` `1000000` (OTG0, `SYMCLK_FE_ON`) / `0`, `BE_CNTL` `100` / `10000`, `BE_EN` `101` (`DIG_ENABLE`, `SYMCLK_BE_ON`) / `100`, FIFO `22098000` / `0`, `CLOCK_PATTERN` `1f` / `63`. LINKA and PHYASYMCLK read 0 with the eDP lit: those addresses say nothing here, and `PHYBSYMCLK 0` was no sign of PHY B being off.
+- Patch `0079` (kext label `0079`), read only, at start and on `sudo nvram rmb-hdmi=v`: maps the running DMCUB's CW0 (code, `0x26090` bytes) and CW1 (data), looks for the `DMUB` metadata block (`fw_version`, `dal_fw`, region sizes), compares CW0 with the code of the Linux `dcn_3_1_6_dmcub.bin` the kext embeds (`ucode_version 06001900`, `0x34710` bytes), and logs `DMCUB_SCRATCH0-15`. `features.sh on hdmiout` now needs `0079`. Built from the full series (sha256 `e036179b26028b1a35617375070b52dfe67a6a4fae72e146a62a08eba412efd3`), staged in `~/Radeon610M-kexts/0079`.
+
 ### HDMI bring-up: the firmware takes our VBIOS commands but does nothing (2026-12-16)
 
 - First run of `0077` (`rmb-hdmi=h`, Xiaomi P24FBA-RAGL, 1920x1080 at 148.5 MHz): all seven steps logged. OTG1 ran on DP DTO1 (7 frames in 100 ms), OPP1 + DPG and ODM1 -> OPP1 were set, DIG1 FE was on OTG1. `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL STREAM_SETUP` and `DIG1_TRANSMITTER_CONTROL ENABLE` were each consumed in 1 ms, but nothing changed: OTG1 `PIXEL_RATE` stayed `8000c090` (still on the DTO), DIG1 `BE_EN 100`, `CLKPAT 63`, `PHYBSYMCLK 0`. The monitor said "no signal"; its HPD dropped and came back every ~6.5 s and the EDID stopped answering after ~50 s.
