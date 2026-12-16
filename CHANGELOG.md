@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the firmware traces each command with code 0x16 and does nothing (2026-12-16)
+
+- First run of `0088`: `DCN_VM_FB_LOCATION f400-f47f`, `FB_OFFSET 3c0`, the same as the MMHUB, and no DCN VM fault. The VRAM search found the firmware's start-up trace exactly where `L` put the trace buffer (`+fc10010`), so the address translation is right. In that boot the firmware ran and its whole trace was readable: 15 start-up entries (main begin; `ed` `17`/`5`; PHY init for PHY 0, 1, 2 and 4; `11`), then **one entry with code `0x16` and both params 0 for each command sent** (`QUERY_FEATURE_CAPS`, `INIT`, `SET_PIXEL_CLOCK`, `STREAM_SETUP`, `ENABLE`). None of them had any effect: the reply was not there 1 ms later, PHYPLL routing stayed 0, `BE_EN 100`. In the `0087` boot the trace never became visible at all; whether the firmware's writes show up varies by boot.
+- Patch `0089` (kext label `0089`) adds probes that need no reboot: `rmb-hdmi=m` dumps the mailbox slots as they are now (a late reply would show), `rmb-hdmi=x` sends the command in `rmb-hdmi-cmd="<hex dwords>"` and shows its slot 1 ms and 100 ms later, `rmb-hdmi=r` reads `rmb-hdmi-reg="<register> [count]"`. `features.sh on hdmiout` now needs `0089`. sha256 `a40240111503d79dd62283e5831e2840eb7ca50d1cf1f7f69b4042e5b4801bf6`.
+
 ### HDMI bring-up: the firmware's writes do not land where the CPU looks (2026-12-16)
 
 - First run of `0087` (CW4-6 in the PSP staging buffer, VRAM `+0fc00000`): the firmware started and kept running (GPINT answered; `DMCUB_CNTL` back to `1900c6`, i.e. waiting, 24 s later), counting 16 then 17 trace entries. Its trace buffer still read all zero through the carve-out's physical address, both at 13 ms and at 24 s, and `QUERY_FEATURE_CAPS`'s reply never appeared. So the cause is not the VBIOS-reserved 2 MB. The firmware's writes land somewhere other than where the CPU looks, and what it reads from the mailbox may not be our commands either. That would explain every VBIOS command consumed in 1 ms with no effect. The MMHUB is as at boot.
