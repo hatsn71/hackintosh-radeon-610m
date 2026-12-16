@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the Linux firmware hangs at random points (2026-12-16)
+
+- First run of `0084` (`L` 97 s after boot): PSP load and release as before (`SCRATCH0 3` at once), but the firmware stopped answering right after it started. GPINT `GET_FW_VERSION` was not acked, `QUERY_FEATURE_CAPS` and later `TRANSMITTER_CONTROL INIT` were not consumed, and `DMCUB_CNTL` read `900c6` (busy). Its trace buffer held 15 start-up entries and nothing after: code `1` (main begin), `ed` (`17`, `5`), then four `ea`/`eb`/`ec` groups with `p0` = 0, 1, 2, 4 (PHY A, B, C, E; `ec` `p0` = `a`, `0`, `6`, `6`), then `11`.
+- Across runs the same firmware hung in `SET_PIXEL_CLOCK` (`0081`), right after start (`0084`), or not at all (`0080`, `0082`, `0083`). It waits on something that is sometimes not there; the next step is to read the DMCUB fault addresses and program counter when it stops.
+
 ### HDMI bring-up: the Linux firmware answers, its SET_PIXEL_CLOCK touches no DCCG register (2026-12-16)
 
 - First run of `0083` (`L`, `h`, `f`): GPINT `GET_FW_VERSION` answers `06001900`, so the Linux firmware is alive and answers GPINT. After `SET_PIXEL_CLOCK`, `OTG0/1_PHYPLL_PIXEL_RATE_CNTL` and `PHYPLLA/B_PIXCLK_RESYNC_CNTL` are all still 0. With DP DTO1 off, OTG1 runs at 1200.35 MHz (485 frames/s). `DIG_CLOCK_PATTERN 0x1F` and the `DIG_START` pulse took (`CLKPAT 1f`); `BE_EN` stays 100. `OUTBOX0 WPTR` grows by one 16-byte trace entry per VBIOS command.
