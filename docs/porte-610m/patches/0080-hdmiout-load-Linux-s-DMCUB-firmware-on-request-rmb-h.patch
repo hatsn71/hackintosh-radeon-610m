@@ -1,0 +1,394 @@
+From 76983ce5c91717c5de4c1ba15f0a126bb2d30fc9 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 12:55:52 +0700
+Subject: [PATCH] hdmiout: load Linux's DMCUB firmware on request, rmb-hdmi=L
+ (0080)
+
+0079 on the V14 G4 AMN: the GOP's DMCUB firmware runs from physical
+43ffb0000 (CW0) / 43ffd6100 (CW1), the last ~320 KB of the carve-out,
+and every dword there reads ffffffff: closed to the CPU. SCRATCH0 is 2
+(mailbox ready, not dal_fw), SCRATCH14 (boot options) 0, SCRATCH1
+06000940 (looks like a DMUB version; Linux's blob is 06001900). With
+0078 (the GOP's own commands are private VBIOS sub types) this firmware
+is of no use for HDMI. 0079 also read the embedded blob's header wrong:
+fw_apu_dmcub starts at the PSP header ($PS1), not the amdgpu header.
+
+rmb-hdmi=L, once per boot, as Linux dm_dmub_hw_init/dmub_srv_hw_init on
+DCN 3.1 with PSP loading:
+ 1 dmubResetForLoad (dmub_dcn31_reset): the PSP refuses LOAD_IP_FW for
+   a running DMCUB
+ 2 LOAD_IP_FW of fw_apu_dmcub as HWLibs type 35, through HWLibs' own
+   _psp_cmd_km_submit (pspLoadIpFw, firmware.cpp): request built as
+   _psp_np_fw_load builds it (disassembled from Tahoe's HWLibs: 0x314
+   bytes, +0 cmd 6, +4/+8 staging MC, +0xc size, +0x10 type; image in
+   the staging buffer psp+0xb38/+0xb48; the type's entry psp+0xb58 +
+   (type-1)*0x64 as response); the PSP context is kept from the boot's
+   commands
+ 3 windows in the 2 MB the VBIOS reserves at the top of VRAM: CW3 =
+   the GOP's VBIOS copy (+7fe20000; ATY,bin_image copied in if it does
+   not start 55aa), CW4 mailbox +7fe40000 (inbox 1 8 KB, outbox 1 the
+   rest), CW5 + REGION5 trace buffer / outbox 0 +7fe50000 (0x10010),
+   CW6 fw state +7fe60100 (0xae00); CW4-6 zeroed
+ 4 SCRATCH14 = z10_disable + skip_phy_init_panel_sequence
+ 5 reset_release (DMUIF, CNTL ENABLE + TRACEPORT_EN, CNTL2), then
+   VBIOSSMC DisallowZstatesEntry and SetDisplayIdleOptimizations(0)
+ 6 wait up to 1 s for SCRATCH0 dal_fw + mailbox_rdy, then
+   QUERY_FEATURE_CAPS with ret_status
+Stops at the first failure and logs CW0-7, REGION4/5, the mailboxes,
+CNTL/CNTL2/SCRATCH0/14 before, after the stop, after the PSP load,
+before and after the release. A new stage-3 filter flag lets the DMCUB
+block (0x3656-0x36c0), MMHUBBUB_SOFT_RESET and the VBIOSSMC mailbox
+through only while L runs. h/d/p then use the new inbox (CW4).
+
+Kext label 0080.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 170 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/firmware.cpp   |  40 ++++++++
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ src/RembrandtGfx/mmio.cpp       |  14 ++-
+ src/RembrandtGfx/rmb.hpp        |   7 ++
+ 5 files changed, 229 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 25384ac..51c7f84 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4212,6 +4212,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=p   census + two DMUB queries (QUERY_FEATURE_CAPS, VBIOS QUERY_DP_ALT phy 2)
+ //   sudo nvram rmb-hdmi=g   census + the GOP's own inbox-1 commands + DIG0/DIG1 dump, read only (0078; also at start)
+ //   sudo nvram rmb-hdmi=v   which DMCUB firmware runs (CW0/CW1, metadata, vs the Linux blob), read only (0079; also at start)
++//   sudo nvram rmb-hdmi=L   stop the GOP's DMCUB, have the PSP load Linux's, bring it up (0080; writes; then h)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -4535,6 +4536,170 @@ void fwVersion(const char *when) {
+ 	}
+ }
+ 
++// Patch 0080 (rmb-hdmi=L): replace the GOP's DMCUB firmware with Linux's dcn_3_1_6_dmcub.bin. 0078/0079: the
++// GOP's firmware ignores Linux-format VBIOS commands (SCRATCH0 2 = mailbox ready but not dal_fw), and it sits
++// where the CPU cannot read it. As Linux dm_dmub_hw_init + dmub_srv_hw_init (DCN 3.1, PSP load):
++//  1 stop the running DMCUB (dmubResetForLoad = dmub_dcn31_reset: GPINT STOP_FW, CNTL2 soft reset, ENABLE 0,
++//    DMUIF reset, mailbox pointers 0); the PSP refuses LOAD_IP_FW for a running DMCUB (0x80000029)
++//  2 LOAD_IP_FW (HWLibs type 35) of the embedded image through HWLibs' PSP submit; CW0/CW1 logged around it
++//  3 windows in the 2 MB the VBIOS reserves at the top of VRAM (the GOP's own buffers; the TMR ends below):
++//    CW3 VBIOS (GOP's, +7fe20000, checked for 55aa, else ATY,bin_image copied in), CW4 mailbox +7fe40000 64 KB
++//    (inbox 1 = first 8 KB, outbox 1 = the rest), CW5 trace buffer +7fe50000 (0x10010 per the firmware's
++//    metadata, also REGION5 = outbox 0), CW6 fw state +7fe60100 (fw_region_size 0xae00); all zeroed but CW3
++//  4 boot options (SCRATCH14): z10_disable (the eDP's PHY died in Z10 on 10-31) + skip_phy_init_panel_sequence
++//    (the panel is lit; the firmware must not sequence it)
++//  5 dmub_dcn31_reset_release: DMUIF out of reset, CNTL ENABLE + TRACEPORT_EN, CNTL2 SOFT_RESET 0; then
++//    VBIOSSMC DisallowZstatesEntry + SetDisplayIdleOptimizations(0) as dmub.cpp does after a release
++//  6 wait (1 s) for SCRATCH0 dal_fw + mailbox_rdy, then QUERY_FEATURE_CAPS with ret_status set
++// Stops at the first failure and says where. Afterwards h/d/p use the new inbox (ringMap finds it in CW4).
++bool gLit, gTouched;  // gTouched: an enable wrote pipe-1 registers (rmb-hdmi=0 restores what it found)
++constexpr uint32_t Fw3 = 0x7fe20000, Fw4 = 0x7fe40000, Fw5 = 0x7fe50000, Fw6 = 0x7fe60100;
++bool gLinuxDmub;
++void setCw(uint32_t n, uint32_t base, uint64_t mc, uint32_t size) {
++	w(CwOff + 2 * n, static_cast<uint32_t>(mc));
++	w(CwOff + 2 * n + 1, static_cast<uint32_t>(mc >> 32));
++	w(CwBase + n, base);
++	w(CwTop + n, ((base + size) & 0x1FFFFFFF) | 0x80000000u);  // TOP_ADDRESS (29 bits) = base + size (dmub_srv_hw_init), ENABLE (bit 31)
++}
++bool zeroVram(uint32_t off, uint32_t len) {
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(off, len, &p);
++	if (!m)
++		return false;
++	for (uint32_t i = 0; i < len; i += 4)
++		*reinterpret_cast<volatile uint32_t *>(p + i) = 0;
++	OSSafeReleaseNULL(m);
++	return true;
++}
++void cwLog(const char *when) {
++	for (uint32_t n = 0; n < 8; n++) {
++		uint32_t top = r(CwTop + n);
++		if (top >> 31)
++			LOG("hdmiout: L %s: CW%u base %x top %x offset %x_%08x", when, n, r(CwBase + n), top, r(CwOff + 2 * n + 1), r(CwOff + 2 * n));
++	}
++	LOG("hdmiout: L %s: REGION4 top %x off %x_%08x, REGION5 top %x off %x_%08x; INBOX1 %x/%x w %x r %x; OUTBOX0 %x/%x OUTBOX1 %x/%x;"
++	    " CNTL %x CNTL2 %x SCRATCH0 %x SCRATCH14 %x", when, r(D + 0x1a1), r(D + 0x197), r(D + 0x196), r(D + 0x1a2), r(D + 0x199), r(D + 0x198),
++	    r(Inbox1Base), r(Inbox1Size), r(Inbox1Wptr), r(Inbox1Rptr), r(D + 0x1d8), r(D + 0x1d9), r(D + 0x1dc), r(D + 0x1dd), r(DmcubCntl),
++	    r(D + 0x200), r(DmcubScratch0), r(D + 0x1f1));
++}
++void dmubLoad() {
++	if (gLinuxDmub) {
++		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
++		return;
++	}
++	if (gTouched) {
++		LOG("hdmiout: L refused: pipe 1 is set up; rmb-hdmi=0 first");
++		return;
++	}
++	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
++	const uint8_t *img = fw_apu_dmcub;
++	uint32_t isz = FW_SIZE(dmcub);
++	if (!fbBase || isz < 0x200 || memcmp(img, "$PS1", 4)) {
++		LOG("hdmiout: L refused: FB base %llx, embedded DMCUB %x bytes starting %02x%02x%02x%02x (want $PS1)", fbBase, isz, img[0], img[1],
++		    img[2], img[3]);
++		return;
++	}
++	// 3a: the VBIOS image in CW3's memory (the GOP's copy), before anything is stopped
++	volatile uint8_t *vb;
++	IOMemoryMap *vm = carveMapRw(Fw3, 0x20000, &vb);
++	if (!vm) {
++		LOG("hdmiout: L refused: CW3 memory (VRAM +%x) not mapped", Fw3);
++		return;
++	}
++	bool rom = vb[0] == 0x55 && vb[1] == 0xAA;
++	LOG("hdmiout: L: CW3 memory (VRAM +%x) starts %02x %02x %02x %02x (%s)", Fw3, vb[0], vb[1], vb[2], vb[3], rom ? "a VBIOS image" : "no VBIOS");
++	if (!rom) {
++		auto d = OSDynamicCast(OSData, gpuCopyProperty("ATY,bin_image"));
++		if (d && d->getLength() >= 0x200 && d->getLength() <= 0x20000) {
++			auto src = static_cast<const uint8_t *>(d->getBytesNoCopy());
++			for (uint32_t i = 0; i < d->getLength(); i++)
++				vb[i] = src[i];
++			LOG("hdmiout: L: copied ATY,bin_image (%x bytes) into CW3 memory", d->getLength());
++			rom = vb[0] == 0x55 && vb[1] == 0xAA;
++		} else {
++			LOG("hdmiout: L: no usable ATY,bin_image (%x bytes); the firmware gets no VBIOS", d ? d->getLength() : 0);
++		}
++		OSSafeReleaseNULL(d);
++	}
++	OSSafeReleaseNULL(vm);
++	census("before L");
++	cwLog("before");
++	gHdmiOutWrites = true;
++	gDmubLoadWrites = true;
++	do {
++		// 1
++		dmubResetForLoad();
++		cwLog("after stop");
++		// 2
++		uint32_t tos = 0xFFFFFFFF;
++		uint64_t smc = 0;
++		int pr = pspLoadIpFw(35, img, isz, &tos, &smc);
++		LOG("hdmiout: L: PSP LOAD_IP_FW DMUB (type 35, %x bytes via staging %llx): submit %d, TOS status %x", isz, smc, pr, tos);
++		cwLog("after PSP load");
++		if (pr != 0 || tos != 0) {
++			LOG("hdmiout: L stopped: the PSP did not load the image; DMCUB left in reset (reboot to get the GOP's back)");
++			break;
++		}
++		// 3
++		bool z = zeroVram(Fw4, 0x10000) && zeroVram(Fw5, 0x10100) && zeroVram(Fw6, 0xae00);
++		setCw(3, 0x63000000, fbBase + Fw3, 0x20000);
++		setCw(4, 0x64000000, fbBase + Fw4, 0x10000);
++		setCw(5, 0x65000000, fbBase + Fw5, 0x10010);
++		w(D + 0x198, static_cast<uint32_t>(fbBase + Fw5));  // REGION5 = trace buffer, outbox 0
++		w(D + 0x199, static_cast<uint32_t>((fbBase + Fw5) >> 32));
++		w(D + 0x1a2, (0x10010 - 1) | 0x80000000u);
++		setCw(6, 0x66000000, fbBase + Fw6, 0xae00);
++		w(Inbox1Base, 0x64000000);  // dmub_dcn31_setup_mailbox
++		w(Inbox1Size, 0x2000);
++		w(Inbox1Wptr, 0);
++		w(Inbox1Rptr, 0);
++		w(D + 0x1dc, 0x64002000);  // setup_out1_mailbox
++		w(D + 0x1dd, 0x10000 - 0x2000);
++		w(D + 0x1d8, 0xA0000000u + 16);  // setup_outbox0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
++		w(D + 0x1d9, 0x10010 - 16);
++		// 4
++		w(D + 0x1f1, 1u << 6 | 1u << 5);
++		cwLog("before release");
++		LOG("hdmiout: L: windows set (VRAM zeroed %s, VBIOS %s)", z ? "ok" : "NOT ALL", rom ? "in CW3" : "missing");
++		// 5
++		w(D + 0x342, r(D + 0x342) & ~0x100u);
++		w(DmcubCntl, r(DmcubCntl) | 1u << 16 | 1u << 19);
++		w(D + 0x200, r(D + 0x200) & ~1u);
++		IOSleep(5);
++		uint32_t z1 = vbiosSmcSend(0x16, 0), z2 = vbiosSmcSend(0x12, 0);
++		LOG("hdmiout: L: released; after 5 ms SCRATCH0 %x; VBIOSSMC DisallowZstatesEntry %x, SetDisplayIdleOptimizations(0) %x",
++		    r(DmcubScratch0), z1, z2);
++		// 6
++		uint32_t ms = 0;
++		while ((r(DmcubScratch0) & 3) != 3 && ms < 1000) {
++			IOSleep(1);
++			ms++;
++		}
++		cwLog("after release");
++		if ((r(DmcubScratch0) & 3) != 3) {
++			LOG("hdmiout: L: firmware NOT ready after %u ms (SCRATCH0 %x, want dal_fw + mailbox_rdy = 3)", ms, r(DmcubScratch0));
++			break;
++		}
++		gLinuxDmub = true;
++		gDmubStuck = false;
++		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
++	} while (false);
++	gDmubLoadWrites = false;
++	gHdmiOutWrites = false;
++	if (gLinuxDmub) {
++		Ring rg;
++		if (ringMap(rg, true)) {
++			gHdmiOutWrites = true;
++			uint32_t c[16] = {0x0c010006}, rep[16] = {};  // QUERY_FEATURE_CAPS with ret_status (bit 16): the reply comes back in the slot
++			if (cmd(rg, c, rep, "QUERY_FEATURE_CAPS (ret)"))
++				LOG("hdmiout: L: feature caps reply %08x %08x %08x %08x", rep[0], rep[1], rep[2], rep[3]);
++			gHdmiOutWrites = false;
++			ringUnmap(rg);
++		}
++	}
++	census("after L");
++}
++
+ void ping() {
+ 	Ring rg;
+ 	if (!ringMap(rg, true))
+@@ -4584,7 +4749,7 @@ bool edidTiming(Timing &t) {
+ 	return !(sum & 0xff) && t.pclk && t.hA && t.vA && t.hFp + t.hSw < t.hB && t.vFp + t.vSw < t.vB;
+ }
+ 
+-bool gLit, gTouched;  // gTouched: an enable wrote pipe-1 registers (rmb-hdmi=0 restores what it found)
++// gLit, gTouched: defined before dmubLoad (0080), which refuses while pipe 1 is set up
+ uint32_t gMode;  // ATOM encoder mode of the lit stream: 3 HDMI, 2 DVI
+ uint32_t gRate1, gDto1Phase, gDto1Mod, gDigFe, gDigBe;  // as found before the first enable
+ 
+@@ -4780,7 +4945,7 @@ void poll() {
+ 	int v = request();
+ 	if (gLast == -2) {
+ 		gLast = v;
+-		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, v DMCUB firmware, h HDMI, d DVI, 0 off)%s",
++		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, v DMCUB firmware, L load Linux DMCUB, h HDMI, d DVI, 0 off)%s",
+ 		    v >= 0 ? "; rmb-hdmi present at boot: ignored" : "");
+ 		census("at start");
+ 		gGopWptr = r(Inbox1Wptr);  // 0078: before any command of ours, slots [0, WPTR) are the GOP's
+@@ -4800,6 +4965,7 @@ void poll() {
+ 		case 'p': census("on request"); ping(); break;
+ 		case 'g': census("on request"); gopRing("on request"); digCompare("on request"); break;  // 0078, read only
+ 		case 'v': fwVersion("on request"); break;  // 0079, read only
++		case 'L': dmubLoad(); break;              // 0080: Linux DMCUB firmware
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+ 		case '0': disable(); break;
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 09e702e..7b7880a 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -288,7 +288,10 @@ uint64_t wrapPspCmdKmBufPrep(uint64_t psp, uint64_t inBuf, uint64_t handle, uint
+ }
+ 
+ mach_vm_address_t orgPspCmdKmSubmit;
++uint64_t gPspCtx;  // patch 0080: HWLibs' PSP context, as the boot's commands passed it
+ uint64_t wrapPspCmdKmSubmit(uint64_t psp, uint64_t inBuf, uint64_t outResp, uint64_t d, uint64_t e, uint64_t f) {
++	if (psp)
++		gPspCtx = psp;
+ 	uint32_t cmd = inBuf ? *reinterpret_cast<const uint32_t *>(inBuf) : 0;
+ 	uint32_t fwType = (inBuf && cmd == 6) ? *reinterpret_cast<const uint32_t *>(inBuf + 0x10) : 0;
+ 	// Where each firmware sits (GPU address) and its size: fields +4, +8, +0xc of the request.
+@@ -317,6 +320,43 @@ uint64_t wrapPspCmdKmSubmit(uint64_t psp, uint64_t inBuf, uint64_t outResp, uint
+ 	return r;
+ }
+ 
++// Patch 0080: one LOAD_IP_FW at run time, built as HWLibs' psp_np_fw_load builds it (disassembly of
++// Tahoe's AMDRadeonX6000HWLibs): a zeroed 0x314-byte request, +0 = 6, +4/+8 = staging buffer MC address,
++// +0xc = size, +0x10 = HWLibs firmware type; the image copied to the staging buffer (psp+0xb38 MC,
++// psp+0xb48 CPU pointer, used while psp+0x28 bit 0 is clear: every load of this boot went through
++// f4_0fc00000); the type's entry (psp+0xb58 + (type-1)*0x64) as the response, +0x60 = first image dword,
++// +0 = 2 (loading); no-wait argument 0. Goes through wrapPspCmdKmSubmit, so it is logged like the boot's.
++int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc) {
++	uint64_t psp = gPspCtx;
++	if (!psp || !orgPspCmdKmSubmit || !type || type > 0x37)
++		return -1;
++	if (*reinterpret_cast<const uint8_t *>(psp + 0x28) & 1)
++		return -2;
++	uint64_t mc = *reinterpret_cast<const uint64_t *>(psp + 0xb38);
++	auto cpu = *reinterpret_cast<uint8_t *const *>(psp + 0xb48);
++	if (stagingMc)
++		*stagingMc = mc;
++	if (!mc || !cpu)
++		return -3;
++	if (size > 0x41300)  // the largest image this boot staged there (CP MEC)
++		return -4;
++	memcpy(cpu, img, size);
++	__asm__ volatile("mfence" ::: "memory");
++	uint32_t req[0x314 / 4] = {};
++	req[0] = 6;
++	req[1] = static_cast<uint32_t>(mc);
++	req[2] = static_cast<uint32_t>(mc >> 32);
++	req[3] = size;
++	req[4] = type;
++	auto ent = reinterpret_cast<uint32_t *>(psp + 0xb58 + (type - 1) * 0x64ull);
++	ent[0x60 / 4] = *reinterpret_cast<const uint32_t *>(cpu);
++	ent[0] = 2;
++	auto r = wrapPspCmdKmSubmit(psp, reinterpret_cast<uint64_t>(req), reinterpret_cast<uint64_t>(ent), 0, 0, 0);
++	if (tos)
++		*tos = ent[0];
++	return static_cast<int>(r & 0xFFFFFFFF);
++}
++
+ // DMCUB: dmcub_set_fw_entry_info sends DCN 3.1.x to dmcub_dcn31_get_fw_constrant, which only
+ // records the version; HWLibs has no DCN 3.1 image, so the DMUB firmware is never handed to the
+ // PSP and DAL's DMUB never comes up. Queue Rembrandt's signed image the way the DCN 3.0.2 path
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index daf4658..fd5bf97 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0079, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0080, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index b02e19b..132987c 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -102,6 +102,16 @@ static bool hdmiOutMayWrite(uint32_t reg) {
+ 	       ((reg >= 0x144 && reg <= 0x146) || reg == 0x39ee || reg == 0x3696 || (reg >= 0x4d56 && reg <= 0x4da6) ||
+ 	        (reg >= 0x4f9a && reg <= 0x4fa1) || (reg >= 0x506a && reg <= 0x50e7) || (reg >= 0x564b && reg <= 0x569e));
+ }
++// Patch 0080: set only while rmb-hdmi=L stops the GOP's DMCUB, sets up the windows and mailboxes for the
++// Linux firmware the PSP loaded and releases it: the DMCUB block (REGION4/5, CW0-7, INBOX/OUTBOX, SCRATCH,
++// CNTL, GPINT, CNTL2: DCN base 0x34C0 + 0x196-0x200), MMHUBBUB_SOFT_RESET (+0x342), and the VBIOSSMC
++// mailbox (MP1_SMN_C2PMSG_67/83/91: 0x16283 / 0x16293 / 0x1629b) for the Z-state messages.
++bool gDmubLoadWrites;
++static bool dmubLoadMayWrite(uint32_t reg) {
++	constexpr uint32_t D = 0x34C0;
++	return gDmubLoadWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= D + 0x196 && reg <= D + 0x200) || reg == D + 0x342 || reg == 0x16283 || reg == 0x16293 || reg == 0x1629b);
++}
+ static bool hwCursorMayWrite(uint32_t reg) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	return gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+@@ -109,7 +119,7 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+@@ -335,6 +345,8 @@ void ihStopNow(const char *why) {
+ static IONotifier *gPciNotifier;
+ static IOPCIDevice *gGpuPci;
+ static IOPCIAddressSpace gGpuSpace;
++// Patch 0080: a property of the GPU's PCI nub (ATY,bin_image = the VBIOS OpenCore injects). Caller releases.
++OSObject *gpuCopyProperty(const char *name) { return gGpuPci ? gGpuPci->copyProperty(name) : nullptr; }
+ // At publish macOS has not enabled memory decode yet: turn it on for the quiesce, then restore
+ // COMMAND. If INTx is still pending afterwards, set Interrupt Disable (Apple's driver uses MSI).
+ // Virtual calls only (no IOPCIFamily symbol imports); the nub was identified by its properties.
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index e11c1a7..1113f60 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -64,6 +64,13 @@ extern bool gHdmiDdcWrites;   // patch 0074
+ // Patch 0075 (-rmbhdmiout): while a requested HDMI step runs, the pipe-1 registers it programs (OTG1,
+ // ODM1, VTG1, OPP1 pipe/FMT/DPG, DIG1, OTG1's DCCG pixel rate/DTO) and DMCUB_INBOX1_WPTR pass.
+ extern bool gHdmiOutWrites;
++// Patch 0080: while rmb-hdmi=L brings up the Linux DMCUB: the DMCUB block, MMHUBBUB_SOFT_RESET, VBIOSSMC mailbox.
++extern bool gDmubLoadWrites;
++// Patch 0080: LOAD_IP_FW through HWLibs' own PSP submit at run time (firmware.cpp). Returns the submit's
++// result, or -1 no PSP seen yet, -2 per-entry staging buffers (not handled), -3 no staging buffer, -4 too big.
++int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc);
++class OSObject;
++OSObject *gpuCopyProperty(const char *name);  // 0080: GPU PCI nub property (caller releases)
+ bool displayHwCursorWanted();                              // 0071: -rmbhwcursor on the gopfb path
+ void displaySetConvertCursor(mach_vm_address_t fn);        // 0071: IOFramebuffer::convertCursorImage
+ void applyGcGolden();
+-- 
+2.50.1 (Apple Git-155)
+
