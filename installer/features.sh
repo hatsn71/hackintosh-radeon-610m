@@ -8,7 +8,8 @@
 #   bash features.sh restore                  config.plist from before the last change of this script
 #
 # Features (boot-arg, kext patch that has it):
-#   hwcursor   -rmbhwcursor   0071  hardware mouse cursor on the HUBP0/DPP0 cursor block (no recomposite per move)
+#   hwcursor   -rmbhwcursor   0071  hardware mouse cursor on the HUBP0/DPP0 cursor block (no recomposite per move;
+#                                   0094 fixes a slanted cursor while it grows)
 #   vcndiag    -rmbvcndiag    0071  VCN decode probes and register dumps (0061-0068), for debugging only
 #   wifilog    -rmbwifilog    0071  keep Wi-Fi chatter in /private/var/log/rmb-msgbuf.log (left out by default)
 #   hibernate  -rmbhibernate  -     inert on this kext (patch 0052 was never in the series); 'off hibernate' tidies it
@@ -49,13 +50,13 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,22p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,23p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }

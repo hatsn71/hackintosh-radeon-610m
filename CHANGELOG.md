@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardware cursor drawn slanted while it grows (2026-12-16)
+
+- Seen with `-rmbhwcursor` (kext `0093`): after "shake mouse pointer to locate" enlarges the cursor, moving it draws the cursor slanted left or right. macOS sends a new, larger image every frame then. `0071` rewrote its one image in VRAM in place while HUBP0 was fetching it, and wrote `CURSOR_SURFACE_ADDRESS`, `CURSOR_SIZE` and `CURSOR_CONTROL` (pitch) one at a time, so a frame could read the new rows with the old pitch, or show half the old and half the new image; a move could also land in the middle of a frame. IOGraphics' `convertCursorImage` itself is consistent with the copy (rows of `cursorWidth` pixels, a power of two), checked against the IOGraphics source.
+- Patch `0094` (kext label `0094`): 4 image slots at VRAM +15 MB .. +16 MB, a new image goes to the slot after the live one; every cursor register write (image and position) sits inside the MPC cursor lock `CUR_VUPDATE_LOCK_SET0` (OPP0, `0x9513`), so the whole set is taken at one VUPDATE, as Linux `dcn10_cursor_lock`; `CURSOR_WIDTH` = pitch and lines per chunk from the pitch (Linux: width == pitch); a refused image (inverting pixels) turns the hardware cursor off instead of leaving the old image on screen. Every new image size is logged (first 64) with the registers read back. `-rmbhwcurnolock` leaves the lock out; `-rmbhwcur64` keeps images wider than 64 px in software.
+- Numbered `0094` so it does not clash with `0077`-`0093` on `feat/hdmi-dmub`; it applies to and builds on both this series (`0001`-`0076`) and `feat/hdmi-dmub`. The test kext was built on `0093` + `0094` (sha256 `d3c0cb6ce4ed94cbbbac43ae359ccc996926d4fabcc3ddc18fbe61866054d094`), staged in `~/Radeon610M-kexts/0094`. Not yet tested on the hardware.
+
 ### HDMI bring-up: the DMUB inbox is where the GOP left it (2026-12-16)
 
 - First run of `0075` on the V14 G4 AMN (`rmb-hdmi=p`): kext `0075` loaded, `hdmiout` armed. The firmware the GOP started keeps inbox 1 at DMCUB `0x80000000`, size `0x2000`, `rptr = wptr = 0x3c0` (15 commands sent by the GOP, all consumed), so the ring is in use. That address is DMCUB **region 4**, not CW4 where Linux puts it, so `0075` found no window and sent nothing (no write).
