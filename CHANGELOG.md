@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: firmware state dump; the DMCUB is an Xtensa core (2026-12-16)
+
+- Patch `0093` (kext label `0093`): `sudo nvram rmb-hdmi=w` logs every non-zero dword of the firmware state window (CW6, `0xae00` bytes; Linux keeps a debug view at `+0x300`, its struct is not public). Read only. `features.sh on hdmiout` now needs `0093`. sha256 `3466eef7f2cacf75acf8780282eed1636310fd6220704ed0d3a3dba157148fb7`.
+- Static look at `dcn_3_1_6_dmcub.bin`: the code (file offset `0x200`, DMCUB `0x60000000`) is **Tensilica Xtensa** with the windowed ABI. It starts with the window overflow/underflow vectors 0x40 apart (`s32e` x4, `rfwo`/`rfwu`), followed by literal pools of `0x6100xxxx` (CW1) addresses. Capstone 6 (Xtensa, ESP32-S3 mode) decodes about 97% of the bytes, but parts come out as ESP32-S3 SIMD (`ee.*`) instructions, so the DMCUB's core configuration differs (FLIX or custom options), and there are no symbols. The function that writes the trace buffer (`0xa0000000` literal at `0x600080c4`) is found, but the meaning of trace code `0x16` is not; getting there needs a decoder for this core's configuration.
+
 ### HDMI bring-up: REGION4 changes nothing, where this stands (2026-12-16)
 
 - First run of `0092` (inbox 1 at DMCUB `0x80000000` through REGION4, VRAM `+12 MB`): the firmware ran (GPINT answered) and consumed `QUERY_FEATURE_CAPS` in 1 ms, but again wrote one trace entry `0x16` (params 0) and no reply (slot `[0]` unchanged 5 s later). The cache-window explanation of `0091` does not hold either.
