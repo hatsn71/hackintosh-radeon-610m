@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### DAL dry run, step 5: the plane and the flip path (2026-12-17)
+
+- Why the `0100` mode set programmed no surface: `AmdDalHelper::prepareDalDisplaySurfaceParameters` (vt `0x1b8`) skips the plane while the path's bits per pixel (`+0x754`) is 0. The path's surface is `+0x740` (offset from `AmdAsicInfo::getFbLocationBase`, `[ctrl+0x7900]` vt `0x178`), `+0x750` (bytes per row), `+0x754` (bits per pixel), `+0xc` (depth mode, `translateDepthMode`). The flip path is `AmdDalHelper::updateSurfaceInfo(AmdFalconUpdatePlane *, path)` = DAL interface vt `0x180`; the plane is what `prepareDalDisplaySurfaceParameters` builds (`+0` fb, `+1` valid, `+8` MC address, `+0x18` format, `+0x20` pitch in pixels, `+0x24`/`+0x78` rectangles, `+0x88` viewport).
+- Patch `0101` (kext label `0101`): `sudo nvram rmb-dal=f` = `s` with the surface HUBP0 shows now (address and pitch read from `DCSURF_PRIMARY_SURFACE_ADDRESS(_HIGH)` / `DCSURF_SURFACE_PITCH`, 32 bpp) in the path, then `updateSurfaceInfo` with a plane built by `prepareDalDisplaySurfaceParameters`, in trail mode. Kext staged in `~/Radeon610M-kexts/0101`, installed with `deploy-kext.sh`. Not yet run.
+
 ### DAL dry run, step 4: AmdDalHelper::setDisplayMode (2026-12-17)
 
 - How Apple builds what `setDisplayMode` needs (Tahoe 26.7.3): `AmdTimingUtilities::initializeDisplayPath(fb, path)` zeroes the `0x7c8`-byte `AmdFbDisplayPath` and resets its 4 display slots (`+0xd8`, stride `0x190`); `AmdRadeonFramebuffer::initializeFixedDisplayBinding` binds one display to the internal link (`+0xd0` = 1, `+0xec` = link index, `+0x719` = `AmdLink::isConnected`); `updateDisplayPathTiming` copies an `AmdDetailedTimingInformation` into the path and every display slot. `AmdDetailedTimingInformation` is IOKit's `IODetailedTimingInformationV2` (`AmdLogger::logTiming`). `setDisplayMode` sends `AmdRadeonController::notify(8)` before and `notify(9)` after: framebuffer events `'updi'`/`'dpti'`, pipe interrupts, `setupHdcp`.
