@@ -15,8 +15,9 @@
 #   gopflip    -rmbgopflip    0038  GPU-composited display flips (on in a normal install)
 #   cppc       -rmbcppc-epp   -     MendocinoPowerManagement's CPPC/EPP user client (power-mendocino.sh cppc-on)
 #   hdmidiag   -rmbhdmidiag   0074  HDMI research: HPD/DIG/PHY log (0073) + the monitor's EDID over DDC2 (0074)
-#   hdmiout    -rmbhdmiout    0079  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|g|v|h|d|0 (census, DMUB ping,
-#                                   GOP ring + DIG0/DIG1 dump, DMCUB firmware, HDMI / DVI test pattern on pipe 1, off);
+#   hdmiout    -rmbhdmiout    0080  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|g|v|L|h|d|0 (census, DMUB ping,
+#                                   GOP ring + DIG0/DIG1 dump, DMCUB firmware, load Linux DMCUB, HDMI / DVI test pattern
+#                                   on pipe 1, off);
 #                                   includes hdmidiag's log
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -38,7 +39,7 @@ feature_arg() {
     gopflip) echo "-rmbgopflip 38" ;;
     cppc) echo "-rmbcppc-epp 0" ;;
     hdmidiag) echo "-rmbhdmidiag 74" ;;
-    hdmiout) echo "-rmbhdmiout 79" ;;
+    hdmiout) echo "-rmbhdmiout 80" ;;
     *) return 1 ;;
   esac
 }

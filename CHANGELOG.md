@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: Linux's DMCUB firmware on request (2026-12-16)
+
+- Patch `0080` (kext label `0080`): `sudo nvram rmb-hdmi=L` (once per boot) stops the GOP's DMCUB, has the PSP load the Linux `dcn_3_1_6_dmcub.bin` the kext embeds (`LOAD_IP_FW`, HWLibs type 35, sent through HWLibs' own `_psp_cmd_km_submit` with the request laid out as its `_psp_np_fw_load` does), sets up the windows and mailboxes as Linux `dmub_srv_hw_init` does in the 2 MB the VBIOS reserves at the top of VRAM (CW3 VBIOS, CW4 mailbox, CW5/REGION5 trace buffer, CW6 firmware state), sets boot options `z10_disable` + `skip_phy_init_panel_sequence`, releases the DMCUB, sends the VBIOSSMC Z-state messages, waits for `dal_fw` + `mailbox_rdy` and asks `QUERY_FEATURE_CAPS`. Every step is logged (`hdmiout: L`); it stops at the first failure. Then `rmb-hdmi=h` uses the new inbox.
+- **Writes to the DMCUB and the PSP.** If something goes wrong the eDP may flicker, go black or freeze until a reboot; if the PSP refuses the image the DMCUB stays in reset (the eDP's scanout does not need it, but this is untested). A reboot brings the GOP's firmware back. `features.sh on hdmiout` now needs `0080`. Built from the full series (sha256 `ed2ee105437f1844085b0c7df1ab67f0f002a1d2453d05bdaadfa6d52d882cff`), staged in `~/Radeon610M-kexts/0080`. **Not run on the hardware yet.**
+
 ### HDMI bring-up: the GOP's DMCUB firmware cannot be read by the CPU (2026-12-16)
 
 - First run of `0079`: CW0 (code, DMCUB `60000000-6002608f`) and CW1 (data, `61000000-610d9f6f`) point at physical `43ffb0000` / `43ffd6100`, the last ~320 KB of the carve-out (VRAM `+7ffb0000`), above the TMR this driver gives the PSP (`43f400000`, `0xa00000`) and above inbox 1 (`43fe00000`, readable). Every CW0 dword reads `ffffffff`, and no `DMUB` metadata block is found in CW0 or CW1: the region is closed to the CPU (likely protected by the PSP), so the running firmware cannot be compared with the Linux blob.
