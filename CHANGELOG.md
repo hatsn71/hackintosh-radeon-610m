@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the DMUB ping is let through (2026-12-16)
+
+- First run of `0076` (`rmb-hdmi=p`): inbox 1 found in DMCUB region 4 (region size `0x10000`, MC `f47fe00000` = VRAM `+7fe00000`, physical `43fe00000`) and mapped; `QUERY_FEATURE_CAPS` written at `[3c0]`. The stage-3 filter then dropped the `INBOX1_WPTR` write (`dropped write 3696 = 400`): the ping never opened the filter (enable and disable do). The firmware never saw the command; the 500 ms wait marked DMUB as stuck for that boot. A driver bug, not a firmware answer.
+- Patch `0077` (kext label `0077`): the ping opens the filter for its two commands; every command reads `WPTR` back and, if the write did not land, says so instead of blocking DMUB for the boot. `features.sh on hdmiout` now needs `0077`. sha256 `0932aa028b805948e193c37101b7a65eef9a9db3fd17e40fd1f141d25258e97d`, staged in `~/Radeon610M-kexts/0077`.
+- HPD1 was 0 for the whole boot (no HDMI sink seen).
+
 ### HDMI bring-up: the DMUB inbox is where the GOP left it (2026-12-16)
 
 - First run of `0075` on the V14 G4 AMN (`rmb-hdmi=p`): kext `0075` loaded, `hdmiout` armed. The firmware the GOP started keeps inbox 1 at DMCUB `0x80000000`, size `0x2000`, `rptr = wptr = 0x3c0` (15 commands sent by the GOP, all consumed), so the ring is in use. That address is DMCUB **region 4**, not CW4 where Linux puts it, so `0075` found no window and sent nothing (no write).
