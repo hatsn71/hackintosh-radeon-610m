@@ -4,6 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI research: hotplug and EDID work on the HDMI port (2026-12-16)
+
+- The external HDMI port is not driven yet (fb1/fb2 stay offline stubs); these two patches only find out what the hardware gives us. Both need `-rmbhdmidiag` (`installer/features.sh on hdmidiag`).
+- VBIOS display object table (ATOM `displayobjectinfo` v1.4, from the `ATY,bin_image` in the config): eDP on UNIPHY A (HPD pin 1, DDC `0x90`), **HDMI type A on UNIPHY B (HPD pin 2 = HPD1, DDC `0x91` = `DC_GPIO_DDC2`)**, DisplayPort on UNIPHY C (HPD 3) and UNIPHY E (HPD 4).
+- Patch `0073` (kext label `0073`), read only: logs HPD0-4 `INT_STATUS`/`CONTROL`, `DC_GPIO_HPD`, `DC_GPIO_DDC2`, DIG0-4 `FE/BE_CNTL`, `DIO_LINKA-F_CNTL` and the PHY symclk controls once, then every 500 ms the HPD sense bits. On the V14 G4 AMN: all HPD blocks enabled by the firmware, **HPD1 goes 0 -> 1 when the HDMI cable is plugged in and back on unplug**, DIG0 drives the eDP from OTG0, DIG1-4 are free, PHY B is off.
+- Patch `0074` (kext label `0074`): when HPD1 is up at start or comes up, the EDID is read 1 s later over `DC_GPIO_DDC2` with a software I2C master (Linux `dce_i2c_sw.c`; the stage-3 filter lets only `0x5d94-0x5d96` through, restored afterwards) and logged as hex plus vendor, name and preferred timing. Tested with a Xiaomi P24FBA-RAGL: `header ok, checksum ok, vendor XMI product b016, "P24FBA-RAGL", 1 extension(s); preferred 1920x1080, total 2200x1125, pixel clock 148500 kHz (60.00 Hz)`, read at boot and after each of two re-plugs.
+- `installer/features.sh`: new feature `hdmidiag` (`-rmbhdmidiag`, kext 0074).
+- Next: drive PHY B / DIG1 in TMDS mode with OTG1 and a second pipe, first with a solid colour, then fb1.
+
 ### CPU power: CPPC + EPP profile at every boot (2026-12-16)
 
 - MendocinoPowerManagement leaves the P-states alone; without CPPC the processor runs the firmware's policy (boost on). Its CPPC user client (`-rmbcppc-epp`) can switch the 7520U to CPPC autonomous mode (write-once `ENABLE`, min 16, max 166, desired 0) and set the energy/performance preference (EPP).

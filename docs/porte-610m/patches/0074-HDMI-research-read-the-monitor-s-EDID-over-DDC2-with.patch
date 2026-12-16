@@ -1,0 +1,250 @@
+From fcefa956b7efe89e8e292f37cd491eb920d3ce0a Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 07:51:46 +0700
+Subject: [PATCH] HDMI research: read the monitor's EDID over DDC2 with a
+ software I2C master (0074)
+
+0073 on the V14 G4 AMN: HPD1 (the HDMI port, VBIOS HPD pin 2) goes 0 -> 1
+when the cable is plugged in, the HPD blocks are enabled (DC_HPD_EN), the
+DDC2 lines idle high, DIG0 drives the eDP from OTG0 and DIG1-4 are free.
+
+With -rmbhdmidiag, when HPD1 is up at start or comes up, the EDID is read
+1 s later through DC_GPIO_DDC2 as a software I2C master (Linux
+dce_i2c_sw.c): MASK bits 0/8 hand SCL/SDA to the GPIO, A = 0, EN pulls a
+line low, Y reads it, ~50 kHz with clock stretching. Address 0x50, block 0
+and, if announced, block 1; logged as hex with the vendor, name and the
+preferred detailed timing. MASK/A/EN are restored afterwards. The stage-3
+filter lets exactly 0x5d94-0x5d96 through (gHdmiDdcWrites).
+
+Kext label 0074.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/display.cpp    | 142 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ src/RembrandtGfx/mmio.cpp       |   8 +-
+ src/RembrandtGfx/rmb.hpp        |   1 +
+ 4 files changed, 150 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f31944f..d61ff15 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4064,6 +4064,139 @@ IOReturn setGammaTable(void *fb, UInt32, UInt32, UInt32, void *, bool) {
+ // DC_GPIO_DDC2_*, DIG0-4 FE/BE_CNTL (FE: SOURCE_SELECT = OTG, SYMCLK_FE_ON; BE: FE_SOURCE_SELECT,
+ // DIG_MODE, HPD_SELECT), DIO_LINKA-F_CNTL, PHYA-F SYMCLK_CLOCK_CNTL. Then every 500 ms the HPD sense
+ // bits and DC_GPIO_HPD_Y, logging each change (plug / unplug the HDMI cable to see which one moves).
++// Patch 0074: software I2C master on DC_GPIO_DDC2 (Linux dce_i2c_sw.c): MASK bits 0/8 hand SCL/SDA to
++// the GPIO, A stays 0, EN=1 pulls a line low, EN=0 lets the monitor's pull-up raise it, Y reads it.
++// ~50 kHz. The EDID EEPROM answers at 0x50 (DDC/CI and E-DDC segment pointer are not used).
++namespace ddc {
++constexpr uint32_t Mask = 0x5d94, A = 0x5d95, En = 0x5d96, Y = 0x5d97, Scl = 1u << 0, Sda = 1u << 8;
++uint32_t en;
++void set(uint32_t bit, bool low) {
++	en = low ? en | bit : en & ~bit;
++	mmioWrite(En, en);
++	IODelay(10);
++}
++bool sda() { return mmioRead(Y) & Sda; }
++bool sclRelease() {  // clock stretching: wait for the slave to let SCL go high
++	set(Scl, false);
++	for (int i = 0; i < 1000; i++) {
++		if (mmioRead(Y) & Scl)
++			return true;
++		IODelay(10);
++	}
++	return false;
++}
++bool start() {  // SDA falls while SCL is high
++	set(Sda, false);
++	if (!sclRelease())
++		return false;
++	set(Sda, true);
++	set(Scl, true);
++	return true;
++}
++void stop() {
++	set(Sda, true);
++	sclRelease();
++	set(Sda, false);
++}
++bool writeByte(uint8_t b) {  // true = ACK
++	for (int i = 7; i >= 0; i--) {
++		set(Sda, !((b >> i) & 1));
++		if (!sclRelease())
++			return false;
++		set(Scl, true);
++	}
++	set(Sda, false);  // release for ACK
++	if (!sclRelease())
++		return false;
++	bool ack = !sda();
++	set(Scl, true);
++	return ack;
++}
++uint8_t readByte(bool ack) {
++	uint8_t b = 0;
++	set(Sda, false);
++	for (int i = 0; i < 8; i++) {
++		sclRelease();
++		b = static_cast<uint8_t>((b << 1) | (sda() ? 1 : 0));
++		set(Scl, true);
++	}
++	set(Sda, ack);  // ACK = pull SDA low
++	sclRelease();
++	set(Scl, true);
++	set(Sda, false);
++	return b;
++}
++// Reads len bytes of the EDID at offset; false when the monitor does not answer.
++bool readEdid(uint8_t off, uint8_t *out, int len, const char *&why) {
++	uint32_t mask0 = mmioRead(Mask), a0 = mmioRead(A), en0 = mmioRead(En);
++	mmioWrite(A, a0 & ~(Scl | Sda));
++	en = en0 & ~(Scl | Sda);
++	mmioWrite(En, en);
++	mmioWrite(Mask, mask0 | Scl | Sda);
++	IODelay(50);
++	bool ok = false;
++	why = "bus busy (SCL or SDA low)";
++	if ((mmioRead(Y) & (Scl | Sda)) == (Scl | Sda)) {
++		why = "no ACK at 0x50 (write)";
++		if (start() && writeByte(0xA0)) {
++			why = "no ACK for the offset";
++			if (writeByte(off)) {
++				why = "no ACK at 0x50 (read)";
++				if (start() && writeByte(0xA1)) {
++					for (int i = 0; i < len; i++)
++						out[i] = readByte(i < len - 1);
++					ok = true;
++					why = "ok";
++				}
++			}
++		}
++		stop();
++	}
++	mmioWrite(Mask, mask0);  // back to the hardware DDC engine as found
++	mmioWrite(En, en0);
++	mmioWrite(A, a0);
++	return ok;
++}
++}  // namespace ddc
++
++void edidLog(const char *why) {
++	static uint8_t e[256];
++	const char *res = nullptr;
++	bool ok = ddc::readEdid(0, e, 128, res);
++	if (!ok) {
++		LOG("hdmidiag: EDID (%s): %s", why, res);
++		return;
++	}
++	int sum = 0;
++	for (int i = 0; i < 128; i++)
++		sum += e[i];
++	bool hdr = e[0] == 0 && e[1] == 0xff && e[7] == 0 && e[6] == 0xff;
++	int ext = e[126];
++	if (ext > 0 && ddc::readEdid(128, e + 128, 128, res) == false)
++		LOG("hdmidiag: EDID extension block not read: %s", res);
++	for (int b = 0; b < (ext ? 256 : 128); b += 32) {
++		char line[120];
++		int o = 0;
++		for (int i = 0; i < 32; i++)
++			o += snprintf(line + o, sizeof(line) - static_cast<size_t>(o), "%02x", e[b + i]);
++		LOG("hdmidiag: EDID %03x: %s", b, line);
++	}
++	uint16_t m = static_cast<uint16_t>(e[8] << 8 | e[9]);
++	const uint8_t *t = e + 54;  // first detailed timing = preferred mode
++	uint32_t pclk = static_cast<uint32_t>(t[0] | t[1] << 8) * 10, ha = t[2] | (t[4] & 0xf0) << 4, hb = t[3] | (t[4] & 0x0f) << 8,
++	         va = t[5] | (t[7] & 0xf0) << 4, vb = t[6] | (t[7] & 0x0f) << 8;
++	char name[14] = {};
++	for (int d = 54; d < 126; d += 18)
++		if (!e[d] && !e[d + 1] && e[d + 3] == 0xfc)
++			for (int i = 0; i < 13 && e[d + 5 + i] != 0x0a; i++)
++				name[i] = static_cast<char>(e[d + 5 + i]);
++	LOG("hdmidiag: EDID (%s): header %s, checksum %s, vendor %c%c%c product %04x, \"%s\", %d extension(s); preferred %ux%u, total "
++	    "%ux%u, pixel clock %u kHz (%u.%02u Hz)",
++	    why, hdr ? "ok" : "BAD", (sum & 0xff) ? "BAD" : "ok", '@' + ((m >> 10) & 31), '@' + ((m >> 5) & 31), '@' + (m & 31), e[10] | e[11] << 8,
++	    name, ext, ha, va, ha + hb, va + vb, pclk, (ha + hb) && (va + vb) ? static_cast<uint32_t>(pclk * 1000ull / ((ha + hb) * (va + vb))) : 0,
++	    (ha + hb) && (va + vb) ? static_cast<uint32_t>(pclk * 100000ull / ((ha + hb) * (va + vb)) % 100) : 0);
++}
++
+ void hdmiDiag(void *, wait_result_t) {
+ 	IOSleep(20000);  // after the desktop came up
+ 	auto r = [](uint32_t a) { return mmioRead(a); };
+@@ -4093,6 +4226,12 @@ void hdmiDiag(void *, wait_result_t) {
+ 		if ((sense != last || y != lastY) && logged++ < 200)
+ 			LOG("hdmidiag: +%u.%u s HPD sense HPD0-4 = %u%u%u%u%u, GPIO_HPD_Y %x", t / 2, (t & 1) * 5, sense & 1, (sense >> 1) & 1,
+ 			    (sense >> 2) & 1, (sense >> 3) & 1, (sense >> 4) & 1, y);
++		// Patch 0074: the HDMI port's HPD (HPD1) came up, or was up at start: read the monitor's EDID once
++		// a second later (the sink may answer DDC only after HPD settles).
++		if (gHdmiDdcWrites && ((sense >> 1) & 1) && (last == ~0u || !((last >> 1) & 1))) {
++			IOSleep(1000);
++			edidLog(last == ~0u ? "HDMI connected at start" : "HDMI plugged in");
++		}
+ 		last = sense, lastY = y;
+ 		IOSleep(500);
+ 	}
+@@ -4576,7 +4715,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
+-	if (checkKernelArgument("-rmbhdmidiag")) {  // patch 0073: read-only HDMI bring-up research
++	if (checkKernelArgument("-rmbhdmidiag")) {  // patch 0073: HDMI bring-up research (0074: + EDID over DDC2)
++		gHdmiDdcWrites = true;
+ 		thread_t ht;
+ 		if (kernel_thread_start(hdmiDiag, nullptr, &ht) == KERN_SUCCESS)
+ 			thread_deallocate(ht);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index bd85856..d0c8389 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0073, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0074, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 4f2e0a2..f46bc85 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -85,6 +85,12 @@ static bool gopFlipMayWrite(uint32_t reg) {
+ // HUBPREQ0_CURSOR_SETTINGS 0x65c) and DPP0's CNVC_CUR0_CURSOR0_CONTROL / COLOR0 / COLOR1 (0xcf1-0xcf3),
+ // on DCN base 0x34C0 (dcn_3_1_6_offset.h). Nothing else of the DCN.
+ bool gHwCursorWrites;
++// Patch 0074 (-rmbhdmidiag): DC_GPIO_DDC2_MASK / _A / _EN (0x5d94-0x5d96), the HDMI port's DDC pins,
++// driven as a software I2C master to read the monitor's EDID. Nothing else.
++bool gHdmiDdcWrites;
++static bool hdmiDdcMayWrite(uint32_t reg) {
++	return gHdmiDdcWrites && rmbStage() == 3 && rmbStage3Armed() && reg >= 0x5d94 && reg <= 0x5d96;
++}
+ static bool hwCursorMayWrite(uint32_t reg) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	return gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+@@ -92,7 +98,7 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index d989e94..e2190a2 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -60,6 +60,7 @@ void mmioWrite(uint32_t reg, uint32_t value);
+ // address (0x3aca/0x3acb) and nothing else of the display engine. Defined in mmio.cpp.
+ extern bool gGopFlipWrites;
+ extern bool gHwCursorWrites;  // patch 0071
++extern bool gHdmiDdcWrites;   // patch 0074
+ bool displayHwCursorWanted();                              // 0071: -rmbhwcursor on the gopfb path
+ void displaySetConvertCursor(mach_vm_address_t fn);        // 0071: IOFramebuffer::convertCursorImage
+ void applyGcGolden();
+-- 
+2.50.1 (Apple Git-155)
+

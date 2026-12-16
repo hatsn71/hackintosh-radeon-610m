@@ -1,0 +1,105 @@
+From 65c38795c94649df1708d71323c36c19c8e4dbaa Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 07:35:25 +0700
+Subject: [PATCH] HDMI research: read-only HPD/DIG/PHY diagnostics behind
+ -rmbhdmidiag (0073)
+
+The VBIOS display object table (ATOM displayobjectinfo v1.4) of the 610M
+lists eDP on UNIPHY A (HPD pin 1, DDC 0x90), HDMI type A on UNIPHY B (HPD
+pin 2 = DC_GPIO_HPD bit 8, DDC 0x91 = DC_GPIO_DDC2), and DisplayPort on
+UNIPHY C (HPD 3) and E (HPD 4). With -rmbhdmidiag a thread logs, 20 s after
+start: HPD0-4 INT_STATUS/CONTROL, DC_GPIO_HPD and DC_GPIO_DDC2
+MASK/A/EN/Y, DIG0-4 FE/BE_CNTL and CLOCK_PATTERN, DIO_LINKA-F_CNTL and
+PHYA-F SYMCLK_CLOCK_CNTL; then every 500 ms the DC_HPD_SENSE bits and
+DC_GPIO_HPD_Y, logging each change. Nothing is written.
+
+Kext label 0073.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CmyZxFABgDh4Yn2bMJ4PEf
+---
+ src/RembrandtGfx/display.cpp    | 47 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 79365a7..f31944f 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4056,6 +4056,48 @@ IOReturn setGammaTable(void *fb, UInt32, UInt32, UInt32, void *, bool) {
+ 	first(20, "setGammaTable", fb);
+ 	return kIOReturnSuccess;
+ }
++// Patch 0073 (-rmbhdmidiag), read only: what the display hardware says about the external ports.
++// The VBIOS display object table (ATOM displayobjectinfo v1.4) lists, on this 610M: eDP on UNIPHY A
++// (HPD pin 1, DDC 0x90), HDMI type A on UNIPHY B (HPD pin 2 = DC_GPIO_HPD bit 8, DDC 0x91 =
++// DC_GPIO_DDC2), DisplayPort on UNIPHY C (HPD 3) and E (HPD 4). Logged once: HPD0-4 INT_STATUS
++// (bit 1 DC_HPD_SENSE, bit 4 SENSE_DELAYED) and CONTROL (bit 28 DC_HPD_EN), DC_GPIO_HPD_MASK/A/EN/Y,
++// DC_GPIO_DDC2_*, DIG0-4 FE/BE_CNTL (FE: SOURCE_SELECT = OTG, SYMCLK_FE_ON; BE: FE_SOURCE_SELECT,
++// DIG_MODE, HPD_SELECT), DIO_LINKA-F_CNTL, PHYA-F SYMCLK_CLOCK_CNTL. Then every 500 ms the HPD sense
++// bits and DC_GPIO_HPD_Y, logging each change (plug / unplug the HDMI cable to see which one moves).
++void hdmiDiag(void *, wait_result_t) {
++	IOSleep(20000);  // after the desktop came up
++	auto r = [](uint32_t a) { return mmioRead(a); };
++	char buf[480];
++	int o = 0;
++	for (uint32_t i = 0; i < 5; i++)
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " HPD%u st %x ctl %x", i, r(0x53d4 + 8 * i), r(0x53d6 + 8 * i));
++	LOG("hdmidiag: %s", buf);
++	LOG("hdmidiag: GPIO_HPD mask %x a %x en %x y %x; GPIO_DDC2 mask %x a %x en %x y %x", r(0x5db4), r(0x5db5), r(0x5db6), r(0x5db7),
++	    r(0x5d94), r(0x5d95), r(0x5d96), r(0x5d97));
++	o = 0;
++	for (uint32_t i = 0; i < 5; i++)
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " DIG%u fe %x be %x clkpat %x", i, r(0x554b + 0x100 * i),
++		              r(0x5570 + 0x100 * i), r(0x554e + 0x100 * i));
++	LOG("hdmidiag: %s", buf);
++	o = 0;
++	for (uint32_t i = 0; i < 6; i++)
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " LINK%c %x PHY%cSYMCLK %x", 'A' + i, r(0x53c4 + i), 'A' + i,
++		              r(0x3512 + i));
++	LOG("hdmidiag: %s", buf);
++	uint32_t last = ~0u, lastY = ~0u, logged = 0;
++	for (uint32_t t = 0;; t++) {
++		uint32_t sense = 0;
++		for (uint32_t i = 0; i < 5; i++)
++			sense |= ((r(0x53d4 + 8 * i) >> 1) & 1) << i;  // DC_HPD_SENSE of HPD0..4
++		uint32_t y = r(0x5db7);
++		if ((sense != last || y != lastY) && logged++ < 200)
++			LOG("hdmidiag: +%u.%u s HPD sense HPD0-4 = %u%u%u%u%u, GPIO_HPD_Y %x", t / 2, (t & 1) * 5, sense & 1, (sense >> 1) & 1,
++			    (sense >> 2) & 1, (sense >> 3) & 1, (sense >> 4) & 1, y);
++		last = sense, lastY = y;
++		IOSleep(500);
++	}
++}
++
+ // Patch 0071 (-rmbhwcursor): hardware cursor on fb0. IOFramebuffer (IOGraphics-600) asks
+ // getAttribute('crsr'); with bit 0 set it calls setCursorImage(0) once while "testing" to collect the
+ // formats (convertCursorImage records our descriptor in IOFBCursorInfo and returns false), then
+@@ -4534,6 +4576,11 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
++	if (checkKernelArgument("-rmbhdmidiag")) {  // patch 0073: read-only HDMI bring-up research
++		thread_t ht;
++		if (kernel_thread_start(hdmiDiag, nullptr, &ht) == KERN_SUCCESS)
++			thread_deallocate(ht);
++	}
+ 	LOG("hwcursor: %s", gHwCursor ? "on (-rmbhwcursor): fb0 offers a hardware cursor once IOGraphics' convertCursorImage is found" : "off");
+ 	LOG("gopfb: HUBP0 flip on 'amtr' %s", gFlipOn ? "ON (only 0x3aca/0x3acb)" : "off");
+ 	// Patch 0028c: boot of 26/11 00:19 hung at 248.97 s in _engine_initialize -> _engine_vcn_fw_loaded
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 40ba9db..bd85856 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0072, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0073, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
