@@ -4,6 +4,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: pipe 1 and PHY B on request, test pattern (2026-12-16)
+
+- Patch `0075` (kext label `0075`), boot-arg `-rmbhdmiout` (`installer/features.sh on hdmiout`; it also runs the `0073`/`0074` log): nothing is written at boot. Requests come at run time through NVRAM, read every 500 ms; each new value runs once, a value already there at boot is ignored:
+  - `sudo nvram rmb-hdmi=c`: census, read only (DMCUB state and inbox 1, OTG0/OTG1, ODM1, VTG1, OPP1, DIG1);
+  - `sudo nvram rmb-hdmi=p`: census plus two DMUB queries (`QUERY_FEATURE_CAPS`, VBIOS `QUERY_DP_ALT` phy 2), to see whether the firmware the GOP started answers us;
+  - `sudo nvram rmb-hdmi=h`: lights the HDMI port at the EDID's preferred timing (up to 165 MHz, progressive) with the DPG's colour squares; `=d` does the same in DVI mode;
+  - `sudo nvram rmb-hdmi=0`: turns it off again.
+- The DMCUB the GOP started is still running at stage 3 (`DMCUB_CNTL 1900c6`, `SCRATCH0 2` = mailbox ready). Its inbox 1 ring is found through the cache window that holds `INBOX1_BASE` and written through an uncached mapping of the carve-out's physical address.
+- The enable follows Linux for a new TMDS stream without a plane (`dcn20_enable_stream_timing`, `optc31_enable_crtc`, `link_set_dpms_on`, `enable_link_hdmi`) on OTG1 -> ODM1 -> OPP1 -> DIG1 -> UNIPHY B: OTG1 first on DP DTO1 (on the 680M the firmware hung on an HDMI pixel clock for an OTG with no running clock), VBIOS `SET_PIXEL_CLOCK` (PLL 21, CRTC2), OTG1 timing, OPP1 + DPG, OTG1 on, DIG1 FE/BE + VBIOS `DIGX_ENCODER_CONTROL` + HDMI packets, VBIOS `DIG1_TRANSMITTER_CONTROL ENABLE` (UNIPHY B, HPD2). It logs every step (`hdmiout:` in `/private/var/log/rmb-msgbuf.log`) and stops at the first failure.
+- The stage-3 write filter lets through only pipe 1's registers, and only while a request runs; PHY B's own registers stay untouched (the firmware owns them).
+- Built from the full series (`build-mac.sh`, sha256 `6aeedcdf1b8ee067b6c30cc601f0514dbcaebd602695ad44f15fe7e15d9609e0`), staged in `~/Radeon610M-kexts/0075`. **Not tested on the hardware yet.**
+
 ### HDMI research: hotplug and EDID work on the HDMI port (2026-12-16)
 
 - The external HDMI port is not driven yet (fb1/fb2 stay offline stubs); these two patches only find out what the hardware gives us. Both need `-rmbhdmidiag` (`installer/features.sh on hdmidiag`).

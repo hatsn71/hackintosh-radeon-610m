@@ -1,0 +1,593 @@
+From 4562a54b5b5aac5e147e145957d52ab7d528916a Mon Sep 17 00:00:00 2001
+From: atdip <atdip@MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 08:19:34 +0700
+Subject: [PATCH] HDMI bring-up: pipe 1 + PHY B on request, DPG test pattern
+ (0075)
+
+0073/0074 on the V14 G4 AMN: HPD1 follows the HDMI cable, the EDID reads
+over DDC2, DIG1-4 are free and PHY B is off. The DMCUB the GOP started is
+still running (DMCUB_CNTL 1900c6, SCRATCH0 2 = mailbox ready, no DAL fw).
+
+-rmbhdmiout (starts the 0073/0074 thread too) arms an NVRAM request,
+rmb-hdmi, read every 500 ms; each new value runs once, a value present at
+boot is ignored:
+  c  census: DMCUB state and inbox 1, OTG0/OTG1, ODM1, VTG1, OPP1, DIG1
+  p  census + QUERY_FEATURE_CAPS and VBIOS QUERY_DP_ALT phy 2 (DMUB ping)
+  h  light HDMI at the EDID's preferred timing (<= 165 MHz, progressive)
+  d  the same in DVI mode
+  0  undo
+
+The DMUB inbox 1 ring is found through the region-3 cache window that
+holds INBOX1_BASE (CW OFFSET = MC address, minus FB_LOCATION_BASE = VRAM
+offset) and written through an uncached mapping of the carve-out's
+physical address (carveMapRw), not the BAR.
+
+Enable follows Linux for a new TMDS stream without a plane
+(dcn20_enable_stream_timing, optc31_enable_crtc, dig_connect_to_otg,
+link_set_dpms_on, enable_link_hdmi) on OTG1 -> ODM1 -> OPP1 -> DIG1 ->
+UNIPHY B:
+  1 OTG1 on DP DTO1 at the pixel clock (the 680M lesson: the firmware
+    hangs on an HDMI SET_PIXEL_CLOCK for an OTG whose clock is not
+    running), ODM1 and OTG1 clocks on
+  2 VBIOS SET_PIXEL_CLOCK v1.7: PLL 21 (COMBOPHY PLL1), UNIPHY, mode 3/2,
+    CRTC2, 24 bpp
+  3 OTG1 timing from the EDID detailed timing, VSTARTUP/VUPDATE/VREADY
+    from OTG0 (clamped to the blank)
+  4 OPP1 pipe clock, DPG colour squares (RGB, VESA, 8 bpc)
+  5 ODM1 segment 0 = OPP1, VTG1, OTG1 on; frame counter checked
+  6 DIG1 FE <- OTG1, BE mode + HPD select, VBIOS DIGX_ENCODER_CONTROL
+    STREAM_SETUP, TMDS 4:4:4, HDMI_CONTROL/VBI/GC as enc3 (HDMI only)
+  7 BE <- FE1, VBIOS DIG1_TRANSMITTER_CONTROL ENABLE (UNIPHY B, 4 lanes,
+    HPD2)
+It stops at the first failure; a command the firmware does not consume
+in 500 ms blocks every further DMUB command for the boot. `0` sends
+TRANSMITTER DISABLE, takes BE/FE apart, turns DPG/OTG1/clocks off and
+puts the DCCG and DIG1 FE/BE back as found; PHY PLL B is left alone.
+
+The stage-3 filter lets through only pipe 1 while a step runs
+(gHdmiOutWrites): OTG1 pixel rate/DTO 0x144-0x146, VTG1 0x39ee, DMCUB
+INBOX1_WPTR 0x3696, FMT1/DPG1/OPP1 0x4d56-0x4da6, ODM1 0x4f9a-0x4fa1,
+OTG1 0x506a-0x50e7, DIG1 0x564b-0x569e. Never PHY B's UNIPHY/RDPCS block,
+never pipe 0.
+
+Kext label 0075.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 405 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ src/RembrandtGfx/mmio.cpp       |  28 ++-
+ src/RembrandtGfx/rmb.hpp        |   7 +
+ 4 files changed, 439 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index d61ff15..2e3c2aa 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -16,6 +16,7 @@
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+ #include <IOKit/IODeviceMemory.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/graphics/IOGraphicsTypes.h>
+ 
+ namespace {
+@@ -4197,6 +4198,406 @@ void edidLog(const char *why) {
+ 	    (ha + hb) && (va + vb) ? static_cast<uint32_t>(pclk * 100000ull / ((ha + hb) * (va + vb)) % 100) : 0);
+ }
+ 
++// Patch 0075 (-rmbhdmiout, implies -rmbhdmidiag): first light on the HDMI port, a DPG test pattern on
++// pipe 1, with no DAL. Linux's order for a new HDMI stream (dcn20_enable_stream_timing, optc31_enable_crtc,
++// dce110_enable_stream_timing's dig_connect_to_otg, link_set_dpms_on, enable_link_hdmi), with only what a
++// stream without a plane needs: OTG1 -> ODM1 -> OPP1 (its DPG draws colour squares) -> DIG1 FE -> DIG1 BE
++// -> PHY B. The firmware the GOP started runs the PHY and its PLL: VBIOS commands on DMCUB inbox 1, as Linux
++// with dmub_command_table (DCN 3.1): SET_PIXEL_CLOCK (sub 2, PLL 21 = ATOM_COMBOPHY_PLL1, CRTC2),
++// DIGX_ENCODER_CONTROL STREAM_SETUP (sub 0) and DIG1_TRANSMITTER_CONTROL v1.7 (sub 1, UNIPHY B, HPD2).
++// The 680M notes above apply: OTG1 runs on its DP DTO before the pixel clock command (startOtgClock), and
++// the CPU never reads or writes PHY B's UNIPHY/RDPCS registers. Nothing runs unless asked at run time:
++//   sudo nvram rmb-hdmi=c   census only (DMUB mailbox, pipe 1, DIG1), read only
++//   sudo nvram rmb-hdmi=p   census + two DMUB queries (QUERY_FEATURE_CAPS, VBIOS QUERY_DP_ALT phy 2)
++//   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
++//   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
++//   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
++// Each new value runs once (set another value, or delete and set again); a value present at boot is ignored.
++namespace hdmiout {
++constexpr uint32_t D = 0x34C0;
++// DMCUB (dcn_3_1_6_offset.h seg 2)
++constexpr uint32_t DmcubCntl = D + 0x1f6, DmcubScratch0 = D + 0x1e3, Inbox1Base = D + 0x1d4, Inbox1Size = D + 0x1d5,
++                   Inbox1Wptr = D + 0x1d6, Inbox1Rptr = D + 0x1d7, CwBase = D + 0x1a5, CwTop = D + 0x1ad, CwOff = D + 0x1b5;
++// DCCG (seg 1): OTGn_PIXEL_RATE_CNTL, DP_DTOn_PHASE, _MODULO at 0x140 + 4n
++constexpr uint32_t Rate0 = 0x140, Rate1 = 0x144, Dentist = 0x124, PhyBSymclk = 0x3513;
++// OTG1 / ODM1 / VTG1 / OPP1 / DIG1
++constexpr uint32_t OtgHTotal = 0x506a, OtgHBlank = 0x506b, OtgHSync = 0x506c, OtgHSyncCntl = 0x506d, OtgHTiming = 0x506e,
++                   OtgVTotal = 0x506f, OtgVTotalMin = 0x5070, OtgVTotalMax = 0x5071, OtgVBlank = 0x5076, OtgVSync = 0x5077,
++                   OtgVSyncCntl = 0x5078, OtgControl = 0x5081, OtgInterlace = 0x5084, OtgStatus = 0x5089, OtgPos = 0x508a,
++                   OtgFrames = 0x508c, OtgClock = 0x50c6, OtgVStartup = 0x50c7, OtgVUpdate = 0x50c8, OtgVReady = 0x50c9,
++                   Otg0Offset = 0x80;  // OTG0 = OTG1 - 0x80
++constexpr uint32_t OdmGlobal = 0x4f9a, OdmSrc = 0x4f9b, OdmFormat = 0x4f9c, OdmClock = 0x4f9f, OdmMem = 0x4fa0, Vtg1 = 0x39ee;
++constexpr uint32_t OppPipe = 0x4da6, Fmt422 = 0x4d63, FmtControl = 0x4d5a, DpgControl = 0x4d6e, DpgDim = 0x4d70,
++                   DpgOffset = 0x4d74, DpgStatus = 0x4d75;
++constexpr uint32_t DigFe = 0x564b, DigClkPat = 0x564e, DigFifo = 0x5651, HdmiControl = 0x5653, HdmiStatus = 0x5654,
++                   HdmiVbi = 0x5657, HdmiGc = 0x565d, DigBe = 0x5670, DigBeEn = 0x5671, LinkB = 0x53c5, Hpd1Status = 0x53dc;
++
++uint32_t r(uint32_t a) { return mmioRead(a); }
++void w(uint32_t a, uint32_t v) { mmioWrite(a, v); }
++void upd(uint32_t a, uint32_t mask, uint32_t v) { w(a, (r(a) & ~mask) | (v & mask)); }
++bool waitBits(uint32_t a, uint32_t mask, uint32_t want, uint32_t ms) {
++	for (uint32_t i = 0; i <= ms * 10; i++) {
++		if ((r(a) & mask) == want)
++			return true;
++		IODelay(100);
++	}
++	return false;
++}
++
++// The inbox 1 ring the GOP's firmware set up: DMCUB address INBOX1_BASE lies in one of the region-3 cache
++// windows CW0-7 (base/top DMCUB addresses, OFFSET = GPU MC address of the window); MC - FB_LOCATION_BASE is
++// the VRAM offset, mapped through the carve-out's physical address (no BAR, no HDP).
++struct Ring {
++	IOMemoryMap *map;
++	volatile uint8_t *p;
++	uint32_t size;
++};
++bool ringMap(Ring &rg, bool log) {
++	rg = {};
++	uint32_t base = r(Inbox1Base), size = r(Inbox1Size);
++	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
++	for (uint32_t n = 0; n < 8; n++) {
++		uint32_t b = r(CwBase + n) & 0x1FFFFFFF, top = r(CwTop + n), t = top & 0x1FFFFFFF;
++		uint64_t off = (uint64_t)(r(CwOff + 2 * n + 1) & 0xFFFF) << 32 | (r(CwOff + 2 * n) & 0xFFFFFF00);
++		if (log)
++			LOG("hdmiout: DMCUB CW%u base %x top %x%s offset %llx", n, b, t, (top >> 31) ? " (on)" : "", off);
++		if (!(top >> 31) || !size || base < b || (uint64_t)base + size > (uint64_t)t + 1)
++			continue;
++		uint64_t mc = off + (base - b);
++		if (mc < fbBase || mc - fbBase >= 0x80000000ULL) {
++			LOG("hdmiout: inbox 1 at MC %llx is outside the carve-out (FB base %llx)", mc, fbBase);
++			return false;
++		}
++		rg.map = carveMapRw(mc - fbBase, size, &rg.p);
++		rg.size = size;
++		LOG("hdmiout: inbox 1 = DMCUB %x size %x in CW%u -> MC %llx, VRAM +%llx, phys %llx: %s", base, size, n, mc, mc - fbBase,
++		    carvePhysBase() + (mc - fbBase), rg.map ? "mapped" : "NOT mapped");
++		return rg.map != nullptr;
++	}
++	LOG("hdmiout: inbox 1 (DMCUB %x size %x) is in no enabled cache window", base, size);
++	return false;
++}
++void ringUnmap(Ring &rg) {
++	OSSafeReleaseNULL(rg.map);
++	rg = {};
++}
++
++// One 64-byte command (header in c[0]) at the hardware WPTR, wait until the firmware has consumed it
++// (RPTR == new WPTR, like dmub_srv_wait_for_idle). reply = the slot afterwards (commands with ret_status).
++bool gDmubStuck;
++bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
++	if (gDmubStuck) {
++		LOG("hdmiout: %s not sent: DMUB stopped answering earlier this boot", what);
++		return false;
++	}
++	uint32_t wp = r(Inbox1Wptr), rp = r(Inbox1Rptr);
++	if (rp != wp || wp >= rg.size || (wp & 63)) {
++		LOG("hdmiout: %s not sent: inbox 1 busy or odd (rptr %x wptr %x size %x)", what, rp, wp, rg.size);
++		return false;
++	}
++	volatile uint32_t *slot = reinterpret_cast<volatile uint32_t *>(rg.p + wp);
++	for (int i = 15; i >= 0; i--)  // header last
++		slot[i] = c[i];
++	__asm__ volatile("mfence" ::: "memory");
++	uint32_t nw = (wp + 64) % rg.size;
++	w(Inbox1Wptr, nw);
++	uint32_t ms = 0;
++	while (r(Inbox1Rptr) != nw && ms < 500) {
++		IODelay(1000);
++		ms++;
++	}
++	bool ok = r(Inbox1Rptr) == nw;
++	if (reply)
++		for (int i = 0; i < 16; i++)
++			reply[i] = slot[i];
++	LOG("hdmiout: DMUB %s (%08x %08x %08x %08x) at [%x]: %s after %u ms, rptr %x, SCRATCH0 %x", what, c[0], c[1], c[2], c[3], wp,
++	    ok ? "done" : "NOT CONSUMED", ms, r(Inbox1Rptr), r(DmcubScratch0));
++	if (!ok)
++		gDmubStuck = true;
++	return ok;
++}
++
++void census(const char *when) {
++	LOG("hdmiout: census %s: DMCUB CNTL %x SCRATCH0 %x; inbox1 base %x size %x wptr %x rptr %x; HPD1 %x; DENTIST %x", when,
++	    r(DmcubCntl), r(DmcubScratch0), r(Inbox1Base), r(Inbox1Size), r(Inbox1Wptr), r(Inbox1Rptr), r(Hpd1Status), r(Dentist));
++	LOG("hdmiout: census %s: OTG0 CONTROL %x VSTARTUP %x VUPDATE %x VREADY %x PIXEL_RATE %x DTO %u/%u", when,
++	    r(OtgControl - Otg0Offset), r(OtgVStartup - Otg0Offset), r(OtgVUpdate - Otg0Offset), r(OtgVReady - Otg0Offset), r(Rate0),
++	    r(Rate0 + 1), r(Rate0 + 2));
++	LOG("hdmiout: census %s: OTG1 CONTROL %x CLOCK %x STATUS %x POS %x FRAMES %x H %x/%x/%x V %x/%x/%x; PIXEL_RATE %x DTO %u/%u", when,
++	    r(OtgControl), r(OtgClock), r(OtgStatus), r(OtgPos), r(OtgFrames), r(OtgHTotal), r(OtgHBlank), r(OtgHSync), r(OtgVTotal),
++	    r(OtgVBlank), r(OtgVSync), r(Rate1), r(Rate1 + 1), r(Rate1 + 2));
++	LOG("hdmiout: census %s: ODM1 GLOBAL %x SRC %x FMT %x CLK %x MEM %x; VTG1 %x; OPP1 PIPE %x FMT %x DPG %x/%x STATUS %x", when,
++	    r(OdmGlobal), r(OdmSrc), r(OdmFormat), r(OdmClock), r(OdmMem), r(Vtg1), r(OppPipe), r(FmtControl), r(DpgControl), r(DpgDim),
++	    r(DpgStatus));
++	LOG("hdmiout: census %s: DIG1 FE %x CLKPAT %x FIFO %x HDMI_CONTROL %x STATUS %x VBI %x GC %x BE %x BE_EN %x; LINKB %x PHYBSYMCLK %x", when,
++	    r(DigFe), r(DigClkPat), r(DigFifo), r(HdmiControl), r(HdmiStatus), r(HdmiVbi), r(HdmiGc), r(DigBe), r(DigBeEn), r(LinkB),
++	    r(PhyBSymclk));
++}
++
++void ping() {
++	Ring rg;
++	if (!ringMap(rg, true))
++		return;
++	uint32_t c[16] = {0x0c000006}, rep[16] = {};  // DMUB_CMD__QUERY_FEATURE_CAPS, 12 payload bytes
++	if (cmd(rg, c, rep, "QUERY_FEATURE_CAPS"))
++		LOG("hdmiout: feature caps reply %08x %08x %08x %08x (psr %u, fams %u)", rep[0], rep[1], rep[2], rep[3], rep[1] & 0xFF,
++		    (rep[1] >> 8) & 0xFF);
++	uint32_t q[16] = {0x04001a80, 2}, qr[16] = {};  // VBIOS QUERY_DP_ALT, phy 2 (UNIPHY C)
++	if (cmd(rg, q, qr, "VBIOS QUERY_DP_ALT phy 2"))
++		LOG("hdmiout: QUERY_DP_ALT reply %08x %08x: is_usb %u dp_alt_disable %u dp4 %u", qr[0], qr[1], (qr[1] >> 8) & 0xFF,
++		    (qr[1] >> 16) & 0xFF, qr[1] >> 24);
++	ringUnmap(rg);
++}
++
++struct Timing {
++	uint32_t pclk;  // kHz
++	uint32_t hA, hB, hFp, hSw, vA, vB, vFp, vSw;
++	bool hPos, vPos, interlaced;
++};
++// The EDID's first detailed timing (the preferred mode), over DDC2 (patch 0074).
++bool edidTiming(Timing &t) {
++	uint8_t e[128];
++	const char *why = nullptr;
++	if (!ddc::readEdid(0, e, 128, why)) {
++		LOG("hdmiout: EDID not read: %s", why);
++		return false;
++	}
++	int sum = 0;
++	for (int i = 0; i < 128; i++)
++		sum += e[i];
++	const uint8_t *d = e + 54;
++	auto b = [d](int i) { return static_cast<uint32_t>(d[i]); };
++	t.pclk = (b(0) | b(1) << 8) * 10;
++	t.hA = b(2) | (b(4) & 0xf0) << 4, t.hB = b(3) | (b(4) & 0x0f) << 8;
++	t.vA = b(5) | (b(7) & 0xf0) << 4, t.vB = b(6) | (b(7) & 0x0f) << 8;
++	t.hFp = b(8) | (b(11) & 0xc0) << 2, t.hSw = b(9) | (b(11) & 0x30) << 4;
++	t.vFp = (b(10) >> 4) | (b(11) & 0x0c) << 2, t.vSw = (b(10) & 0x0f) | (b(11) & 0x03) << 4;
++	t.interlaced = d[17] & 0x80;
++	t.hPos = (d[17] & 0x18) == 0x18 && (d[17] & 0x02);
++	t.vPos = (d[17] & 0x18) == 0x18 && (d[17] & 0x04);
++	LOG("hdmiout: EDID checksum %s; preferred %ux%u%s pclk %u kHz, h fp %u sync %u blank %u (%c), v fp %u sync %u blank %u (%c)",
++	    (sum & 0xff) ? "BAD" : "ok", t.hA, t.vA, t.interlaced ? "i" : "", t.pclk, t.hFp, t.hSw, t.hB, t.hPos ? '+' : '-', t.vFp, t.vSw,
++	    t.vB, t.vPos ? '+' : '-');
++	return !(sum & 0xff) && t.pclk && t.hA && t.vA && t.hFp + t.hSw < t.hB && t.vFp + t.vSw < t.vB;
++}
++
++bool gLit, gTouched;  // gTouched: an enable wrote pipe-1 registers (rmb-hdmi=0 restores what it found)
++uint32_t gMode;  // ATOM encoder mode of the lit stream: 3 HDMI, 2 DVI
++uint32_t gRate1, gDto1Phase, gDto1Mod, gDigFe, gDigBe;  // as found before the first enable
++
++// Steps of one enable, logged; stops at the first failure and leaves what is lit for `0` to undo.
++void enable(bool hdmi) {
++	if (gTouched) {
++		LOG("hdmiout: pipe 1 already %s (mode %u); rmb-hdmi=0 first", gLit ? "lit" : "half set up", gMode);
++		return;
++	}
++	Timing t;
++	census("before enable");
++	if (!((r(Hpd1Status) >> 1) & 1)) {
++		LOG("hdmiout: refused: HPD1 sense is 0 (no HDMI sink)");
++		return;
++	}
++	if ((r(OtgControl) & 1) || ((r(DigBe) >> 8) & 0x7F)) {
++		LOG("hdmiout: refused: OTG1 already enabled or DIG1 BE already has a front end");
++		return;
++	}
++	if (!edidTiming(t))
++		return;
++	if (t.interlaced || t.pclk > 165000) {
++		LOG("hdmiout: refused: %s (this step drives single-link TMDS up to 165 MHz, no scrambling)",
++		    t.interlaced ? "interlaced preferred mode" : "pixel clock over 165 MHz");
++		return;
++	}
++	Ring rg;
++	if (!ringMap(rg, false))
++		return;
++	gHdmiOutWrites = true;
++	gTouched = true;
++	gMode = hdmi ? 3 : 2;
++	gRate1 = r(Rate1), gDto1Phase = r(Rate1 + 1), gDto1Mod = r(Rate1 + 2), gDigFe = r(DigFe), gDigBe = r(DigBe);
++	uint32_t hT = t.hA + t.hB, vT = t.vA + t.vB;
++	do {
++		// 1. OTG1's pixel clock on DP DTO1 (same modulo as the eDP's DTO0 = DPREFCLK), then the ODM1 and OTG1
++		// clocks (optc1_enable_optc_clock). The firmware moves OTG1 to PHY PLL B in SET_PIXEL_CLOCK.
++		uint32_t mod = r(Rate0 + 2) ? r(Rate0 + 2) : 600000000u;
++		w(Rate1 + 1, t.pclk * 1000);
++		w(Rate1 + 2, mod);
++		upd(Rate1, 0x10 | 0x1000, 0x10 | (r(Rate0) & 0x1000));  // DP_DTO1_ENABLE, PIPE1_DTO_SRC_SEL as OTG0's
++		bool dto = waitBits(Rate1, 0x80, 0x80, 10);
++		upd(OdmClock, 3, 3);  // OPTC_INPUT_CLK_GATE_DIS | _EN
++		bool odm = waitBits(OdmClock, 4, 4, 10);
++		upd(OtgClock, 3, 3);  // OTG_CLOCK_EN | _GATE_DIS
++		bool otg = waitBits(OtgClock, 0x100, 0x100, 10);
++		LOG("hdmiout: 1 OTG1 clock on DP DTO1 %u/%u: PIXEL_RATE %x (dto %s), ODM1 CLK %x (%s), OTG1 CLOCK %x (%s)", t.pclk * 1000, mod,
++		    r(Rate1), dto ? "on" : "NOT on", r(OdmClock), odm ? "on" : "NOT on", r(OtgClock), otg ? "on" : "NOT on");
++		if (!dto || !otg)
++			break;
++		// 2. SET_PIXEL_CLOCK v1.7 (dcn31_program_pix_clk -> dce112 path for TMDS: PIPE1_DTO_SRC_SEL 0 first).
++		upd(Rate1, 0x1000, 0);
++		uint32_t pc[16] = {0x10000280, t.pclk * 10, 21u | 0x1Eu << 8 | gMode << 16, 1};  // PLL1, UNIPHY, mode, misc 0; CRTC2, 24 bpp
++		bool ok = cmd(rg, pc, nullptr, "VBIOS SET_PIXEL_CLOCK");
++		LOG("hdmiout: 2 after SET_PIXEL_CLOCK: PIXEL_RATE %x DTO %u/%u, OTG1 CLOCK %x", r(Rate1), r(Rate1 + 1), r(Rate1 + 2), r(OtgClock));
++		if (!ok)
++			break;
++		// 3. OTG1 timing (optc1_program_timing / set_vtg_params / program_global_sync); TMDS: start point 0.
++		uint32_t hBs = hT - t.hFp, hBe = hBs - t.hA, vBs = vT - t.vFp, vBe = vBs - t.vA;
++		uint32_t vstartup = r(OtgVStartup - Otg0Offset) & 0x3FF;
++		if (!vstartup || vstartup > vBe)
++			vstartup = vBe;
++		w(OtgHTotal, hT - 1);
++		w(OtgHSync, t.hSw << 16);
++		w(OtgHBlank, hBs | hBe << 16);
++		upd(OtgHSyncCntl, 1, t.hPos ? 0 : 1);
++		w(OtgVTotal, vT - 1);
++		w(OtgVTotalMin, vT - 1);
++		w(OtgVTotalMax, vT - 1);
++		w(OtgVSync, t.vSw << 16);
++		w(OtgVBlank, vBs | vBe << 16);
++		upd(OtgVSyncCntl, 1, t.vPos ? 0 : 1);
++		upd(OtgInterlace, 1, 0);
++		upd(Vtg1, 0x80000000u, 0);  // VTG1_ENABLE 0 before VCOUNT_INIT
++		upd(OtgControl, 0x3000, 0);  // START_POINT_CNTL 0, FIELD_NUMBER_CNTL 0
++		upd(OtgHTiming, 3, 0);
++		upd(OdmFormat, 3, 0);  // RGB
++		w(OtgVStartup, vstartup);
++		w(OtgVUpdate, r(OtgVUpdate - Otg0Offset));
++		w(OtgVReady, r(OtgVReady - Otg0Offset));
++		upd(Vtg1, 0x7FFFFFFF, vBs << 16);  // VTG1_FP2 0 (vstartup <= blank end), VCOUNT_INIT = blank start
++		LOG("hdmiout: 3 OTG1 timing: H_TOTAL %x BLANK %x SYNC %x/%x V_TOTAL %x BLANK %x SYNC %x/%x; VSTARTUP %x VUPDATE %x VREADY %x VTG1 %x",
++		    r(OtgHTotal), r(OtgHBlank), r(OtgHSync), r(OtgHSyncCntl), r(OtgVTotal), r(OtgVBlank), r(OtgVSync), r(OtgVSyncCntl),
++		    r(OtgVStartup), r(OtgVUpdate), r(OtgVReady), r(Vtg1));
++		// 4. OPP1 pipe clock, DPG colour squares (opp2_set_disp_pattern_generator: RGB, VESA, 8 bpc, 6/6).
++		upd(OppPipe, 1, 1);
++		bool opp = waitBits(OppPipe, 2, 2, 10);
++		upd(Fmt422, 1, 0);
++		w(DpgDim, t.hA << 16 | t.vA);
++		w(DpgOffset, 0);
++		w(DpgControl, 1 | 0 << 4 | 0 << 8 | 1 << 12 | 6 << 16 | 6 << 20);
++		LOG("hdmiout: 4 OPP1 PIPE %x (%s), DPG %x dim %x", r(OppPipe), opp ? "clock on" : "clock NOT on", r(DpgControl), r(DpgDim));
++		// 5. optc31_enable_crtc: ODM1 segment 0 = OPP1, VTG1 on, OTG1 on (disable point 2).
++		upd(OdmSrc, 0x000F0003, 1 << 16);
++		upd(Vtg1, 0x80000000u, 0x80000000u);
++		upd(OtgControl, 0x301, 0x201);
++		uint32_t f0 = r(OtgFrames);
++		IOSleep(100);
++		uint32_t f1 = r(OtgFrames);
++		LOG("hdmiout: 5 OTG1 on: CONTROL %x STATUS %x POS %x, %u frames in 100 ms; ODM1 SRC %x", r(OtgControl), r(OtgStatus), r(OtgPos),
++		    (f1 - f0) & 0xFFFFFF, r(OdmSrc));
++		if (f1 == f0)
++			break;
++		// 6. DIG1 FE <- OTG1 (dig_connect_to_otg), BE mode + HPD (link_encoder setup, hpd_initialize),
++		// stereo sync gated (setup_stereo_sync), then DIGX_ENCODER_CONTROL STREAM_SETUP (hdmi/dvi_set_stream_attribute).
++		upd(DigFe, 0x7, 1);
++		upd(DigFe, 0x170, 1 << 4 | 1 << 8);
++		upd(DigBe, 0x70070000u, gMode << 16 | 1u << 28);
++		uint32_t ec[16] = {0x0c000080, 1u | 0x0Fu << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 0};  // DIG1, STREAM_SETUP, 4 lanes
++		ok = cmd(rg, ec, nullptr, "VBIOS DIGX_ENCODER_CONTROL STREAM_SETUP");
++		upd(DigFe, 0xD0000000u, 0);  // TMDS_PIXEL_ENCODING 4:4:4, TMDS_COLOR_FORMAT 0
++		if (hdmi) {
++			upd(HdmiControl, 0x3100001F, 0x1 | 0x8 | 0x10);  // KEEPOUT, NO_EXTRA_NULL, PACKET_GEN_VERSION; no deep colour/scramble
++			upd(HdmiVbi, 0x1031, 0x31);                      // NULL_SEND, GC_SEND, GC_CONT; no ACP
++			upd(HdmiGc, 1, 0);                               // AVMUTE off
++		}
++		LOG("hdmiout: 6 DIG1 FE %x BE %x CLKPAT %x HDMI_CONTROL %x VBI %x", r(DigFe), r(DigBe), r(DigClkPat), r(HdmiControl), r(HdmiVbi));
++		if (!ok)
++			break;
++		// 7. enable_link_hdmi: BE <- FE1 (connect_dig_be_to_fe), then TRANSMITTER ENABLE (UNIPHY B, 4 lanes,
++		// symclk = pixel clock at 24 bpp, HPD2, DIG FE left to the register path as on every DCE11+ ASIC).
++		upd(DigBe, 0x7F00, 1u << 9);
++		uint32_t tc[16] = {0x3c000180, 1u | 1u << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 2};
++		ok = cmd(rg, tc, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL ENABLE");
++		upd(DigBe, 0x70000, gMode << 16);  // link_set_dpms_on sets the mode again after enable_link
++		gLit = true;
++		IOSleep(200);
++		LOG("hdmiout: 7 lit (%s): %s", hdmi ? "HDMI" : "DVI", ok ? "transmitter enabled" : "transmitter command NOT consumed");
++	} while (false);
++	census("after enable");
++	if (!gLit)
++		LOG("hdmiout: stopped before the transmitter; rmb-hdmi=0 undoes what was set");
++	gHdmiOutWrites = false;
++	ringUnmap(rg);
++}
++
++// Undo, in Linux's disable order: transmitter DISABLE (dcn10_link_encoder_disable_output), BE/FE apart,
++// DPG off, optc31_disable_crtc, clocks off, DCCG back as found. PHY PLL B is left to the firmware
++// (the 680M notes: PLL power-down commands hung it).
++void disable() {
++	census("before disable");
++	Ring rg;
++	bool ring = ringMap(rg, false);
++	gHdmiOutWrites = true;
++	uint32_t mode = gMode ? gMode : 3;
++	// TRANSMITTER_CONTROL_DISABLE as dcn10_link_encoder_disable_output: UNIPHY B, mode, HPD2, connector HDMI type A (0x0c)
++	uint32_t tc[16] = {0x3c000180, 1u | 0u << 8 | mode << 16, 0, 2u | 0x0Cu << 16};
++	if (ring && gLit)
++		cmd(rg, tc, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL DISABLE");
++	upd(DigBe, 0x7F00, 0);
++	upd(DpgControl, 1, 0);
++	upd(OdmSrc, 0xFFFF0003, 0xFFFF0000);
++	upd(OdmMem, 0xFFFF, 0);
++	upd(OtgControl, 1, 0);
++	upd(Vtg1, 0x80000000u, 0);
++	bool off = waitBits(OtgControl, 0x10000, 0, 100);
++	upd(OppPipe, 1, 0);
++	upd(OtgClock, 3, 0);
++	upd(OdmClock, 3, 0);
++	if (gTouched) {
++		w(DigFe, gDigFe);
++		upd(DigBe, 0x70070000u, gDigBe);
++		w(Rate1 + 1, gDto1Phase);
++		w(Rate1 + 2, gDto1Mod);
++		w(Rate1, gRate1);
++	}
++	gLit = gTouched = false;
++	gMode = 0;
++	LOG("hdmiout: disabled (OTG1 %s)", off ? "stopped" : "still running");
++	census("after disable");
++	gHdmiOutWrites = false;
++	ringUnmap(rg);
++}
++
++// NVRAM rmb-hdmi, first byte; -1 when absent.
++int request() {
++	int v = -1;
++	auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
++	auto p = opts ? opts->copyProperty("rmb-hdmi") : nullptr;
++	if (auto d = OSDynamicCast(OSData, p))
++		v = d->getLength() ? *static_cast<const uint8_t *>(d->getBytesNoCopy()) : 0;
++	else if (auto s = OSDynamicCast(OSString, p))
++		v = static_cast<uint8_t>(s->getChar(0));
++	OSSafeReleaseNULL(p);
++	OSSafeReleaseNULL(opts);
++	return v;
++}
++bool gOn;
++int gLast = -2;
++void poll() {
++	if (!gOn)
++		return;
++	int v = request();
++	if (gLast == -2) {
++		gLast = v;
++		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, h HDMI, d DVI, 0 off)%s", v >= 0 ? "; rmb-hdmi present at boot: ignored" : "");
++		census("at start");
++		return;
++	}
++	if (v == gLast)
++		return;
++	gLast = v;
++	if (v < 0)
++		return;
++	LOG("hdmiout: request '%c'", v >= 32 && v < 127 ? v : '?');
++	switch (v) {
++		case 'c': census("on request"); break;
++		case 'p': census("on request"); ping(); break;
++		case 'h': enable(true); break;
++		case 'd': enable(false); break;
++		case '0': disable(); break;
++		default: LOG("hdmiout: unknown request, nothing done"); break;
++	}
++}
++}  // namespace hdmiout
++
+ void hdmiDiag(void *, wait_result_t) {
+ 	IOSleep(20000);  // after the desktop came up
+ 	auto r = [](uint32_t a) { return mmioRead(a); };
+@@ -4233,6 +4634,7 @@ void hdmiDiag(void *, wait_result_t) {
+ 			edidLog(last == ~0u ? "HDMI connected at start" : "HDMI plugged in");
+ 		}
+ 		last = sense, lastY = y;
++		hdmiout::poll();  // patch 0075: rmb-hdmi requests (-rmbhdmiout)
+ 		IOSleep(500);
+ 	}
+ }
+@@ -4715,7 +5117,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
+-	if (checkKernelArgument("-rmbhdmidiag")) {  // patch 0073: HDMI bring-up research (0074: + EDID over DDC2)
++	hdmiout::gOn = checkKernelArgument("-rmbhdmiout");  // patch 0075: pipe-1 HDMI bring-up on request (rmb-hdmi)
++	if (checkKernelArgument("-rmbhdmidiag") || hdmiout::gOn) {  // patch 0073: HDMI bring-up research (0074: + EDID over DDC2)
+ 		gHdmiDdcWrites = true;
+ 		thread_t ht;
+ 		if (kernel_thread_start(hdmiDiag, nullptr, &ht) == KERN_SUCCESS)
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index d0c8389..12cb5d8 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0074, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0075, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index f46bc85..b02e19b 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -91,6 +91,17 @@ bool gHdmiDdcWrites;
+ static bool hdmiDdcMayWrite(uint32_t reg) {
+ 	return gHdmiDdcWrites && rmbStage() == 3 && rmbStage3Armed() && reg >= 0x5d94 && reg <= 0x5d96;
+ }
++// Patch 0075 (-rmbhdmiout): set only while a requested HDMI bring-up step runs (display.cpp hdmiout).
++// Pipe 1 of DCN 3.1.6 (dcn_3_1_6_offset.h, DCN bases 0xC0 / 0x34C0): OTG1_PIXEL_RATE_CNTL, DP_DTO1_PHASE /
++// _MODULO (0x144-0x146), VTG1_CONTROL (0x39ee), DMCUB_INBOX1_WPTR (0x3696), FMT1 / DPG1 / OPPBUF1 / OPP_PIPE1
++// (0x4d56-0x4da6), ODM1 (0x4f9a-0x4fa1), OTG1 (0x506a-0x50e7), DIG1 FE/HDMI/BE/TMDS (0x564b-0x569e).
++// Never PHY B's UNIPHY/RDPCS block (the firmware owns it), never pipe 0 (the eDP).
++bool gHdmiOutWrites;
++static bool hdmiOutMayWrite(uint32_t reg) {
++	return gHdmiOutWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= 0x144 && reg <= 0x146) || reg == 0x39ee || reg == 0x3696 || (reg >= 0x4d56 && reg <= 0x4da6) ||
++	        (reg >= 0x4f9a && reg <= 0x4fa1) || (reg >= 0x506a && reg <= 0x50e7) || (reg >= 0x564b && reg <= 0x569e));
++}
+ static bool hwCursorMayWrite(uint32_t reg) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	return gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+@@ -98,7 +109,7 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+@@ -226,6 +237,21 @@ uint64_t carveRead64(uint64_t off) {
+ 	return v;
+ }
+ 
++IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr) {
++	uint64_t base = carvePhysBase();
++	if (!ptr || !base || base == 0xFFFFFFull << 24 || !len || off + len > 0x80000000ULL)
++		return nullptr;
++	uint64_t first = off & ~0xFFFULL, size = ((off + len + 0xFFF) & ~0xFFFULL) - first;
++	auto md = IOMemoryDescriptor::withAddressRange(base + first, size, kIODirectionInOut, nullptr);
++	if (!md)
++		return nullptr;
++	auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, 0, size);
++	md->release();
++	if (map)
++		*ptr = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + (off - first));
++	return map;
++}
++
+ uint64_t vramRead64(uint64_t off) {
+ 	if (!findVram())
+ 		return ~0ULL;
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index e2190a2..e11c1a7 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -61,6 +61,9 @@ void mmioWrite(uint32_t reg, uint32_t value);
+ extern bool gGopFlipWrites;
+ extern bool gHwCursorWrites;  // patch 0071
+ extern bool gHdmiDdcWrites;   // patch 0074
++// Patch 0075 (-rmbhdmiout): while a requested HDMI step runs, the pipe-1 registers it programs (OTG1,
++// ODM1, VTG1, OPP1 pipe/FMT/DPG, DIG1, OTG1's DCCG pixel rate/DTO) and DMCUB_INBOX1_WPTR pass.
++extern bool gHdmiOutWrites;
+ bool displayHwCursorWanted();                              // 0071: -rmbhwcursor on the gopfb path
+ void displaySetConvertCursor(mach_vm_address_t fn);        // 0071: IOFramebuffer::convertCursorImage
+ void applyGcGolden();
+@@ -180,6 +183,10 @@ uint64_t vramRead64(uint64_t off);
+ extern bool gCarveRead;
+ uint64_t carvePhysBase();
+ uint64_t carveRead64(uint64_t off);
++// Patch 0075: uncached read/write kernel mapping of len bytes of the carve-out at VRAM offset off
++// (physical carvePhysBase() + off); *ptr = the byte at off. Release the map when done. nullptr if unavailable.
++class IOMemoryMap;
++IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr);
+ // 32-bit write to CPU-visible VRAM (BAR0 window only).
+ bool vramWrite32(uint64_t off, uint32_t value);
+ 
+-- 
+2.50.1 (Apple Git-155)
+
