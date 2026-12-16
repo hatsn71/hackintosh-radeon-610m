@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### DAL dry run, step 3: the panel's DPCD and EDID over AUX0 (2026-12-17)
+
+- Patch `0097` (kext label `0097`): with `rmb-dal=m`, AUX0 (the eDP's channel) is emulated for the DAL and served by the kext. Arbitration reads as granted while requested; on `AUX_SW_GO` the kext decodes the DAL's request (`AUX_SW_DATA`, Linux `dce_aux.c` layout) and runs only native reads (DPCD, <= 16 bytes), I2C reads of `0x50` (EDID) and I2C writes of at most one byte to `0x50`/`0x30` on AUX0 itself, with Linux's acquire/submit/status/reply/release sequence (not while the DMCUB holds the engine or `AUX_EN` is off). Native writes and other I2C addresses are answered here (ACK; I2C reads elsewhere: NACK) and logged, never sent. Pad/GPIO setup stays in the shadow, `AUX_CONTROL` is never written; `mmio.cpp` lets the four AUX0 registers through only during the kext's own transaction. `-rmbdalnoaux`: as `0096`. Kext staged in `~/Radeon610M-kexts/0097`, installed with `deploy-kext.sh`. Not yet run.
+
 ### DAL dry run, step 2: links, display detection, boot display (2026-12-16)
 
 - `establishBootDisplay` is not a mode set: it takes the EFI start-up mode from `AmdBootModeParser` (`getStartUpMode` copies `0x7c8` bytes from `+0x330` when `+0x328` bit 0 is set) and checks it against the links. The mode set is `AmdRadeonFramebuffer::setDisplayMode` -> `AmdDalHelper::setDisplayMode(AmdFbDisplayPath *, AmdFbGamma *)` (needs the DAL powered, a display path, a detected sink; afterwards `AmdRadeonController::notify(9)` sets up HDCP); `gopfb` routes the framebuffer side.
