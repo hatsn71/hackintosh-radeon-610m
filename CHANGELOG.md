@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: without the VBIOSSMC messages the firmware still hangs (2026-12-16)
+
+- First run of `0085` (`L` 133 s after boot, no VBIOSSMC messages, boot options `0xc0`): GPINT `GET_FW_VERSION` acked (`06001900`) and `QUERY_FEATURE_CAPS` consumed in 1 ms. Its reply came back unchanged, `ret_status` still 1 (Linux takes the reply only once the firmware has cleared it), so the firmware did not answer it. One more trace entry (code `16`) followed about 4 ms later. Five seconds later `TRANSMITTER_CONTROL INIT` was not consumed and GPINT was no longer acked: the firmware had hung on its own, so the mailbox collision was not the cause.
+- `fwDiag` at the hang: no fault address (undefined address, instruction fetch and data write all 0), `SEC_CNTL 2000`, `DMCUB_INTERRUPT_STATUS` 40 after `L`, then 70; `SCRATCH4` moving (`20e001d` -> `20f001f` -> `30f001f`); VBIOSSMC idle (response 1). `DMCUB_CNTL 900c6` while the firmware still answered, so that bit says nothing about a hang.
+- The firmware runs, but nothing shows it carrying out a command, and it stops answering within seconds to minutes. Linux brings up the rest of DC (DCCG, DIO, clock manager, HPD/outbox handling) around it. That is the next thing to compare.
+
 ### HDMI bring-up: L as Linux brings the firmware up, firmware diagnostics (2026-12-16)
 
 - Patch `0085` (kext label `0085`), against Linux `amdgpu_dm_dmub.c` (`dm_dmub_hw_init`) and `dmub_dcn31.c`:
