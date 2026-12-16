@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: REGION4 changes nothing, where this stands (2026-12-16)
+
+- First run of `0092` (inbox 1 at DMCUB `0x80000000` through REGION4, VRAM `+12 MB`): the firmware ran (GPINT answered) and consumed `QUERY_FEATURE_CAPS` in 1 ms, but again wrote one trace entry `0x16` (params 0) and no reply (slot `[0]` unchanged 5 s later). The cache-window explanation of `0091` does not hold either.
+- Where this stands. The PSP loads Linux's `dcn_3_1_6_dmcub.bin` at run time and it starts (`SCRATCH0 3`, version `06001900` over GPINT, PHY init traced). Its mailbox no longer sits in memory that HWLibs overwrites. Yet it acts on none of our inbox commands: each one is consumed, traced as `0x16`, and answered with nothing; 0091's pre-placed command even hung it. Something the Linux driver does around the firmware is still missing, and guessing it costs a reboot per try.
+- Suggested next step: boot a Linux live USB on this laptop once and read, with amdgpu running the same firmware, the DMCUB window/mailbox registers, `SCRATCH14`, and the trace buffer (`/sys/kernel/debug/dri/*/amdgpu_dm_dmub_tracebuffer`) for commands that work. That turns the guessing into a comparison.
+
 ### HDMI bring-up: the cache window is the problem, inbox moves to REGION4 (2026-12-16)
 
 - First run of `0091` (`QUERY_FEATURE_CAPS` in slot 0 before the release), six reloads out of six: the firmware consumed it at once (`rptr 0x40`), never wrote the reply, and stopped answering GPINT right after. In `0090`, commands written after the start read as empty (trace `0x16`) and the firmware lived. So the firmware sees inbox 1 as it was when it first read it and cannot write a reply back. Inbox 1 was in cache window CW4 (REGION3), whereas the trace, which reaches VRAM, goes through REGION5, a plain data region. The GOP keeps its own inbox 1 in REGION4.
