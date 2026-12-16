@@ -19,7 +19,7 @@
 #   hdmiout    -rmbhdmiout    0076  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|h|d|0 (census, DMUB ping,
 #                                   HDMI / DVI test pattern on pipe 1, off); includes hdmidiag's log
 #   daldry     -rmbdaldry     0095  Apple's Navi DAL powered up in a dry window on request: sudo nvram rmb-dal=p
-#                                   (nothing reaches the hardware; the log shows what the DAL would program)
+#                                   (0096: rmb-dal=m adds links, detection, boot display); reboot after it
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
 # in ~/Radeon610M-kexts), --efi DISK, --yes.

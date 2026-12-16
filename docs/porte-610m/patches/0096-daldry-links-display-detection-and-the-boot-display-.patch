@@ -1,0 +1,167 @@
+From e99d7d9f5220b320aeb1d0ffa822e76ea47f5e8e Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 23:52:59 +0700
+Subject: [PATCH] daldry: links, display detection and the boot display in the
+ dry window (0096)
+
+sudo nvram rmb-dal=m: after AmdDalHelper::powerUp, the dry run thread
+also calls, in Apple's order (AmdRadeonController::powerUp, Tahoe
+26.7.3), setupLinks (AmdLink::initializeLink per link),
+detectAllDisplays (AmdLink::detectLink + commitLinkStatus into
+[ctrl+0x5f38 + 0x440 * link]) and establishBootDisplay (the EFI
+start-up mode of AmdBootModeParser checked against the links). Cursors,
+HDCP, interrupts, message 6 and AGDC are left out (the boot has them or
+does not need them). No mode is set: AmdDalHelper::setDisplayMode needs a
+display path and a detected sink.
+
+In the window DP_AUXn_AUX_SW_STATUS reads return AUX_SW_DONE |
+AUX_SW_RX_TIMEOUT, so no AUX transaction reaches the panel and none sees
+stale data. Logged per step: return value, time and write range; after
+the run each link's status and whether AmdBootModeParser holds an EFI
+start-up mode ([+0x328] bit 0; its 0x7c8-byte display path at +0x330 is
+dumped when it does), the path a later mode set would need.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 67 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 62 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 94a1b2d..ddadb05 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -434,7 +434,7 @@ enum : uint32_t { KDal, KRaw };
+ volatile bool gOn;
+ bool gIriHook;          // _PP_IRI_Call routed (kern_start.cpp)
+ thread_t gThr;          // the dry run's thread
+-volatile uint32_t gIri, gIriOther;
++volatile uint32_t gIri, gIriOther, gAux;
+ // Only the dry run's own thread is in the window. The first run (2026-12-16 23:02) also caught Apple's IH
+ // handler on another thread: its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range) was
+ // shadowed instead of written, the IH ring stopped being drained, every fence timed out and WindowServer
+@@ -498,6 +498,12 @@ bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	}
+ 	if (hw == DalSmcResp)  // Navi SMU mailbox: no PMFW behind it; wrapRead answers "failed" as in every boot
+ 		return false;
++	if (hw >= Seg2 + 0x1f54 && hw < Seg2 + 0x1f54 + 6 * 0x1c && (hw - Seg2 - 0x1f54) % 0x1c == 0) {
++		v = 0x81;  // 0095 m: DP_AUXn_AUX_SW_STATUS = AUX_SW_DONE | AUX_SW_RX_TIMEOUT: no sink answers in the window
++		if (OSIncrementAtomic(&gAux) < 20)
++			LOG("daldry: +%u ms AUX%u transaction answered RX_TIMEOUT", ms(), (hw - Seg2 - 0x1f54) / 0x1c);
++		return true;
++	}
+ 	if (hw == DmcubInbox1Rptr && gHaveWptr) {
+ 		v = gWptr;  // the firmware "took" every command at once: no wait-for-idle timeouts
+ 		OSIncrementAtomic(&gHits);
+@@ -2014,10 +2020,14 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ //   sudo nvram rmb-dal=p   call AmdDalHelper::powerUp in the dry window, then print what it wrote
+ //   sudo nvram rmb-dal=P   the same even if PowerPlay has an IRI (the DAL's clock requests could then
+ //                          reach the SMU through HWLibs, which these hooks do not see)
++//   sudo nvram rmb-dal=m   the power-up, then AmdRadeonController::setupLinks, detectAllDisplays and
++//                          establishBootDisplay in the same window; AUX transactions are answered
++//                          RX_TIMEOUT (nothing reaches the panel); logs each link's status and the EFI
++//                          start-up mode, the display path a later mode set would need. No mode is set.
+ // A value already there at boot is ignored for that boot, so a panic in the DAL does not repeat.
+ namespace {
+ namespace daldry {
+-mach_vm_address_t gPowerUp;
++mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay;
+ bool gArmed, gDone;
+ int request() {
+ 	int v = -1;
+@@ -2092,6 +2102,10 @@ void run(int v) {
+ 		LOG("daldry: refused: the controller, the DAL helper or its powerUp is not where this kext expects them");
+ 		return;
+ 	}
++	if (v == 'm' && (!gSetupLinks || !gDetectAll || !gBootDisplay)) {
++		LOG("daldry: refused: setupLinks / detectAllDisplays / establishBootDisplay not all found");
++		return;
++	}
+ 	if (b(dal, 0x2cc) & 3) {
+ 		LOG("daldry: refused: the DAL is already powered up");
+ 		return;
+@@ -2117,29 +2131,66 @@ void run(int v) {
+ 	gThr = current_thread();
+ 	gOn = true;
+ 	auto r = reinterpret_cast<uint32_t (*)(uint64_t)>(gPowerUp)(dal);
++	uint32_t powerMs = ms();
++	if (v == 'm' && r == 0) {
++		// 0095 m: the rest of AmdRadeonController::powerUp up to the boot display, in Apple's order (minus
++		// cursors, HDCP, interrupts, message 6 and AGDC, which the boot already has or does not need):
++		// setupLinks (AmdLink::initializeLink each), detectAllDisplays (AmdLink::detectLink +
++		// commitLinkStatus into [ctrl+0x5f38 + 0x440 * link]), establishBootDisplay (the EFI start-up
++		// mode from AmdBootModeParser checked against the links). No mode is set.
++		auto step = [&](const char *name, mach_vm_address_t fn) {
++			uint32_t w0 = gRecN, t0 = ms();
++			LOG("daldry: step %s from w%u at +%u ms", name, w0, t0);
++			uint32_t rr = fn ? reinterpret_cast<uint32_t (*)(uint64_t)>(fn)(ctrl) : 0xdead;
++			LOG("daldry: step %s = %x after %u ms, writes w%u..w%u", name, rr, ms() - t0, w0, gRecN);
++			return rr;
++		};
++		step("setupLinks", gSetupLinks);
++		step("detectAllDisplays", gDetectAll);
++		step("establishBootDisplay", gBootDisplay);
++	}
+ 	gOn = false;
+ 	LOG("daldry: AmdDalHelper::powerUp = %x after %u ms; DAL state %x [+0x2a0] %x; %u writes (%u change a register, %u not "
+ 	    "kept), %u reads (%u from the shadow, %u PHY reads not done), %u VBIOS tables, %u DMUB commands, %u PowerPlay IRI calls "
+ 	    "answered (%u from other threads passed)%s",
+ 	    r, ms(), b(dal, 0x2cc), *reinterpret_cast<volatile uint32_t *>(dal + 0x2a0), gWrites, gChanges, gRecLost, gReads, gHits,
+ 	    gPhyReads, gTables, gCmds, gIri, gIriOther, gShFull ? ", SHADOW FULL" : "");
++	LOG("daldry: powerUp took %u ms; %u AUX transactions answered RX_TIMEOUT", powerMs, gAux);
++	if (v == 'm') {
++		// What the DAL and AmdLink concluded, and whether there is an EFI start-up mode to set later.
++		uint32_t links = b(ctrl, 0x120);
++		for (uint32_t i = 0; i < links && i < 8; i++) {
++			auto st = reinterpret_cast<const volatile uint32_t *>(ctrl + 0x5f38 + 0x440 * i);
++			LOG("daldry: link %u object %s, status %08x %08x %08x %08x %08x %08x %08x %08x", i, q(ctrl, 0x128 + 8 * i) ? "set" : "NULL",
++			    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
++		}
++		uint64_t bmp = q(ctrl, 0x7910);
++		bool valid = b(bmp, 0x328) & 1;
++		LOG("daldry: AmdBootModeParser %s: EFI start-up mode %s", bmp ? "found" : "NULL", valid ? "VALID" : "not there");
++		if (valid) {
++			auto m = reinterpret_cast<const volatile uint32_t *>(bmp + 0x330);
++			for (uint32_t k = 0; k < 0x7c8 / 4; k += 8)
++				LOG("daldry: start-up path +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, m[k], m[k + 1], m[k + 2], m[k + 3],
++				    m[k + 4], m[k + 5], m[k + 6], m[k + 7]);
++		}
++	}
+ 	diskLogSync(2000);
+ 	dump();
+ }
+ void watch(void *, wait_result_t) {
+ 	IOSleep(30000);  // after the desktop came up
+ 	int last = request();
+-	LOG("daldry: armed: sudo nvram rmb-dal=p runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) or rmb-dal=m (+ links, detection, boot display) runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600 && !gDone; t++) {
+ 		IOSleep(1000);
+ 		int v = request();
+ 		if (v == last)
+ 			continue;
+ 		last = v;
+-		if (v == 'p' || v == 'P')
++		if (v == 'p' || v == 'P' || v == 'm')
+ 			run(v);
+ 		else if (v >= 0)
+-			LOG("daldry: unknown request, nothing done (p or P)");
++			LOG("daldry: unknown request, nothing done (p, P or m)");
+ 	}
+ }
+ }  // namespace daldry
+@@ -2170,6 +2221,12 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 		return;
+ 	daldry::gPowerUp = patcher.solveSymbol(index, "__ZN27AMDRadeonX6000_AmdDalHelper7powerUpEv", address, size);
+ 	patcher.clearError();
++	daldry::gSetupLinks = patcher.solveSymbol(index, "__ZN34AMDRadeonX6000_AmdRadeonController10setupLinksEv", address, size);
++	patcher.clearError();
++	daldry::gDetectAll = patcher.solveSymbol(index, "__ZN34AMDRadeonX6000_AmdRadeonController17detectAllDisplaysEv", address, size);
++	patcher.clearError();
++	daldry::gBootDisplay = patcher.solveSymbol(index, "__ZN34AMDRadeonX6000_AmdRadeonController20establishBootDisplayEv", address, size);
++	patcher.clearError();
+ 	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
+ 	thread_t t;
+ 	if (kernel_thread_start(daldry::watch, nullptr, &t) == KERN_SUCCESS)
+-- 
+2.50.1 (Apple Git-155)
+
