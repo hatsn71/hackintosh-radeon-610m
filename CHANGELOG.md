@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the GOP's DMCUB firmware cannot be read by the CPU (2026-12-16)
+
+- First run of `0079`: CW0 (code, DMCUB `60000000-6002608f`) and CW1 (data, `61000000-610d9f6f`) point at physical `43ffb0000` / `43ffd6100`, the last ~320 KB of the carve-out (VRAM `+7ffb0000`), above the TMR this driver gives the PSP (`43f400000`, `0xa00000`) and above inbox 1 (`43fe00000`, readable). Every CW0 dword reads `ffffffff`, and no `DMUB` metadata block is found in CW0 or CW1: the region is closed to the CPU (likely protected by the PSP), so the running firmware cannot be compared with the Linux blob.
+- `DMCUB_SCRATCH0-15`: `2 6000940 0 0 d0018 0 4b0 1 0 0 1 0 80000000 0 0 0`. `SCRATCH14` (boot options) is 0, where Linux sets bits such as `0x680`. `SCRATCH1 = 06000940` has the format of a DMUB version (Linux's blob is `06001900`), which would make the GOP's firmware an older build, but that reading of `SCRATCH1` is not confirmed.
+- `0079` bug: the kext embeds the DMCUB blob without its 0x100-byte amdgpu header (it starts at the PSP header `$PS1`), so the header fields were read wrong and the CW0 comparison was skipped. The comparison could not have run anyway (CW0 unreadable); the Linux blob's metadata was still found (`fw_version 06001900`, `dal_fw 1`).
+- Next step proposed: let the PSP load the Linux `dcn_3_1_6_dmcub.bin` at stage 3 (today `firmware.cpp` skips firmware type 35 at stage 3 on purpose) and bring the DMCUB up as `dmub_srv` does, then send the VBIOS commands again.
+
 ### HDMI bring-up: the GOP lights the eDP without DMUB, which firmware runs? (2026-12-16)
 
 - First run of `0078` (start of boot, before any request): the GOP left 15 commands in inbox 1, all VBIOS (type 128) with sub types Linux does not define: 12 (no payload), 10 (`0x5000`, then `0x6000`/`0x6800`/`0x7000` three times), 14 (`0xff`, `900`), 6 (`0,1` then `0,0`), 16 (`0x4c00`, `0x5000`). No `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL` or `TRANSMITTER_CONTROL`. The VBIOS (`102-MENDOCINO-006`) has only 8 ATOM command tables, none of them for the DIG or the pixel clock. So the GOP programs the eDP's PHY itself, and the firmware it started takes Linux-format commands and ignores them (`0077`: consumed in 1 ms, no effect; `QUERY_FEATURE_CAPS` came back as sent).
