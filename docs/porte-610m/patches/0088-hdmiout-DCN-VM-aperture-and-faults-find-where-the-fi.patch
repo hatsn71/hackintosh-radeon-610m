@@ -1,0 +1,141 @@
+From 15b575e9738d29eb14074e58e14fe1c72eb09854 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 17:06:14 +0700
+Subject: [PATCH] hdmiout: DCN VM aperture and faults; find where the firmware
+ writes (0088)
+
+0087 on the V14 G4 AMN: with CW4-6 in the PSP staging buffer (VRAM
++0fc00000) the Linux firmware started and ran (GPINT answered, DMCUB_CNTL
+back to 1900c6, PWAIT, after 24 s), counted 16 then 17 trace entries,
+yet its trace buffer read all zero through the carve-out's physical
+address, at 13 ms and again at 24 s; QUERY_FEATURE_CAPS's reply never
+appeared. So it is not the VBIOS-reserved 2 MB: the firmware's writes
+land somewhere other than where the CPU looks (or not at all), and
+whatever it reads from the mailbox may not be our commands either,
+which would explain every VBIOS command "consumed in 1 ms" with no
+effect. The MMHUB is as at boot (FB f400-f47f, offset 3c0, no fault).
+
+DCN has its own aperture (DCN_VM_*), set by the GOP and never read here:
+- dcnVm after L, on f and on s: DCN_VM_FB_LOCATION_BASE/TOP/FB_OFFSET,
+  AGP_BOT/TOP/BASE, CONTEXT0_CNTL and page table range, DEFAULT_ADDR,
+  FAULT_CNTL/STATUS/ADDR, DCHUBBUB_ARB_HOSTVM_CNTL, SDPIF_CFG0, and the
+  MMHUB's FB offset next to it.
+- rmb-hdmi=s: search the whole 2 GB carve-out (4 MB at a time, cached
+  read-only mapping) for the firmware's start-up trace (an entry 0xed /
+  0x17 / 5 right after an entry with code 1, as 0084 read them) and log
+  where it is, against where this L put the trace buffer.
+
+Kext label 0088.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 51 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 98947cc..49c336c 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4214,6 +4214,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=v   which DMCUB firmware runs (CW0/CW1, metadata, vs the Linux blob), read only (0079; also at start)
+ //   sudo nvram rmb-hdmi=L   stop the GOP's DMCUB, have the PSP load Linux's, bring it up (0080; writes; then h)
+ //   sudo nvram rmb-hdmi=f   clock routing + DIG state, OTG1's measured pixel clock, GPINT firmware version (0083)
++//   sudo nvram rmb-hdmi=s   DCN VM aperture/faults + search VRAM for the firmware's trace entries (0088, read only)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -4378,6 +4379,53 @@ void fwDiag(const char *tag) {
+ 	    r(D + 0x1e6), r(D + 0x1e7), r(D + 0x1e8), r(D + 0x1e9), r(D + 0x1ea), r(D + 0x1eb), r(D + 0x1ec), r(D + 0x1ed), r(D + 0x1ee),
+ 	    r(D + 0x1ef), r(D + 0x1f0), r(D + 0x1f1), r(D + 0x1f2));
+ }
++// Patch 0088: DCN's own memory aperture and VM fault state (dcn_3_1_6_offset.h, DCN base 0x34C0): DCN_VM_FB_LOCATION_BASE/
++// TOP/FB_OFFSET (0x475-0x477), AGP_BOT/TOP/BASE (0x478-0x47a), CONTEXT0_CNTL and its page table start/end
++// (0x559/0x55d/0x55f), DEFAULT_ADDR (0x5c9/0x5ca), FAULT_CNTL/STATUS/ADDR (0x5cb-0x5ce), HOSTVM_CNTL (0x521),
++// SDPIF_CFG0 (0x46f); the MMHUB's FB offset next to it. Read only.
++void dcnVm(const char *tag) {
++	LOG("hdmiout: %s DCN VM: FB %x-%x offset %x; AGP %x-%x base %x; CTX0 %x pt %x-%x; default %x_%x; fault cntl %x status %x addr %x_%x;"
++	    " HOSTVM %x SDPIF_CFG0 %x; MMHUB FB offset %x", tag, r(D + 0x475), r(D + 0x476), r(D + 0x477), r(D + 0x478), r(D + 0x479), r(D + 0x47a),
++	    r(D + 0x559), r(D + 0x55d), r(D + 0x55f), r(D + 0x5c9), r(D + 0x5ca), r(D + 0x5cb), r(D + 0x5cc), r(D + 0x5cd), r(D + 0x5ce),
++	    r(D + 0x521), r(D + 0x46f), r(0x1260 + 0x16e7));
++}
++// Patch 0088 (rmb-hdmi=s): where do the firmware's writes land? 0087: its trace buffer stayed zero in VRAM (read through
++// the carve-out's physical address) while the firmware ran and counted 17 entries. Search the whole carve-out, 4 MB at
++// a time through a cached kernel mapping, for its start-up trace: an entry with code 0xed, param0 0x17, param1 5 (16-byte
++// aligned) right after an entry with code 1 (0084's first two entries). Read only.
++extern uint32_t Fw5;  // 0087, defined with dmubLoad below
++void traceSearch() {
++	uint64_t base = carvePhysBase();
++	if (!base) {
++		LOG("hdmiout: s: no carve-out base");
++		return;
++	}
++	uint32_t hits = 0;
++	uint64_t t0 = mach_absolute_time();
++	for (uint64_t off = 0; off < 0x80000000ULL && hits < 8; off += 0x400000) {
++		auto md = IOMemoryDescriptor::withAddressRange(base + off, 0x400000, kIODirectionIn, nullptr);
++		if (!md)
++			continue;
++		IOMemoryMap *m = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly, 0, 0x400000);
++		md->release();
++		if (!m)
++			continue;
++		auto p = reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress());
++		for (uint32_t i = 4; i < 0x400000 / 4; i += 4) {
++			if (p[i] != 0xed || p[i + 2] != 0x17 || p[i + 3] != 5 || p[i - 4] != 1)
++				continue;
++			LOG("hdmiout: s: firmware trace found at VRAM +%llx (phys %llx): %08x %08x %08x %08x | %08x %08x %08x %08x", off + i * 4 - 16,
++			    base + off + i * 4 - 16, p[i - 4], p[i - 3], p[i - 2], p[i - 1], p[i], p[i + 1], p[i + 2], p[i + 3]);
++			if (++hits >= 8)
++				break;
++		}
++		m->release();
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	LOG("hdmiout: s: %u hit(s) in the 2 GB carve-out (%llu ms); this L's trace buffer is VRAM +%x (+0x10 for the entries)", hits, ns / 1000000,
++	    Fw5);
++}
+ // OTG1's real pixel clock: frames over one second at the programmed totals.
+ void otgRate(const char *tag) {
+ 	uint32_t f0 = r(OtgFrames) & 0xFFFFFF;
+@@ -4790,6 +4838,7 @@ void dmubLoad() {
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
+ 		fwDiag("L");          // 0085
++		dcnVm("L");           // 0088
+ 		fwTrace("L");         // 0084: what the firmware logged while it started
+ 	} while (false);
+ 	gDmubLoadWrites = false;
+@@ -5167,6 +5216,7 @@ void poll() {
+ 		case 'g': census("on request"); gopRing("on request"); digCompare("on request"); break;  // 0078, read only
+ 		case 'v': fwVersion("on request"); break;  // 0079, read only
+ 		case 'L': dmubLoad(); break;              // 0080: Linux DMCUB firmware
++		case 's': dcnVm("s"); traceSearch(); break;  // 0088: where the firmware's writes land, read only
+ 		case 'f':  // 0083: clocks, OTG1 rate, fw version; 0084: + the firmware's trace buffer
+ 			clkLog("f");
+ 			otgRate("f");
+@@ -5175,6 +5225,7 @@ void poll() {
+ 				fwTrace("f");
+ 			}
+ 			fwDiag("f");  // 0085
++			dcnVm("f");   // 0088
+ 			break;
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 72f2926..d59043c 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0087, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0088, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
