@@ -1,0 +1,276 @@
+From 4f2a517913afe20fbf21eafd12e34a25ffe0d45c Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:16:36 +0700
+Subject: [PATCH] daldry: AmdDalHelper::setDisplayMode in the dry window (0098)
+
+sudo nvram rmb-dal=s: everything rmb-dal=m does, then a mode set. There
+is no EFI start-up mode and gopfb serves the framebuffer side, so the
+display path is built the way Apple's code builds it (Tahoe 26.7.3):
+AmdTimingUtilities::initializeDisplayPath(fb 0) into a 0x800-byte
+buffer, one display bound to link 0 as
+AmdRadeonFramebuffer::initializeFixedDisplayBinding does (+0xd0 = 1,
++0xec = link 0, +0x719 = AmdLink::isConnected), then
+AmdRadeonFramebuffer::updateDisplayPathTiming with the EDID's preferred
+timing. The EDID is the one the DAL just read through AUX0 (0097 keeps
+it: offsets from its 1-byte I2C writes to 0x50, data from its reads).
+AmdDetailedTimingInformation is IOKit's IODetailedTimingInformationV2
+(AmdLogger::logTiming reads clock +0x28, h +0x40-0x4c, v +0x50-0x5c,
+sync polarity +0x70 / +0x78, encoding / bpc / colorimetry / range
++0x88-0x8e; checked with static_assert): RGB 4:4:4, 8 bpc, native RGB,
+SDR, one link, digital. Gamma: a zeroed buffer. Then
+AmdDalHelper::setDisplayMode(path, gamma).
+
+AmdRadeonController::notify (setDisplayMode sends 8 before and 9 after:
+framebuffer events 'updi' / 'dpti', pipe interrupts, HDCP setup) is now
+routed with -rmbdaldry: for the dry thread it is logged and answered 0,
+for everyone else it runs as before.
+
+Logged: the timing, the path's first 0x120 bytes, setDisplayMode's
+result, time, write range and DMUB commands (with everything 0095-0097
+already log: writes, VBIOS tables, DMUB commands, AUX0 traffic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 146 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 138 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 3ce72d6..8b0fc92 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -502,6 +502,8 @@ constexpr uint32_t Aux0 = Seg2 + 0x1f50, AuxSwCtl = Aux0 + 1, AuxArb = Aux0 + 2,
+ bool gAuxWrites;  // the kext's own AUX0 transaction is running (mmio.cpp lets these four registers through)
+ uint8_t gAuxTx[32], gAuxRx[32];
+ uint32_t gAuxPtr, gAuxRptr, gAuxStatus, gAuxN, gAuxReal;
++uint8_t gEdid[256];  // 0098
++uint32_t gEdidOff;
+ uint32_t auxHw(uint32_t txLen, uint32_t &rxLen) {
+ 	rxLen = 0;
+ 	if (!(mmioRead(Aux0) & 1))
+@@ -556,6 +558,12 @@ void auxGo(uint32_t ctl) {
+ 	if (real) {
+ 		gAuxStatus = auxHw(txLen, rxLen);
+ 		gAuxReal++;
++		// 0098: keep the EDID the DAL reads (offset from its 1-byte I2C writes to 0x50), for rmb-dal=s
++		if (!native && addr == 0x50 && !rd && payload == 1 && (gAuxStatus & 1) && !(gAuxStatus & 0x80))
++			gEdidOff = gAuxTx[4];
++		else if (!native && addr == 0x50 && rd && rxLen > 1 && gAuxRx[0] == 0 && (gAuxStatus & 1) && !(gAuxStatus & 0x80))
++			for (uint32_t i = 1; i < rxLen && gEdidOff < sizeof(gEdid); i++)
++				gEdid[gEdidOff++] = gAuxRx[i];
+ 	} else {
+ 		gAuxRx[0] = !native && rd ? 0x40 : 0x00;  // I2C NACK for reads of other I2C addresses, else ACK
+ 		rxLen = 1;
+@@ -2166,10 +2174,12 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ //                          0097: with m, AUX0 (eDP) is served by the kext: DPCD reads and the EDID
+ //                          (I2C 0x50, offset/segment writes) go to the panel, every other AUX request
+ //                          is answered here and logged (-rmbdalnoaux: all answered RX_TIMEOUT as 0096).
++//   sudo nvram rmb-dal=s   0098: m, then AmdDalHelper::setDisplayMode on a display path built from the
++//                          EDID's preferred timing (link 0); AmdRadeonController::notify is not run.
+ // A value already there at boot is ignored for that boot, so a panic in the DAL does not repeat.
+ namespace {
+ namespace daldry {
+-mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay;
++mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify;
+ bool gArmed, gDone;
+ int request() {
+ 	int v = -1;
+@@ -2226,6 +2236,105 @@ void dump() {
+ 	LOG("daldry: done");
+ 	diskLogSync(2000);
+ }
++// 0098 (rmb-dal=s): AmdDalHelper::setDisplayMode on a display path built here, in the window. There is
++// no EFI start-up mode and gopfb serves the framebuffer side, so the path is made the way Apple's own
++// code makes it: AmdTimingUtilities::initializeDisplayPath(fb 0), one display bound to link 0 as
++// AmdRadeonFramebuffer::initializeFixedDisplayBinding does (+0xd0 count 1, +0xec link 0, +0x719 =
++// AmdLink::isConnected), then AmdRadeonFramebuffer::updateDisplayPathTiming with the EDID's preferred
++// timing (the EDID the DAL just read through AUX0) as an AmdDetailedTimingInformation, which is
++// IOKit's IODetailedTimingInformationV2 (AmdLogger::logTiming: clock +0x28, h +0x40-0x4c, v +0x50-0x5c,
++// sync polarity +0x70/+0x78, encoding/bpc/colorimetry/range +0x88-0x8e). Gamma: a zeroed buffer.
++// AmdRadeonController::notify (setDisplayMode sends 8 before and 9 after: framebuffer events 'updi' /
++// 'dpti', pipe interrupts, HDCP) is answered 0 for the dry thread and only logged.
++static_assert(offsetof(IODetailedTimingInformationV2, pixelClock) == 0x28 && offsetof(IODetailedTimingInformationV2, horizontalActive) == 0x40 &&
++                  offsetof(IODetailedTimingInformationV2, verticalActive) == 0x50 && offsetof(IODetailedTimingInformationV2, horizontalSyncConfig) == 0x70 &&
++                  offsetof(IODetailedTimingInformationV2, numLinks) == 0x80 && offsetof(IODetailedTimingInformationV2, pixelEncoding) == 0x88,
++              "AmdDetailedTimingInformation layout");
++constexpr uint32_t PathBytes = 0x7c8;
++uint64_t wrapNotify(uint64_t ctrl, uint64_t ev, uint64_t data, uint64_t d, uint64_t e, uint64_t f) {
++	if (mine()) {
++		auto p = reinterpret_cast<const volatile uint32_t *>(data);
++		LOG("daldry: +%u ms AmdRadeonController::notify(%llu) not run: %x %x %x %x %x", ms(), ev, p ? p[0] : 0, p ? p[1] : 0,
++		    p ? p[2] : 0, p ? p[3] : 0, p ? p[4] : 0);
++		return 0;
++	}
++	return reinterpret_cast<Fn6>(gOrgNotify)(ctrl, ev, data, d, e, f);
++}
++bool edidTimingV2(IODetailedTimingInformationV2 &t) {
++	static const uint8_t hdr[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
++	if (gEdidOff < 128 || memcmp(gEdid, hdr, 8))
++		return false;
++	uint8_t sum = 0;
++	for (int i = 0; i < 128; i++)
++		sum = static_cast<uint8_t>(sum + gEdid[i]);
++	const uint8_t *d = gEdid + 54;  // first detailed timing = preferred
++	uint32_t clk = d[0] | d[1] << 8;
++	if (sum || !clk)
++		return false;
++	bzero(&t, sizeof(t));
++	t.signalConfig = kIODigitalSignal;
++	t.pixelClock = t.minPixelClock = t.maxPixelClock = static_cast<uint64_t>(clk) * 10000;
++	t.horizontalActive = d[2] | (d[4] >> 4) << 8;
++	t.horizontalBlanking = d[3] | (d[4] & 15) << 8;
++	t.verticalActive = d[5] | (d[7] >> 4) << 8;
++	t.verticalBlanking = d[6] | (d[7] & 15) << 8;
++	t.horizontalSyncOffset = d[8] | ((d[11] >> 6) & 3) << 8;
++	t.horizontalSyncPulseWidth = d[9] | ((d[11] >> 4) & 3) << 8;
++	t.verticalSyncOffset = (d[10] >> 4) | ((d[11] >> 2) & 3) << 4;
++	t.verticalSyncPulseWidth = (d[10] & 15) | (d[11] & 3) << 4;
++	if ((d[17] & 0x18) == 0x18) {  // digital separate sync: bit 2 h+, bit 1 v+
++		t.horizontalSyncConfig = (d[17] & 2) ? kIOSyncPositivePolarity : 0;
++		t.verticalSyncConfig = (d[17] & 4) ? kIOSyncPositivePolarity : 0;
++	}
++	t.numLinks = 1;
++	t.pixelEncoding = kIOPixelEncodingRGB444;
++	t.bitsPerColorComponent = kIOBitsPerColorComponent8;
++	t.colorimetry = kIOColorimetryNativeRGB;
++	t.dynamicRange = kIODynamicRangeSDR;
++	return true;
++}
++void modeSet(uint64_t ctrl, uint64_t dal) {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	IODetailedTimingInformationV2 t;
++	if (!edidTimingV2(t)) {
++		LOG("daldry: step setDisplayMode skipped: no valid EDID from the panel (%u bytes)", gEdidOff);
++		return;
++	}
++	LOG("daldry: timing from the EDID: %ux%u, %llu Hz, h blank %u sync %u+%u %c, v blank %u sync %u+%u %c", t.horizontalActive,
++	    t.verticalActive, t.pixelClock, t.horizontalBlanking, t.horizontalSyncOffset, t.horizontalSyncPulseWidth,
++	    t.horizontalSyncConfig ? '+' : '-', t.verticalBlanking, t.verticalSyncOffset, t.verticalSyncPulseWidth,
++	    t.verticalSyncConfig ? '+' : '-');
++	uint64_t link0 = q(ctrl, 0x128), fb0 = q(ctrl, 0xc0);
++	auto path = static_cast<uint8_t *>(IOMalloc(0x800));
++	auto gamma = static_cast<uint8_t *>(IOMalloc(0x4000));
++	if (!path || !gamma || !link0) {
++		LOG("daldry: step setDisplayMode skipped: %s", link0 ? "out of memory" : "no link 0");
++		if (path)
++			IOFree(path, 0x800);
++		if (gamma)
++			IOFree(gamma, 0x4000);
++		return;
++	}
++	bzero(path, 0x800);
++	bzero(gamma, 0x4000);
++	reinterpret_cast<void (*)(uint64_t, uint8_t *)>(gInitPath)(0, path);
++	bool conn = reinterpret_cast<bool (*)(uint64_t)>(q(q(link0, 0), 0x188))(link0);  // AmdLink::isConnected
++	*reinterpret_cast<uint32_t *>(path + 0xd0) = 1;
++	*reinterpret_cast<uint32_t *>(path + 0xec) = 0;
++	path[0x719] = conn;
++	uint32_t ru = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, const void *, const void *)>(gUpdateTiming)(fb0, path, &t, nullptr);
++	LOG("daldry: display path: fb 0, 1 display on link 0 (connected %u), updateDisplayPathTiming = %x", conn, ru);
++	auto pw = reinterpret_cast<const uint32_t *>(path);
++	for (uint32_t k = 0; k < 0x120 / 4; k += 8)
++		LOG("daldry: path +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, pw[k], pw[k + 1], pw[k + 2], pw[k + 3], pw[k + 4],
++		    pw[k + 5], pw[k + 6], pw[k + 7]);
++	uint32_t w0 = gRecN, c0 = gCmds, t0 = ms();
++	LOG("daldry: step setDisplayMode from w%u at +%u ms", w0, t0);
++	uint32_t rs = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gSetMode)(dal, path, gamma);
++	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
++	IOFree(gamma, 0x4000);
++	IOFree(path, 0x800);
++}
+ void run(int v) {
+ 	gDone = true;
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+@@ -2244,10 +2353,14 @@ void run(int v) {
+ 		LOG("daldry: refused: the controller, the DAL helper or its powerUp is not where this kext expects them");
+ 		return;
+ 	}
+-	if (v == 'm' && (!gSetupLinks || !gDetectAll || !gBootDisplay)) {
++	if ((v == 'm' || v == 's') && (!gSetupLinks || !gDetectAll || !gBootDisplay)) {
+ 		LOG("daldry: refused: setupLinks / detectAllDisplays / establishBootDisplay not all found");
+ 		return;
+ 	}
++	if (v == 's' && (!gInitPath || !gUpdateTiming || !gSetMode || !gOrgNotify)) {
++		LOG("daldry: refused: initializeDisplayPath / updateDisplayPathTiming / AmdDalHelper::setDisplayMode / notify route missing");
++		return;
++	}
+ 	if (b(dal, 0x2cc) & 3) {
+ 		LOG("daldry: refused: the DAL is already powered up");
+ 		return;
+@@ -2271,11 +2384,11 @@ void run(int v) {
+ 	diskLogSync(2000);
+ 	gT0 = mach_absolute_time();
+ 	gThr = current_thread();
+-	gAuxEmu = v == 'm' && !checkKernelArgument("-rmbdalnoaux");  // 0097
++	gAuxEmu = (v == 'm' || v == 's') && !checkKernelArgument("-rmbdalnoaux");  // 0097
+ 	gOn = true;
+ 	auto r = reinterpret_cast<uint32_t (*)(uint64_t)>(gPowerUp)(dal);
+ 	uint32_t powerMs = ms();
+-	if (v == 'm' && r == 0) {
++	if ((v == 'm' || v == 's') && r == 0) {
+ 		// 0095 m: the rest of AmdRadeonController::powerUp up to the boot display, in Apple's order (minus
+ 		// cursors, HDCP, interrupts, message 6 and AGDC, which the boot already has or does not need):
+ 		// setupLinks (AmdLink::initializeLink each), detectAllDisplays (AmdLink::detectLink +
+@@ -2292,6 +2405,8 @@ void run(int v) {
+ 		step("detectAllDisplays", gDetectAll);
+ 		step("establishBootDisplay", gBootDisplay);
+ 	}
++	if (v == 's' && r == 0)
++		modeSet(ctrl, dal);
+ 	gOn = false;
+ 	LOG("daldry: AmdDalHelper::powerUp = %x after %u ms; DAL state %x [+0x2a0] %x; %u writes (%u change a register, %u not "
+ 	    "kept), %u reads (%u from the shadow, %u PHY reads not done), %u VBIOS tables, %u DMUB commands, %u PowerPlay IRI calls "
+@@ -2300,7 +2415,7 @@ void run(int v) {
+ 	    gPhyReads, gTables, gCmds, gIri, gIriOther, gShFull ? ", SHADOW FULL" : "");
+ 	LOG("daldry: powerUp took %u ms; %u AUX transactions answered RX_TIMEOUT; AUX0 %s: %u requests, %u sent to the panel", powerMs,
+ 	    gAux, gAuxEmu ? "served by the kext" : "not emulated", gAuxN, gAuxReal);
+-	if (v == 'm') {
++	if (v == 'm' || v == 's') {
+ 		// What the DAL and AmdLink concluded, and whether there is an EFI start-up mode to set later.
+ 		uint32_t links = b(ctrl, 0x120);
+ 		for (uint32_t i = 0; i < links && i < 8; i++) {
+@@ -2324,17 +2439,17 @@ void run(int v) {
+ void watch(void *, wait_result_t) {
+ 	IOSleep(30000);  // after the desktop came up
+ 	int last = request();
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) or rmb-dal=m (+ links, detection, boot display) runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) or rmb-dal=s (+ mode set) runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600 && !gDone; t++) {
+ 		IOSleep(1000);
+ 		int v = request();
+ 		if (v == last)
+ 			continue;
+ 		last = v;
+-		if (v == 'p' || v == 'P' || v == 'm')
++		if (v == 'p' || v == 'P' || v == 'm' || v == 's')
+ 			run(v);
+ 		else if (v >= 0)
+-			LOG("daldry: unknown request, nothing done (p, P or m)");
++			LOG("daldry: unknown request, nothing done (p, P, m or s)");
+ 	}
+ }
+ }  // namespace daldry
+@@ -2377,6 +2492,21 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gBootDisplay = patcher.solveSymbol(index, "__ZN34AMDRadeonX6000_AmdRadeonController20establishBootDisplayEv", address, size);
+ 	patcher.clearError();
++	daldry::gInitPath = patcher.solveSymbol(index, "__ZN18AmdTimingUtilities21initializeDisplayPathEhP16AmdFbDisplayPath", address, size);
++	patcher.clearError();
++	daldry::gUpdateTiming = patcher.solveSymbol(index,
++	    "__ZNK35AMDRadeonX6000_AmdRadeonFramebuffer23updateDisplayPathTimingEP16AmdFbDisplayPathPK28AmdDetailedTimingInformationPK24IODisplayModeInformation",
++	    address, size);
++	patcher.clearError();
++	daldry::gSetMode = patcher.solveSymbol(index, "__ZN27AMDRadeonX6000_AmdDalHelper14setDisplayModeEP16AmdFbDisplayPathP10AmdFbGamma", address, size);
++	patcher.clearError();
++	KernelPatcher::RouteRequest nreq {"__ZN34AMDRadeonX6000_AmdRadeonController6notifyE19_AmdControllerEventPv", daldry::wrapNotify, daldry::gOrgNotify};
++	if (!patcher.routeMultiple(index, &nreq, 1, address, size))
++		daldry::gOrgNotify = 0;
++	patcher.clearError();
++	LOG("daldry: mode set (rmb-dal=s): initializeDisplayPath %s, updateDisplayPathTiming %s, setDisplayMode %s, notify %s",
++	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
++	    daldry::gOrgNotify ? "routed" : "NOT routed");
+ 	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
+ 	thread_t t;
+ 	if (kernel_thread_start(daldry::watch, nullptr, &t) == KERN_SUCCESS)
+-- 
+2.50.1 (Apple Git-155)
+
