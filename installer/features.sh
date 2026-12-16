@@ -21,7 +21,8 @@
 #   daldry     -rmbdaldry     0095  Apple's Navi DAL powered up in a dry window on request: sudo nvram rmb-dal=p
 #                                   (0096: rmb-dal=m adds links, detection, boot display; 0097: m reads the
 #                                   panel's DPCD/EDID over AUX0, writes never sent; 0098: rmb-dal=s adds
-#                                   AmdDalHelper::setDisplayMode on the EDID timing); reboot after it
+#                                   AmdDalHelper::setDisplayMode on the EDID timing; 0101: rmb-dal=f adds the
+#                                   plane and the flip path); reboot after it
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
 # in ~/Radeon610M-kexts), --efi DISK, --yes.
@@ -55,13 +56,13 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,27p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,28p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
