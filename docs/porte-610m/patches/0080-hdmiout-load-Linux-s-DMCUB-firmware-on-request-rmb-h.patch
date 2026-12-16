@@ -1,4 +1,4 @@
-From 5c213a6f4219ea715e45da3b1844890330da0e0c Mon Sep 17 00:00:00 2001
+From 84cae2f196bddabfee85fb5ceadb3ba17ec5a025 Mon Sep 17 00:00:00 2001
 From: hatsn71 <mhats721@gmail.com>
 Date: Wed, 16 Dec 2026 12:55:52 +0700
 Subject: [PATCH] hdmiout: load Linux's DMCUB firmware on request, rmb-hdmi=L
@@ -52,7 +52,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 233 insertions(+), 4 deletions(-)
 
 diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
-index 25384ac..51c7f84 100644
+index 25384ac..21ef236 100644
 --- a/src/RembrandtGfx/display.cpp
 +++ b/src/RembrandtGfx/display.cpp
 @@ -4212,6 +4212,7 @@ void edidLog(const char *why) {
@@ -125,9 +125,9 @@ index 25384ac..51c7f84 100644
 +	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
 +	const uint8_t *img = fw_apu_dmcub;
 +	uint32_t isz = FW_SIZE(dmcub);
-+	if (!fbBase || isz < 0x200 || memcmp(img, "$PS1", 4)) {
-+		LOG("hdmiout: L refused: FB base %llx, embedded DMCUB %x bytes starting %02x%02x%02x%02x (want $PS1)", fbBase, isz, img[0], img[1],
-+		    img[2], img[3]);
++	if (!fbBase || isz < 0x200 || memcmp(img + 0x10, "$PS1", 4)) {  // AMD's PSP header: 16-byte id, then "$PS1" at +0x10
++		LOG("hdmiout: L refused: FB base %llx, embedded DMCUB %x bytes, +0x10 = %02x%02x%02x%02x (want $PS1)", fbBase, isz, img[0x10],
++		    img[0x11], img[0x12], img[0x13]);
 +		return;
 +	}
 +	// 3a: the VBIOS image in CW3's memory (the GOP's copy), before anything is stopped
