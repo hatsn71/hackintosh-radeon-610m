@@ -1,0 +1,194 @@
+From 4b51f70a091bd14077e5456de34d89acc0ad60bb Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:26:04 +0700
+Subject: [PATCH] hdmiout: which DMCUB firmware the GOP loaded (0079)
+
+0078 on the V14 G4 AMN: the GOP's 15 inbox-1 commands are all VBIOS
+(type 128) sub types Linux does not define: 12 (no payload), 10 (0x5000,
+then 0x6000/0x6800/0x7000 three times), 14 (0xff, 900), 6 (0,1 / 0,0),
+16 (0x4c00, 0x5000). None is SET_PIXEL_CLOCK, DIGX_ENCODER_CONTROL or
+TRANSMITTER_CONTROL, and the VBIOS (102-MENDOCINO-006) has only 8 ATOM
+command tables, none of them for the DIG or the pixel clock: the GOP
+lights the eDP's PHY itself. The firmware it started takes Linux-format
+commands and ignores them (0077: consumed in 1 ms, no effect;
+QUERY_FEATURE_CAPS came back unchanged).
+DIG0 (eDP) against DIG1: FE 1000000 (OTG0, SYMCLK_FE_ON) / 0, BE 100 /
+10000, BE_EN 101 / 100, FIFO 22098000 / 0, CLOCK_PATTERN 1f / 63.
+LINKA and PHYASYMCLK read 0 with the eDP lit, so those addresses say
+nothing on this ASIC (PHYBSYMCLK 0 was no sign of PHY B being off).
+
+Read only, at start and on rmb-hdmi=v: CW0 (code) and CW1 (data) of the
+running DMCUB, mapped as MC or, as the GOP set them, physical carve-out
+addresses (clipped to the carve-out); the 'DMUB' metadata block in each
+(fw_region_size, trace_buffer_size, fw_version, dal_fw); how many CW0
+dwords equal the inst_const of the Linux dcn_3_1_6_dmcub.bin the kext
+embeds (ucode_version 06001900, code 0x34710 bytes; CW0 is 0x26090);
+DMCUB_CNTL/CNTL2 and SCRATCH0-15.
+
+Kext label 0079.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 99 ++++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 99 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index d5574d2..25384ac 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -9,6 +9,7 @@
+ #include "rmb.hpp"
+ #include "dcnremap.hpp"
+ #include "phyvalid.hpp"
++#include "fw.hpp"  // patch 0079: the embedded Linux DMCUB (fw_apu_dmcub), read only
+ #include <string.h>
+ #include <stdarg.h>
+ #include <IOKit/IOLib.h>
+@@ -4210,6 +4211,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=c   census only (DMUB mailbox, pipe 1, DIG1), read only
+ //   sudo nvram rmb-hdmi=p   census + two DMUB queries (QUERY_FEATURE_CAPS, VBIOS QUERY_DP_ALT phy 2)
+ //   sudo nvram rmb-hdmi=g   census + the GOP's own inbox-1 commands + DIG0/DIG1 dump, read only (0078; also at start)
++//   sudo nvram rmb-hdmi=v   which DMCUB firmware runs (CW0/CW1, metadata, vs the Linux blob), read only (0079; also at start)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -4440,6 +4442,99 @@ void digCompare(const char *when) {
+ 	    r(LinkB), r(PhyBSymclk - 1), r(PhyBSymclk), r(Rate0), r(Rate1));
+ }
+ 
++// Patch 0079: which DMCUB firmware runs. 0078: the GOP's own inbox-1 commands are all VBIOS sub types Linux
++// does not have (6, 10, 12, 14, 16) and none of SET_PIXEL_CLOCK / DIGX_ENCODER_CONTROL / TRANSMITTER_CONTROL;
++// ours were taken in 1 ms and did nothing. Read the firmware the GOP loaded through cache windows CW0
++// (code) and CW1 (data): their size, the metadata block dmub_srv looks for (magic 'DMUB' 0x444D5542:
++// fw_region_size, trace_buffer_size, fw_version, dal_fw) and how much of CW0 equals the inst_const of the
++// Linux dcn_3_1_6_dmcub.bin this kext embeds (ucode_version 0x06001900). Plus DMCUB_SCRATCH0-15. Read only.
++constexpr uint32_t DmubMetaMagic = 0x444D5542;
++struct CwMap {
++	IOMemoryMap *map;
++	volatile uint8_t *p;
++	uint32_t size, len;  // window size, bytes mapped (clipped to the carve-out)
++};
++// CW n's OFFSET is an MC address (>= FB base) or, as the GOP set CW0/CW1, a physical one inside the carve-out.
++bool cwMap(uint32_t n, CwMap &m) {
++	m = {};
++	uint32_t b = 0x60000000u | (r(CwBase + n) & 0x1FFFFFFF), top = r(CwTop + n), t = 0x60000000u | (top & 0x1FFFFFFF);
++	uint64_t off = (uint64_t)(r(CwOff + 2 * n + 1) & 0xFFFF) << 32 | (r(CwOff + 2 * n) & 0xFFFFFF00);
++	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24, carve = carvePhysBase(), vo;
++	const char *how;
++	if (!(top >> 31) || t < b) {
++		LOG("hdmiout: fw CW%u off (base %x top %x)", n, b, t);
++		return false;
++	}
++	m.size = t - b + 1;
++	if (off >= fbBase && off - fbBase < 0x80000000ULL)
++		vo = off - fbBase, how = "MC";
++	else if (carve && off >= carve && off - carve < 0x80000000ULL)
++		vo = off - carve, how = "physical";
++	else {
++		LOG("hdmiout: fw CW%u offset %llx is neither MC (FB base %llx) nor in the carve-out (phys %llx)", n, off, fbBase, carve);
++		return false;
++	}
++	m.len = (uint32_t)(vo + m.size > 0x80000000ULL ? 0x80000000ULL - vo : m.size);
++	m.map = carveMapRw(vo, m.len, &m.p);
++	LOG("hdmiout: fw CW%u DMCUB %x-%x size %x, offset %llx (%s) = VRAM +%llx; %x bytes inside the carve-out: %s", n, b, t, m.size, off,
++	    how, vo, m.len, m.map ? "mapped" : "NOT mapped");
++	return m.map != nullptr;
++}
++uint32_t rd32(const volatile uint8_t *p, uint32_t o) { return *reinterpret_cast<const volatile uint32_t *>(p + o); }
++void metaScan(const char *what, const volatile uint8_t *p, uint32_t len) {
++	uint32_t hits = 0;
++	for (uint32_t o = 0; o + 64 <= len; o += 4) {
++		if (rd32(p, o) != DmubMetaMagic)
++			continue;
++		if (hits++ < 4)
++			LOG("hdmiout: fw %s meta at +%x: fw_region_size %x trace_buffer_size %x fw_version %08x dal_fw %u; %08x %08x %08x %08x %08x %08x",
++			    what, o, rd32(p, o + 4), rd32(p, o + 8), rd32(p, o + 12), rd32(p, o + 16) & 0xFF, rd32(p, o + 20), rd32(p, o + 24),
++			    rd32(p, o + 28), rd32(p, o + 32), rd32(p, o + 36), rd32(p, o + 40));
++	}
++	LOG("hdmiout: fw %s: %u 'DMUB' metadata block(s) in %x bytes", what, hits, len);
++}
++void fwVersion(const char *when) {
++	const uint8_t *f = fw_apu_dmcub;
++	uint32_t fs = FW_SIZE(dmcub);
++	auto h = [f](uint32_t o) { return *reinterpret_cast<const uint32_t *>(f + o); };
++	uint32_t lver = 0, loff = 0, linst = 0, lbss = 0;
++	if (fs >= 0x28) {
++		lver = h(0x10), loff = h(0x18), linst = h(0x20), lbss = h(0x24);
++		LOG("hdmiout: fw %s: Linux dcn_3_1_6_dmcub.bin %x bytes, ucode_version %08x, inst_const %x (code %x without PSP header/footer), bss %x",
++		    when, fs, lver, linst, linst > 0x200 ? linst - 0x200 : 0, lbss);
++		metaScan("Linux blob", f, fs);
++	}
++	LOG("hdmiout: fw %s: DMCUB CNTL %x CNTL2 %x; SCRATCH0-15 %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", when, r(DmcubCntl), r(D + 0x200),
++	    r(D + 0x1e3), r(D + 0x1e4), r(D + 0x1e5), r(D + 0x1e6), r(D + 0x1e7), r(D + 0x1e8), r(D + 0x1e9), r(D + 0x1ea), r(D + 0x1eb),
++	    r(D + 0x1ec), r(D + 0x1ed), r(D + 0x1ee), r(D + 0x1ef), r(D + 0x1f0), r(D + 0x1f1), r(D + 0x1f2));
++	CwMap c0, c1;
++	if (cwMap(0, c0)) {
++		LOG("hdmiout: fw CW0 first words %08x %08x %08x %08x %08x %08x %08x %08x", rd32(c0.p, 0), rd32(c0.p, 4), rd32(c0.p, 8), rd32(c0.p, 12),
++		    rd32(c0.p, 16), rd32(c0.p, 20), rd32(c0.p, 24), rd32(c0.p, 28));
++		metaScan("CW0 (running)", c0.p, c0.len);
++		if (fs >= 0x28 && linst > 0x200 && loff + 0x100 + (linst - 0x200) <= fs) {
++			const uint8_t *li = f + loff + 0x100;
++			uint32_t n = c0.len < linst - 0x200 ? c0.len : linst - 0x200, same = 0, first = ~0u;
++			for (uint32_t o = 0; o + 4 <= n; o += 4) {
++				if (rd32(c0.p, o) == *reinterpret_cast<const uint32_t *>(li + o))
++					same++;
++				else if (first == ~0u)
++					first = o;
++			}
++			LOG("hdmiout: fw CW0 vs Linux inst_const: %u of %u dwords equal over %x bytes (CW0 %x, Linux %x); first difference at %x;"
++			    " Linux first words %08x %08x %08x %08x",
++			    same, n / 4, n, c0.size, linst - 0x200, first, *reinterpret_cast<const uint32_t *>(li),
++			    *reinterpret_cast<const uint32_t *>(li + 4), *reinterpret_cast<const uint32_t *>(li + 8),
++			    *reinterpret_cast<const uint32_t *>(li + 12));
++		}
++		OSSafeReleaseNULL(c0.map);
++	}
++	if (cwMap(1, c1)) {
++		metaScan("CW1 (running)", c1.p, c1.len);
++		OSSafeReleaseNULL(c1.map);
++	}
++}
++
+ void ping() {
+ 	Ring rg;
+ 	if (!ringMap(rg, true))
+@@ -4685,12 +4780,13 @@ void poll() {
+ 	int v = request();
+ 	if (gLast == -2) {
+ 		gLast = v;
+-		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, h HDMI, d DVI, 0 off)%s",
++		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, v DMCUB firmware, h HDMI, d DVI, 0 off)%s",
+ 		    v >= 0 ? "; rmb-hdmi present at boot: ignored" : "");
+ 		census("at start");
+ 		gGopWptr = r(Inbox1Wptr);  // 0078: before any command of ours, slots [0, WPTR) are the GOP's
+ 		gopRing("at start");
+ 		digCompare("at start");
++		fwVersion("at start");  // 0079
+ 		return;
+ 	}
+ 	if (v == gLast)
+@@ -4703,6 +4799,7 @@ void poll() {
+ 		case 'c': census("on request"); break;
+ 		case 'p': census("on request"); ping(); break;
+ 		case 'g': census("on request"); gopRing("on request"); digCompare("on request"); break;  // 0078, read only
++		case 'v': fwVersion("on request"); break;  // 0079, read only
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+ 		case '0': disable(); break;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 64b0778..daf4658 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0078, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0079, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
