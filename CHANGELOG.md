@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: paused (2026-12-16)
+
+- First run of `0093`: firmware loaded and answering GPINT on the first `L`. Its state window (CW6, VRAM `+12 MB + 0x20100`) held no non-zero dword at all, before and after a `QUERY_FEATURE_CAPS` that was again consumed without a reply. The firmware either does not use that window on this build or its writes there do not show. No new lead.
+- HDMI output stays out of reach for now: the Linux DMCUB firmware runs, but none of its inbox commands takes effect, and nothing readable from macOS says why. The most efficient next step is a one-time comparison on the same laptop under Linux (amdgpu with the same firmware): DMCUB windows and mailbox registers, `SCRATCH14`, the trace buffer for working commands. The `rmb-hdmi` requests (`L`, `h`, `f`, `m`, `x`, `r`, `w`, `s`) stay in the kext for that work; they do nothing unless asked.
+
 ### HDMI bring-up: firmware state dump; the DMCUB is an Xtensa core (2026-12-16)
 
 - Patch `0093` (kext label `0093`): `sudo nvram rmb-hdmi=w` logs every non-zero dword of the firmware state window (CW6, `0xae00` bytes; Linux keeps a debug view at `+0x300`, its struct is not public). Read only. `features.sh on hdmiout` now needs `0093`. sha256 `3466eef7f2cacf75acf8780282eed1636310fd6220704ed0d3a3dba157148fb7`.
