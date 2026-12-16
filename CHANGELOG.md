@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the firmware's writes do not land where the CPU looks (2026-12-16)
+
+- First run of `0087` (CW4-6 in the PSP staging buffer, VRAM `+0fc00000`): the firmware started and kept running (GPINT answered; `DMCUB_CNTL` back to `1900c6`, i.e. waiting, 24 s later), counting 16 then 17 trace entries. Its trace buffer still read all zero through the carve-out's physical address, both at 13 ms and at 24 s, and `QUERY_FEATURE_CAPS`'s reply never appeared. So the cause is not the VBIOS-reserved 2 MB. The firmware's writes land somewhere other than where the CPU looks, and what it reads from the mailbox may not be our commands either. That would explain every VBIOS command consumed in 1 ms with no effect. The MMHUB is as at boot.
+- Patch `0088` (kext label `0088`), read only: `dcnVm` logs DCN's own aperture (`DCN_VM_FB_LOCATION`/`FB_OFFSET`/`AGP`, context 0, default address, fault status and address), which the GOP set and nothing here read before. `sudo nvram rmb-hdmi=s` searches the whole 2 GB carve-out for the firmware's start-up trace entries and logs where they are. `features.sh on hdmiout` now needs `0088`. sha256 `c2658e2712bd0d3e801978ef3451eb32e5ed033bd631e103f75d8267f9f6c530`.
+
 ### HDMI bring-up: the firmware's writes to the top 2 MB do not land (2026-12-16)
 
 - First run of `0086`: `L` at 905 s hung at once (GPINT not acked 13 ms after ready; `INT_STATUS 840`). Reloaded with `L` at 1082 s, the firmware answered every watchdog GPINT for 150 s, but its trace buffer read all zero although `OUTBOX0 WPTR` said 15 entries (in `0084` the same entries had data). `QUERY_FEATURE_CAPS`'s reply has never appeared since `0080`. `h`'s first command, `TRANSMITTER_CONTROL INIT`, was not consumed (`INT_STATUS 70`): the firmware's main loop had stopped taking inbox commands while its GPINT interrupt still ran. No fault address, no MMHUB fault, `OUTBOX1` empty.
