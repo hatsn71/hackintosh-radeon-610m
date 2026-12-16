@@ -4,6 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: TMDS parameters as Linux sends them (2026-12-16)
+
+- First `rmb-hdmi=h` on the Linux firmware (after `L`): all seven steps, each VBIOS command consumed in 1 ms, OTG1 at 1080p on DP DTO1 (6 frames in 100 ms), DIG1 `BE_EN 100`; the Xiaomi stayed without signal and its HPD kept dropping every ~6.5 s, as it does with no signal at all.
+- Patch `0081` (kext label `0081`), against Linux `command_table2.c` and `dccg31`:
+  - after `SET_PIXEL_CLOCK` the driver, not the firmware, takes the OTG off its DP DTO for a TMDS signal (`DP_DTO_ENABLE 0`, `PIPE_DTO_SRC_SEL 0`), so OTG1 runs on PHY PLL B. `0075`-`0080` left the DTO on, so the unchanged `PIXEL_RATE` was not proof the firmware ignored the command. Step 2b now does it, and step 5's frame count shows whether the PLL runs;
+  - `DIGX_ENCODER_CONTROL STREAM_SETUP`: `bitpercolor` = `PANEL_8BIT_PER_COLOR` (2), was 0;
+  - `DIG1_TRANSMITTER_CONTROL`: `digfe_sel` = DIGB (2) and `connobj_id` = HDMI type A (`0x0c`; VBIOS path 1 is connector `0x330c` on encoder `0x221e`, UNIPHY link B), both were 0.
+- `features.sh on hdmiout` now needs `0081`. Built from the full series (sha256 `c1c321fcaf5b5ffb31b79865837d44405c3cbe44639c1097d2538081a1df4c12`), staged in `~/Radeon610M-kexts/0081`. Test: reboot, `rmb-hdmi=L`, then `rmb-hdmi=h`.
+
 ### HDMI bring-up: Linux's DMCUB firmware runs (2026-12-16)
 
 - First run of `0080` (`rmb-hdmi=L`, 185 s after boot): the GOP's DMCUB stopped (`STOP_FW` answered `deaddead` in 15 us). The PSP took `LOAD_IP_FW` type 35 (`dcn_3_1_6_dmcub`, `0x34910` bytes through the staging buffer `f4_0fc00000`): TOS status 0. The PSP set CW0 itself to the new code in our TMR (physical `43f700000`, top `3470f` = Linux's `0x34710` bytes of code) and CW1 to `43f734800` (`0xcb8f0`). After the windows, mailboxes and boot options (`SCRATCH14 = 0x60`) and the release, `SCRATCH0` read **3** (`dal_fw` + `mailbox_rdy`) within 5 ms: the Linux firmware runs. Inbox 1 now sits in CW4 (`64000000`).

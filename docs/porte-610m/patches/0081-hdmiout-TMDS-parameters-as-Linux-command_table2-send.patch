@@ -1,0 +1,97 @@
+From 04aca2df583456791fa0a0ce1182bd360fd7430e Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 14:52:07 +0700
+Subject: [PATCH] hdmiout: TMDS parameters as Linux command_table2 sends them
+ (0081)
+
+0080 on the V14 G4 AMN: rmb-hdmi=L loaded Linux's DMCUB firmware
+(SCRATCH0 3), then rmb-hdmi=h: SET_PIXEL_CLOCK, DIGX_ENCODER_CONTROL
+STREAM_SETUP and DIG1_TRANSMITTER_CONTROL ENABLE each consumed in 1 ms,
+OTG1 at 1080p on DP DTO1, the Xiaomi still without signal (HPD cycling
+every ~6.5 s as before), DIG1 BE_EN 100.
+
+Against Linux (command_table2.c, dccg31):
+- after SET_PIXEL_CLOCK the driver takes the OTG off its DP DTO for a
+  TMDS signal (dccg31_set_dp_dto: DP_DTO_ENABLE 0, PIPE_DTO_SRC_SEL 0),
+  so OTG1 runs on PHY PLL B. 0075-0080 left the DTO on; PIXEL_RATE
+  8000c090 was that, not the firmware ignoring the command. Step 2b now
+  does it; step 5's frame count then shows whether the PLL runs.
+- STREAM_SETUP bitpercolor = PANEL_8BIT_PER_COLOR (2), was 0
+- TRANSMITTER_CONTROL digfe_sel = DIGB (2) and connobj_id = HDMI type A
+  (0x0c, VBIOS path 1: connector 0x330c, encoder 0x221e = UNIPHY link
+  B), both were 0; DISABLE names DIGB too
+
+Kext label 0081.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 18 +++++++++++++++---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 21ef236..c10cc23 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4807,6 +4807,13 @@ void enable(bool hdmi) {
+ 		LOG("hdmiout: 2 after SET_PIXEL_CLOCK: PIXEL_RATE %x DTO %u/%u, OTG1 CLOCK %x", r(Rate1), r(Rate1 + 1), r(Rate1 + 2), r(OtgClock));
+ 		if (!ok)
+ 			break;
++		// 0081: for TMDS the driver, not the firmware, takes OTG1 off its DP DTO once the PHY PLL is set
++		// (dccg31_set_dp_dto with a non-DP signal: DP_DTO_ENABLE 0, PIPE_DTO_SRC_SEL 0); OTG1 then runs on
++		// PHY PLL B. 0080's PIXEL_RATE 8000c090 after the command was this step missing, not a sign the
++		// firmware ignored it. Whether OTG1 counts frames in step 5 now tells whether the PLL runs.
++		upd(Rate1, 0x1010, 0);
++		IOSleep(1);
++		LOG("hdmiout: 2b DP DTO1 off (TMDS): PIXEL_RATE %x, OTG1 CLOCK %x", r(Rate1), r(OtgClock));
+ 		// 3. OTG1 timing (optc1_program_timing / set_vtg_params / program_global_sync); TMDS: start point 0.
+ 		uint32_t hBs = hT - t.hFp, hBe = hBs - t.hA, vBs = vT - t.vFp, vBe = vBs - t.vA;
+ 		uint32_t vstartup = r(OtgVStartup - Otg0Offset) & 0x3FF;
+@@ -4858,7 +4865,9 @@ void enable(bool hdmi) {
+ 		upd(DigFe, 0x7, 1);
+ 		upd(DigFe, 0x170, 1 << 4 | 1 << 8);
+ 		upd(DigBe, 0x70070000u, gMode << 16 | 1u << 28);
+-		uint32_t ec[16] = {0x0c000080, 1u | 0x0Fu << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 0};  // DIG1, STREAM_SETUP, 4 lanes
++		// dig_encoder_stream_setup_parameters_v1_5: digid, action, digmode, lanenum; pclk_10khz; bitpercolor
++		// (0081: PANEL_8BIT_PER_COLOR = 2, as encoder_control_digx_v1_5 sets for COLOR_DEPTH_888; 0075-0080 sent 0)
++		uint32_t ec[16] = {0x0c000080, 1u | 0x0Fu << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 2};  // DIG1, STREAM_SETUP, 4 lanes, 8 bpc
+ 		ok = cmd(rg, ec, nullptr, "VBIOS DIGX_ENCODER_CONTROL STREAM_SETUP");
+ 		upd(DigFe, 0xD0000000u, 0);  // TMDS_PIXEL_ENCODING 4:4:4, TMDS_COLOR_FORMAT 0
+ 		if (hdmi) {
+@@ -4872,7 +4881,10 @@ void enable(bool hdmi) {
+ 		// 7. enable_link_hdmi: BE <- FE1 (connect_dig_be_to_fe), then TRANSMITTER ENABLE (UNIPHY B, 4 lanes,
+ 		// symclk = pixel clock at 24 bpp, HPD2, DIG FE left to the register path as on every DCE11+ ASIC).
+ 		upd(DigBe, 0x7F00, 1u << 9);
+-		uint32_t tc[16] = {0x3c000180, 1u | 1u << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 2};
++		// dig_transmitter_control_parameters_v1_7: phyid, action, digmode, lanenum; symclk_10khz; hpdsel, digfe_sel,
++		// connobj_id, HPO_instance. 0081: digfe_sel = DIGB (2, dig_encoder_sel_to_atom) and connobj_id = HDMI
++		// type A (0x0c, the VBIOS path 1 connector 0x330c); 0075-0080 sent both 0, so no front end was named.
++		uint32_t tc[16] = {0x3c000180, 1u | 1u << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 2u | 2u << 8 | 0x0Cu << 16};
+ 		ok = cmd(rg, tc, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL ENABLE");
+ 		upd(DigBe, 0x70000, gMode << 16);  // link_set_dpms_on sets the mode again after enable_link
+ 		gLit = true;
+@@ -4896,7 +4908,7 @@ void disable() {
+ 	gHdmiOutWrites = true;
+ 	uint32_t mode = gMode ? gMode : 3;
+ 	// TRANSMITTER_CONTROL_DISABLE as dcn10_link_encoder_disable_output: UNIPHY B, mode, HPD2, connector HDMI type A (0x0c)
+-	uint32_t tc[16] = {0x3c000180, 1u | 0u << 8 | mode << 16, 0, 2u | 0x0Cu << 16};
++	uint32_t tc[16] = {0x3c000180, 1u | 0u << 8 | mode << 16, 0, 2u | 2u << 8 | 0x0Cu << 16};  // 0081: digfe_sel DIGB
+ 	if (ring && gLit)
+ 		cmd(rg, tc, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL DISABLE");
+ 	upd(DigBe, 0x7F00, 0);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index fd5bf97..3cd366a 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0080, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0081, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
