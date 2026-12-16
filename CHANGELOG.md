@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the cache window is the problem, inbox moves to REGION4 (2026-12-16)
+
+- First run of `0091` (`QUERY_FEATURE_CAPS` in slot 0 before the release), six reloads out of six: the firmware consumed it at once (`rptr 0x40`), never wrote the reply, and stopped answering GPINT right after. In `0090`, commands written after the start read as empty (trace `0x16`) and the firmware lived. So the firmware sees inbox 1 as it was when it first read it and cannot write a reply back. Inbox 1 was in cache window CW4 (REGION3), whereas the trace, which reaches VRAM, goes through REGION5, a plain data region. The GOP keeps its own inbox 1 in REGION4.
+- Patch `0092` (kext label `0092`): inbox 1 at DMCUB `0x80000000` and outbox 1 at `0x80002000`, through REGION4, on the same memory (VRAM `+12 MB`). `0091`'s test is dropped. `features.sh on hdmiout` now needs `0092`. sha256 `2252e58bcd0ff2cc7797016645cb515b7827c4d5d11dc18e324c111d155c801d`.
+
 ### HDMI bring-up: clean mailbox, still no reply (2026-12-16)
 
 - First run of `0090` (mailbox at VRAM `+12 MB`): the mailbox is no longer overwritten (slot `[40]` kept `10010006 0 0 0`), the firmware answers GPINT and consumes each command in 1 ms, but still writes one trace entry `0x16` with both params 0 per command and never a reply. `QUERY_FEATURE_CAPS` from `L` was unchanged 21 s later, and the 16-byte one sent with `x` unchanged after 100 ms. It behaves as if it read empty (NULL) slots. Its trace writes do reach VRAM.
