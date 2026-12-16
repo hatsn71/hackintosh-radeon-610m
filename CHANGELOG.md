@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the DMUB inbox is where the GOP left it (2026-12-16)
+
+- First run of `0075` on the V14 G4 AMN (`rmb-hdmi=p`): kext `0075` loaded, `hdmiout` armed. The firmware the GOP started keeps inbox 1 at DMCUB `0x80000000`, size `0x2000`, `rptr = wptr = 0x3c0` (15 commands sent by the GOP, all consumed), so the ring is in use. That address is DMCUB **region 4**, not CW4 where Linux puts it, so `0075` found no window and sent nothing (no write).
+- Patch `0076` (kext label `0076`): the ring lookup also checks regions 4 and 5 (fixed bases `0x80000000` / `0xA0000000`, `REGION4/5_OFFSET` = MC address, `TOP` = size - 1), and puts back the `0x60000000` that the 29-bit CW registers leave out. `features.sh on hdmiout` now needs `0076`. Built from the full series (sha256 `e4ce3ce57447a676e04d56c1c34f9db181db9444aa3ad3f982f5c35b3248ae8a`), staged in `~/Radeon610M-kexts/0076`.
+- Also seen: HPD1 went down 2 s after `hdmiout` was armed and stayed down (the monitor is in standby or unplugged); `h`/`d` refuse while HPD1 is 0.
+
 ### HDMI bring-up: pipe 1 and PHY B on request, test pattern (2026-12-16)
 
 - Patch `0075` (kext label `0075`), boot-arg `-rmbhdmiout` (`installer/features.sh on hdmiout`; it also runs the `0073`/`0074` log): nothing is written at boot. Requests come at run time through NVRAM, read every 500 ms; each new value runs once, a value already there at boot is ignored:
