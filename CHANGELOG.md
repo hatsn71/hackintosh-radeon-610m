@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: PHY B INIT and SET_PIXEL_CLOCK taken, OTG1 on the wrong clock (2026-12-16)
+
+- First run of `0082` (`L`, then `h` 6 s later): `TRANSMITTER_CONTROL INIT` and then `SET_PIXEL_CLOCK` were each consumed in 1 ms, with no hang this time. `STREAM_SETUP` (8 bpc) and `TRANSMITTER_CONTROL ENABLE` (DIGB, connector `0x0c`) were also consumed in 1 ms. DIG1 still shows `BE_EN 100` (no `DIG_ENABLE`), `FIFO 0`, and FE without `SYMCLK_FE_ON`. The Xiaomi's HPD keeps cycling (no signal).
+- With DP DTO1 off (`PIXEL_RATE 8000c000`), OTG1 counts **484.8 frames/s** (two read-only censuses 4.0 s apart, 1940 frames), which at 2200x1125 is a 1200 MHz pixel clock: twice DPREFCLK, not the 148.5 MHz of PHY PLL B. OTG1's pixel source with the DTO off is therefore not PHY PLL B; how DCN 3.1 routes a PHY PLL to an OTG for TMDS has to be read from Linux (`dcn31_program_pix_clk`, the DCCG) before the next patch.
+
 ### HDMI bring-up: the Linux firmware now acts on SET_PIXEL_CLOCK, and hangs in it (2026-12-16)
 
 - First run of `0081` (`L`, then `h` 5 s later): the same `SET_PIXEL_CLOCK` as in `0080`'s run was **not consumed**. `rptr` stayed at `0x40` for over 20 s and `DMCUB_CNTL` went from `1900c6` to `900c6` (bit 20 clear: the DMCUB is no longer waiting). The firmware is executing the command and stuck in it, most likely waiting for PHY PLL B on a PHY nobody initialised. The eDP kept running.
