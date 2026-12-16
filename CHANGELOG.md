@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: checked against Linux source, clock and DIG diagnostics (2026-12-16)
+
+- Read from Linux master (`command_table2.c`, `dce_clock_source.c`, `dcn31_dccg.c`, `dcn30_dio_stream_encoder.c`, `dcn10_link_encoder.c`, `link_hwss_dio.c`, `dcn316_resource.c`, `dcn_3_1_6` registers): every field of `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL` and `DIG1_TRANSMITTER_CONTROL` now matches what Linux sends. The 610M VBIOS has no DIG or pixel-clock ATOM tables, so Linux takes the fallback paths (encoder v1.5, transmitter v1.7, pixel clock v1.7) with `dmub_command_table`, which `dcn316` sets. `dcn31_program_pix_clk` only clears `PIPE_DTO_SRC_SEL` for TMDS. Linux never writes `OTGn_PHYPLL_PIXEL_RATE_CNTL`, `DIG_ENABLE` or `DIG_SYMCLK_FE_ON`: the firmware's commands own them.
+- `PIXEL_RATE 8000c000` after `0082`'s enable had `OTG1_DIO_FIFO_ERROR` (bits 14-15) set.
+- Patch `0083` (kext label `0083`): logs OTG1 `PIXEL_RATE_CNTL`, OTG0/1 `PHYPLL_PIXEL_RATE_CNTL` (`0x143`/`0x147`), `PHYPLLA/B_PIXCLK_RESYNC_CNTL` (`0x100`/`0x101`), DIG1 FE/BE/BE_EN/CLOCK_PATTERN, `OUTBOX0` and `SCRATCH0/7` after each firmware step. After `STREAM_SETUP` it does what Linux's `enc3_stream_encoder_hdmi_set_stream_attribute` does itself under `avoid_vbios_exec_table` (`DIG_CLOCK_PATTERN 0x1F`, `DIG_START` pulse). It measures OTG1's pixel clock over 1 s after the enable and asks the firmware's version over GPINT after `L`. `sudo nvram rmb-hdmi=f` gives the same on request. `features.sh on hdmiout` now needs `0083`. sha256 `19175d86b47fcae63a76355d424f25aece97859e3c83de3c6b86fb0845aa04a9`.
+
 ### HDMI bring-up: PHY B INIT and SET_PIXEL_CLOCK taken, OTG1 on the wrong clock (2026-12-16)
 
 - First run of `0082` (`L`, then `h` 6 s later): `TRANSMITTER_CONTROL INIT` and then `SET_PIXEL_CLOCK` were each consumed in 1 ms, with no hang this time. `STREAM_SETUP` (8 bpc) and `TRANSMITTER_CONTROL ENABLE` (DIGB, connector `0x0c`) were also consumed in 1 ms. DIG1 still shows `BE_EN 100` (no `DIG_ENABLE`), `FIFO 0`, and FE without `SYMCLK_FE_ON`. The Xiaomi's HPD keeps cycling (no signal).
