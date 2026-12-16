@@ -1,4 +1,4 @@
-From f6d29824473029a351ff681d84c2773f6d544c99 Mon Sep 17 00:00:00 2001
+From 5e38c01cf73cf7065e918c686acfd252b0076fd8 Mon Sep 17 00:00:00 2001
 From: hatsn71 <mhats721@gmail.com>
 Date: Wed, 16 Dec 2026 22:23:58 +0700
 Subject: [PATCH] daldry: Apple's Navi 23 DAL powered up in a dry window, on
@@ -37,21 +37,29 @@ routes _PP_IRI_Call: in the window the dry thread's calls are logged
 initialized; other threads' calls pass. rmb-dal=p refuses only if that
 hook is missing and an IRI exists (rmb-dal=P runs anyway).
 
+Only the dry run's own thread is in the window, and IH / GC registers
+never are. The first run caught Apple's IH handler on another thread:
+its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range)
+was shadowed instead of written, the IH ring stopped being drained,
+fences timed out and WindowServer reset the display every ~100 s until
+its watchdog killed it. The Navi SMU mailbox response is no longer
+shadowed (the DAL waited 2.85 s on it).
+
 Also refuses when the controller or DAL helper is not where expected,
 or when the DAL is already up.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/RembrandtGfx/display.cpp    | 342 ++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/display.cpp    | 350 ++++++++++++++++++++++++++++++++
  src/RembrandtGfx/kern_start.cpp |  19 ++
  src/RembrandtGfx/rmb.hpp        |   4 +
- 3 files changed, 365 insertions(+)
+ 3 files changed, 373 insertions(+)
 
 diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
-index deb1a19..495ab56 100644
+index deb1a19..94a1b2d 100644
 --- a/src/RembrandtGfx/display.cpp
 +++ b/src/RembrandtGfx/display.cpp
-@@ -404,11 +404,161 @@ constexpr uint32_t DmcubInbox1Wptr = Seg2 + 0x1d6, DmcubInbox1Rptr = Seg2 + 0x1d
+@@ -404,11 +404,168 @@ constexpr uint32_t DmcubInbox1Wptr = Seg2 + 0x1d6, DmcubInbox1Rptr = Seg2 + 0x1d
  bool inboxHeld();
  extern uint32_t gDalWptr;
  
@@ -83,6 +91,14 @@ index deb1a19..495ab56 100644
 +};
 +enum : uint32_t { KDal, KRaw };
 +volatile bool gOn;
++bool gIriHook;          // _PP_IRI_Call routed (kern_start.cpp)
++thread_t gThr;          // the dry run's thread
++volatile uint32_t gIri, gIriOther;
++// Only the dry run's own thread is in the window. The first run (2026-12-16 23:02) also caught Apple's IH
++// handler on another thread: its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range) was
++// shadowed instead of written, the IH ring stopped being drained, every fence timed out and WindowServer
++// reset the display every ~100 s until its watchdog killed it.
++bool mine() { return gOn && current_thread() == gThr; }
 +uint64_t gT0;
 +Ent *gSh;
 +Rec *gRec;
@@ -90,9 +106,6 @@ index deb1a19..495ab56 100644
 +volatile uint32_t gRecN, gRecLost, gShFull, gReads, gHits, gPhyReads, gWrites, gChanges, gTables, gCmds, gCmdLines;
 +bool gHaveWptr;
 +uint32_t gWptr;
-+bool gIriHook;          // _PP_IRI_Call routed (kern_start.cpp)
-+thread_t gThr;          // the dry run's thread
-+volatile uint32_t gIri, gIriOther;
 +uint32_t callerOffFwd(void *ra);
 +uint32_t ms() {
 +	uint64_t ns;
@@ -142,6 +155,8 @@ index deb1a19..495ab56 100644
 +			return true;
 +		}
 +	}
++	if (hw == DalSmcResp)  // Navi SMU mailbox: no PMFW behind it; wrapRead answers "failed" as in every boot
++		return false;
 +	if (hw == DmcubInbox1Rptr && gHaveWptr) {
 +		v = gWptr;  // the firmware "took" every command at once: no wait-for-idle timeouts
 +		OSIncrementAtomic(&gHits);
@@ -205,7 +220,7 @@ index deb1a19..495ab56 100644
  
  uint64_t wrapRead(uint64_t helper, uint64_t reg, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
  	uint32_t r = reg & 0xFFFFFFFF;
-+	if (daldry::gOn) {  // 0095
++	if (daldry::mine()) {  // 0095
 +		uint32_t v;
 +		if (daldry::read(r, remap(r, false), v))
 +			return v;
@@ -213,18 +228,18 @@ index deb1a19..495ab56 100644
  	if (r >= PgFirst && r <= PgLast) {
  		uint32_t off = r - Seg2;
  		if (isPgStatus(off))
-@@ -1583,6 +1733,10 @@ bool stage2Dropped(const char *what, uint32_t a, uint32_t b) {
+@@ -1583,6 +1740,10 @@ bool stage2Dropped(const char *what, uint32_t a, uint32_t b) {
  
  uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint64_t e, uint64_t f) {
  	uint32_t r = reg & 0xFFFFFFFF;
-+	if (daldry::gOn) {  // 0095: recorded, never written
++	if (daldry::mine()) {  // 0095: recorded, never written
 +		daldry::write(daldry::KDal, r, remap(r, true), val & 0xFFFFFFFF, __builtin_return_address(0));
 +		return 0;
 +	}
  	if (stage2Dropped("DAL write", r, val & 0xFFFFFFFF))
  		return 0;
  	eoi0Note(r | 0x40000000, val & 0xFFFFFFFF);  // bit 30 = DAL write
-@@ -1692,6 +1846,7 @@ constexpr mach_vm_address_t FbTextBase = 0xbfe6000;
+@@ -1692,6 +1853,7 @@ constexpr mach_vm_address_t FbTextBase = 0xbfe6000;
  mach_vm_address_t gFbText, orgHwRead, orgValRead, orgRawWrite;
  
  uint32_t callerOff(void *ra) { return static_cast<uint32_t>(reinterpret_cast<mach_vm_address_t>(ra) - gFbText + FbTextBase); }
@@ -232,11 +247,19 @@ index deb1a19..495ab56 100644
  
  // AmdRadeonControllerNavi2::setupBootWatermarks copies DCHUBBUB watermark set A to B/C/D with raw
  // DCN 3.0.2 offsets (on 3.1.2 they hit other watermarks and DCHUBBUB_TEST_DEBUG_INDEX/DATA): remap.
-@@ -1746,6 +1901,11 @@ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
+@@ -1738,6 +1900,7 @@ void rawPhyCheck(bool before, bool rd, uint32_t r, uint32_t val, uint32_t caller
+ 	gPhyAlive = alive;
+ }
+ 
++static bool irqPassReg(uint32_t r);  // 0095: IH / GC registers never enter the dry window
+ template <mach_vm_address_t &Org>
+ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
+ 	uint32_t r = reg & 0xFFFFFFFF;
+@@ -1746,6 +1909,11 @@ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
  	uint32_t caller = callerOff(__builtin_return_address(0));
  	if (isNaviRawCaller(caller))
  		reg = r = remap(r, false);
-+	if (daldry::gOn) {  // 0095
++	if (daldry::mine() && !irqPassReg(r)) {  // 0095
 +		uint32_t v;
 +		if (daldry::read(r, r, v))
 +			return v;
@@ -244,11 +267,11 @@ index deb1a19..495ab56 100644
  	if (rawBlocked(true, r, caller))
  		return 0;
  	rawPhyCheck(true, true, r, 0, caller);
-@@ -1771,6 +1931,12 @@ static bool irqPassReg(uint32_t r) {
+@@ -1771,6 +1939,12 @@ static bool irqPassReg(uint32_t r) {
  
  uint64_t wrapRawWrite(uint64_t self, uint64_t reg, uint64_t val) {
  	uint32_t r = reg & 0xFFFFFFFF;
-+	if (daldry::gOn && (isDisplayReg(r) || (r >= 0x9000 && r < 0xA000))) {  // 0095: display registers recorded, never written
++	if (daldry::mine() && !irqPassReg(r) && (isDisplayReg(r) || (r >= 0x9000 && r < 0xA000))) {  // 0095: recorded, never written
 +		uint32_t caller = callerOff(__builtin_return_address(0));
 +		uint32_t hw = isNaviRawCaller(caller) ? remap(r, true) : r;
 +		daldry::write(daldry::KRaw, r, hw, val & 0xFFFFFFFF, __builtin_return_address(0));
@@ -257,11 +280,11 @@ index deb1a19..495ab56 100644
  	if (uint32_t mode = gIrqWriteMode; mode && rmbStage() == 3) {
  		bool pass = mode == 1 && irqPassReg(r);
  		uint32_t n = pass ? ++gIrqWritePassed : ++gIrqWriteDropped;
-@@ -1812,6 +1978,13 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+@@ -1812,6 +1986,13 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
  	auto p = reinterpret_cast<const uint8_t *>(params);
  	uint32_t p0 = p ? *reinterpret_cast<const uint32_t *>(p) : 0, p1 = p ? *reinterpret_cast<const uint32_t *>(p + 4) : 0,
  			 p2 = p ? *reinterpret_cast<const uint32_t *>(p + 8) : 0;
-+	if (daldry::gOn) {  // 0095: logged, never run, reported as done
++	if (daldry::mine()) {  // 0095: logged, never run, reported as done
 +		uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&daldry::gTables)) + 1;
 +		if (n <= 200)
 +			LOG("daldry: +%u ms VBIOS table %u params %08x %08x %08x %08x (caller %x, #%u)", daldry::ms(), idx, p0, p1, p2,
@@ -271,7 +294,7 @@ index deb1a19..495ab56 100644
  	if (stage2Dropped("ATOM table", idx, p0))
  		return 1;  // reported as done, like the skipped INIT below
  	if (!gKeepTxInit && idx == Dig1TransmitterControl && p && p[1] == TxActionInit) {
-@@ -1828,6 +2001,173 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+@@ -1828,6 +2009,173 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
  
  }  // namespace
  
@@ -445,7 +468,7 @@ index deb1a19..495ab56 100644
  void edpAllowPowerOff(const char *why) {
  	if (gKeepEdpOffAlways || gKeepEdpOff)
  		return;
-@@ -5956,6 +6296,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+@@ -5956,6 +6304,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
  	thread_t t;
  	if (gRouted && kernel_thread_start(tickThread, nullptr, &t) == KERN_SUCCESS)
  		thread_deallocate(t);
