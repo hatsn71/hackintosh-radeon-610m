@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the Linux firmware now acts on SET_PIXEL_CLOCK, and hangs in it (2026-12-16)
+
+- First run of `0081` (`L`, then `h` 5 s later): the same `SET_PIXEL_CLOCK` as in `0080`'s run was **not consumed**. `rptr` stayed at `0x40` for over 20 s and `DMCUB_CNTL` went from `1900c6` to `900c6` (bit 20 clear: the DMCUB is no longer waiting). The firmware is executing the command and stuck in it, most likely waiting for PHY PLL B on a PHY nobody initialised. The eDP kept running.
+- Patch `0082` (kext label `0082`): step 0 sends `DIG1_TRANSMITTER_CONTROL INIT` (action 7) to UNIPHY B, as Linux `dcn10_link_encoder_hw_init` does for every link encoder at load (engine unknown, signal none, 4 lanes, HPD2, connector `0x0c`), and stops if it is not consumed. `rmb-hdmi=L` can now run again after a hang (stop, PSP reload; `rmb-hdmi=0` first if pipe 1 was touched). `features.sh on hdmiout` now needs `0082`. sha256 `9ff8004d653424b030d28e3d229ce55d62be6dbe604ee16c7f27a7c348c9421c`, staged in `~/Radeon610M-kexts/0082`.
+
 ### HDMI bring-up: TMDS parameters as Linux sends them (2026-12-16)
 
 - First `rmb-hdmi=h` on the Linux firmware (after `L`): all seven steps, each VBIOS command consumed in 1 ms, OTG1 at 1080p on DP DTO1 (6 frames in 100 ms), DIG1 `BE_EN 100`; the Xiaomi stayed without signal and its HPD kept dropping every ~6.5 s, as it does with no signal at all.
