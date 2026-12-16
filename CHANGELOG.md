@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: clean mailbox, still no reply (2026-12-16)
+
+- First run of `0090` (mailbox at VRAM `+12 MB`): the mailbox is no longer overwritten (slot `[40]` kept `10010006 0 0 0`), the firmware answers GPINT and consumes each command in 1 ms, but still writes one trace entry `0x16` with both params 0 per command and never a reply. `QUERY_FEATURE_CAPS` from `L` was unchanged 21 s later, and the 16-byte one sent with `x` unchanged after 100 ms. It behaves as if it read empty (NULL) slots. Its trace writes do reach VRAM.
+- Patch `0091` (kext label `0091`): before the release, `QUERY_FEATURE_CAPS` is put in slot 0 and `INBOX1_WPTR` set to `0x40`, so the command is in memory before the firmware ever reads the mailbox; the slot is logged once the firmware has consumed it. sha256 `45cde5e89c4be748724789fa70fbdedbb520bf6ad6497a97bf5c017c578c8612`. `features.sh on hdmiout` now needs `0091`.
+
 ### HDMI bring-up: someone else writes the DMUB mailbox (2026-12-16)
 
 - First run of `0089`: with the firmware answering GPINT, `QUERY_FEATURE_CAPS`'s reply was still not in slot `[0]` 7.5 s later. Then `rmb-hdmi=x` wrote `10010006 0 0 0` to slot `[40]` of the mailbox (the PSP staging buffer since `0087`), and the slot read, right after: `0000024e 040c2040 00000250 040c2040 00000252 00000088 000003bc 0` (register/value pairs). Slot `[80]` later held other foreign data. **HWLibs writes that buffer**, so the firmware read garbage instead of our commands (one `0x16` trace entry each, no effect, random hangs) and its replies were overwritten. The VBIOS-reserved 2 MB used in `0080`-`0086` is most likely shared the same way.
