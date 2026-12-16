@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the firmware's writes to the top 2 MB do not land (2026-12-16)
+
+- First run of `0086`: `L` at 905 s hung at once (GPINT not acked 13 ms after ready; `INT_STATUS 840`). Reloaded with `L` at 1082 s, the firmware answered every watchdog GPINT for 150 s, but its trace buffer read all zero although `OUTBOX0 WPTR` said 15 entries (in `0084` the same entries had data). `QUERY_FEATURE_CAPS`'s reply has never appeared since `0080`. `h`'s first command, `TRANSMITTER_CONTROL INIT`, was not consumed (`INT_STATUS 70`): the firmware's main loop had stopped taking inbox commands while its GPINT interrupt still ran. No fault address, no MMHUB fault, `OUTBOX1` empty.
+- Reading: the firmware's writes to the 2 MB the VBIOS reserves at the top of VRAM (CW4-6 since `0080`, the GOP's buffers) do not land, and a write that never completes would stop the main loop. Part of the same 2 MB reads `ffffffff` from the CPU, so it is a protected range.
+- Patch `0087` (kext label `0087`): CW4 (mailbox), CW5/REGION5 (trace, outbox 0) and CW6 (firmware state) move to HWLibs' PSP staging buffer (the address of the PSP load, VRAM `+0fc00000`; at least `0x41300` bytes and free once the image is in the TMR). CW3 (VBIOS, read only) stays. `features.sh on hdmiout` now needs `0087`. sha256 `cd0365377ad4dd56d91fe83ac500974946bc571fb859b837323e809978d2185d`.
+
 ### HDMI bring-up: a watchdog on the Linux firmware (2026-12-16)
 
 - `0085`'s hang decoded: `DMCUB_INTERRUPT_STATUS 70` = inbox 1 ready/done and outbox 0 ready pending, so the firmware had stopped serving its inbox.
