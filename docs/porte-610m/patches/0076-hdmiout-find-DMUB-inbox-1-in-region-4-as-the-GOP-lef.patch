@@ -1,0 +1,83 @@
+From d2fea33d35d3a20a02fea29580da2487de1a11b1 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:35:51 +0700
+Subject: [PATCH] hdmiout: find DMUB inbox 1 in region 4 as the GOP left it
+ (0076)
+
+0075 on the V14 G4 AMN (rmb-hdmi=p): the GOP's firmware has inbox 1 at
+DMCUB 0x80000000, size 0x2000, rptr = wptr = 0x3c0 (15 commands, all
+consumed), which is DMCUB region 4, not CW4 where Linux puts it. ringMap
+found no window and sent nothing.
+
+ringMap now also looks at regions 4 and 5: fixed DMCUB bases 0x80000000 /
+0xA0000000, REGION4/5_OFFSET(_HIGH) = MC address, TOP = size - 1
+(dmub_dcn31.c setup_windows). The CW comparison adds the region-3 base
+0x60000000 the 29-bit registers leave out (CW4 = 0x64000000), so 0x80000000
+no longer looks like it falls into CW0.
+
+Kext label 0076.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 24 ++++++++++++++++++++++--
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 2e3c2aa..0eedee3 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4257,7 +4257,8 @@ bool ringMap(Ring &rg, bool log) {
+ 	uint32_t base = r(Inbox1Base), size = r(Inbox1Size);
+ 	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
+ 	for (uint32_t n = 0; n < 8; n++) {
+-		uint32_t b = r(CwBase + n) & 0x1FFFFFFF, top = r(CwTop + n), t = top & 0x1FFFFFFF;
++		// The registers hold 29 bits; region 3 sits at DMCUB 0x6000_0000 (CW4 = 0x64000000, dmub_srv.c). Patch 0076.
++		uint32_t b = 0x60000000u | (r(CwBase + n) & 0x1FFFFFFF), top = r(CwTop + n), t = 0x60000000u | (top & 0x1FFFFFFF);
+ 		uint64_t off = (uint64_t)(r(CwOff + 2 * n + 1) & 0xFFFF) << 32 | (r(CwOff + 2 * n) & 0xFFFFFF00);
+ 		if (log)
+ 			LOG("hdmiout: DMCUB CW%u base %x top %x%s offset %llx", n, b, t, (top >> 31) ? " (on)" : "", off);
+@@ -4274,7 +4275,26 @@ bool ringMap(Ring &rg, bool log) {
+ 		    carvePhysBase() + (mc - fbBase), rg.map ? "mapped" : "NOT mapped");
+ 		return rg.map != nullptr;
+ 	}
+-	LOG("hdmiout: inbox 1 (DMCUB %x size %x) is in no enabled cache window", base, size);
++	// Patch 0076: the GOP's firmware puts inbox 1 in region 4 (DMCUB 0x80000000; Linux uses CW4). Regions 4/5
++	// have fixed DMCUB bases 0x80000000 / 0xA0000000, OFFSET/_HIGH = MC address, TOP = size - 1 (dmub_dcn31.c).
++	for (uint32_t n = 0; n < 2; n++) {
++		uint32_t rb = n ? 0xA0000000u : 0x80000000u, top = r(D + 0x1a1 + n), len = (top & 0x1FFFFFFF) + 1;
++		uint64_t off = (uint64_t)(r(D + 0x197 + 2 * n) & 0xFFFF) << 32 | r(D + 0x196 + 2 * n);
++		LOG("hdmiout: DMCUB region %u base %x size %x%s offset %llx", 4 + n, rb, len, (top >> 31) ? " (on)" : "", off);
++		if (!(top >> 31) || !size || base < rb || (uint64_t)base + size > (uint64_t)rb + len)
++			continue;
++		uint64_t mc = off + (base - rb);
++		if (mc < fbBase || mc - fbBase >= 0x80000000ULL) {
++			LOG("hdmiout: inbox 1 at MC %llx is outside the carve-out (FB base %llx)", mc, fbBase);
++			return false;
++		}
++		rg.map = carveMapRw(mc - fbBase, size, &rg.p);
++		rg.size = size;
++		LOG("hdmiout: inbox 1 = DMCUB %x size %x in region %u -> MC %llx, VRAM +%llx, phys %llx: %s", base, size, 4 + n, mc,
++		    mc - fbBase, carvePhysBase() + (mc - fbBase), rg.map ? "mapped" : "NOT mapped");
++		return rg.map != nullptr;
++	}
++	LOG("hdmiout: inbox 1 (DMCUB %x size %x) is in no enabled cache window or region", base, size);
+ 	return false;
+ }
+ void ringUnmap(Ring &rg) {
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 12cb5d8..ca97f3e 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0075, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0076, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
