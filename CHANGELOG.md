@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: someone else writes the DMUB mailbox (2026-12-16)
+
+- First run of `0089`: with the firmware answering GPINT, `QUERY_FEATURE_CAPS`'s reply was still not in slot `[0]` 7.5 s later. Then `rmb-hdmi=x` wrote `10010006 0 0 0` to slot `[40]` of the mailbox (the PSP staging buffer since `0087`), and the slot read, right after: `0000024e 040c2040 00000250 040c2040 00000252 00000088 000003bc 0` (register/value pairs). Slot `[80]` later held other foreign data. **HWLibs writes that buffer**, so the firmware read garbage instead of our commands (one `0x16` trace entry each, no effect, random hangs) and its replies were overwritten. The VBIOS-reserved 2 MB used in `0080`-`0086` is most likely shared the same way.
+- Patch `0090` (kext label `0090`): CW4 (mailbox), CW5/REGION5 (trace) and CW6 (firmware state) move to VRAM `+12 MB`, inside the 16 MB console reservation (`fbrs`) that only the 8 MB console and the hardware cursor (`+15 MB`) use. `features.sh on hdmiout` now needs `0090`. sha256 `d49df5b3a605ca65e9e6055aec2e43e880175a62eafe2c75e1c7899916befff7`.
+
 ### HDMI bring-up: the firmware traces each command with code 0x16 and does nothing (2026-12-16)
 
 - First run of `0088`: `DCN_VM_FB_LOCATION f400-f47f`, `FB_OFFSET 3c0`, the same as the MMHUB, and no DCN VM fault. The VRAM search found the firmware's start-up trace exactly where `L` put the trace buffer (`+fc10010`), so the address translation is right. In that boot the firmware ran and its whole trace was readable: 15 start-up entries (main begin; `ed` `17`/`5`; PHY init for PHY 0, 1, 2 and 4; `11`), then **one entry with code `0x16` and both params 0 for each command sent** (`QUERY_FEATURE_CAPS`, `INIT`, `SET_PIXEL_CLOCK`, `STREAM_SETUP`, `ENABLE`). None of them had any effect: the reply was not there 1 ms later, PHYPLL routing stayed 0, `BE_EN 100`. In the `0087` boot the trace never became visible at all; whether the firmware's writes show up varies by boot.
