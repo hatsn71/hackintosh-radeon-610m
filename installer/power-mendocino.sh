@@ -11,11 +11,14 @@
 #                                                   set the idle boot-arg (-rmbpmidle-c1 by default)
 #   bash power-mendocino.sh disable                 back to AMDRyzenCPUPowerManagement + SMCAMDProcessor
 #   bash power-mendocino.sh restore                 put back the config.plist from the newest backup of this script
-#   bash power-mendocino.sh cppc-on [--profile P]   CPPC autonomous mode + an EPP profile at every boot: adds
+#   bash power-mendocino.sh cppc-on [--profile P | --epp N]
+#                                                   CPPC autonomous mode + an EPP profile at every boot: adds
 #                                                   -rmbcppc-epp (features.sh) and a LaunchDaemon that runs
 #                                                   'mendocino-pmctl --cppc-auto' and '--cppc-profile P', and
 #                                                   re-applies P when the EPP changed (a wake). P: efficiency,
-#                                                   balanced-efficiency (default), balanced, performance
+#                                                   balanced-efficiency (default), balanced, performance;
+#                                                   or --epp N, any EPP 0 (performance) .. 255 (efficiency),
+#                                                   e.g. 224 between balanced-efficiency (192) and efficiency
 #   bash power-mendocino.sh cppc-off                remove the LaunchDaemon and -rmbcppc-epp (CPPC stays on
 #                                                   until the next boot: ENABLE is write-once)
 #   bash power-mendocino.sh cppc-status             what the CPU reports (mendocino-pmctl --cppc-status)
@@ -37,18 +40,23 @@ while [ $# -gt 0 ]; do
   case "$1" in
     status|enable|disable|restore|cppc-on|cppc-off|cppc-status) MODE=$1 ;;
     --profile) PROFILE=$2; shift ;;
+    --epp) PROFILE=$2; shift ;;
     --mode) IDLE=$2; shift ;;
     --kext) PMKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --config) CONFIG=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
 done
 case "$IDLE" in c1|c2|hlt) ;; *) echo "--mode must be c1, c2 or hlt"; exit 2 ;; esac
-case "$PROFILE" in efficiency|balanced-efficiency|balanced|performance) ;; *) echo "--profile must be efficiency, balanced-efficiency, balanced or performance"; exit 2 ;; esac
+case "$PROFILE" in
+  efficiency|balanced-efficiency|balanced|performance) ;;
+  [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) [ "$PROFILE" -le 255 ] || { echo "--epp must be 0..255"; exit 2; }; PROFILE=$((10#$PROFILE)) ;;
+  *) echo "--profile must be efficiency, balanced-efficiency, balanced or performance (or --epp 0..255)"; exit 2 ;;
+esac
 
 step() { printf '\n== %s\n' "$*"; }
 ok() { printf '   ok  %s\n' "$*"; }
@@ -71,7 +79,7 @@ case "$MODE" in
   cppc-status)
     [ -x "$CTL" ] || stop "$CTL is missing (build third_party/mendocino/MendocinoPowerManagement and install build/mendocino-pmctl there)."
     sudo "$CTL" --cppc-status; R=$?
-    [ -f "$DAEMON" ] && echo "   daemon: $DAEMON ($(sed -n 's/.*--profile-\([a-z-]*\).*/\1/p' "$DAEMON" | head -1))" || echo "   daemon: not installed"
+    [ -f "$DAEMON" ] && echo "   daemon: $DAEMON ($(sed -n 's/.*--profile-\([a-z0-9-]*\).*/\1/p' "$DAEMON" | head -1))" || echo "   daemon: not installed"
     exit $R ;;
   cppc-on)
     [ -x "$CTL" ] || stop "$CTL is missing (build third_party/mendocino/MendocinoPowerManagement and install build/mendocino-pmctl there)."
@@ -83,17 +91,23 @@ case "$MODE" in
 # Installed by power-mendocino.sh cppc-on. CPPC autonomous mode (write-once ENABLE, min 16, max 166,
 # desired 0) through MendocinoPowerManagement's checks, then the EPP profile given as $1, re-applied
 # when the EPP the CPU reports is not the profile's any more (firmware restores it on a wake).
+# $1 may also be a number 0..255: that EPP value itself (mendocino-pmctl --cppc-epp).
 P=${1:-balanced-efficiency}
 CTL=/usr/local/bin/mendocino-pmctl
-case "$P" in performance) W=0 ;; balanced) W=128 ;; balanced-efficiency) W=192 ;; *) W=255 ;; esac
+case "$P" in
+  performance) W=0; A="--cppc-profile $P" ;; balanced) W=128; A="--cppc-profile $P" ;;
+  balanced-efficiency) W=192; A="--cppc-profile $P" ;; efficiency) W=255; A="--cppc-profile $P" ;;
+  *[!0-9]*|'') P=balanced-efficiency; W=192; A="--cppc-profile $P" ;;
+  *) W=$P; P="EPP $P"; A="--cppc-epp $W" ;;
+esac
 i=0; until "$CTL" --cppc-status >/dev/null 2>&1 || [ $i -ge 60 ]; do i=$((i + 1)); sleep 2; done
 echo "$(date '+%F %T') boot: $("$CTL" --cppc-auto 2>&1 | tail -1)"
-"$CTL" --cppc-profile "$P" >/dev/null 2>&1 && echo "$(date '+%F %T') EPP profile $P ($W) applied" ||
+"$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') EPP profile $P ($W) applied" ||
   echo "$(date '+%F %T') EPP profile $P NOT applied: $("$CTL" --cppc-status 2>&1 | head -1)"
 while sleep 60; do
   E=$("$CTL" --cppc-status 2>/dev/null | awk 'NR > 2 && NF > 11 {print $12}' | sort -u | tr '\n' ' ')
   [ "$E" = "$W " ] && continue
-  "$CTL" --cppc-profile "$P" >/dev/null 2>&1 && echo "$(date '+%F %T') EPP was '$E', $P re-applied" ||
+  "$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') EPP was '$E', $P re-applied" ||
     echo "$(date '+%F %T') EPP is '$E', $P NOT re-applied: $("$CTL" --cppc-status 2>&1 | head -1)"
 done
 SH
