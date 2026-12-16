@@ -14,6 +14,7 @@
 #   hibernate  -rmbhibernate  -     inert on this kext (patch 0052 was never in the series); 'off hibernate' tidies it
 #   gopflip    -rmbgopflip    0038  GPU-composited display flips (on in a normal install)
 #   cppc       -rmbcppc-epp   -     MendocinoPowerManagement's CPPC/EPP user client (power-mendocino.sh cppc-on)
+#   hdmidiag   -rmbhdmidiag   0074  HDMI research: HPD/DIG/PHY log (0073) + the monitor's EDID over DDC2 (0074)
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
 # in ~/Radeon610M-kexts), --efi DISK, --yes.
@@ -33,6 +34,7 @@ feature_arg() {
     hibernate) echo "-rmbhibernate 0" ;;
     gopflip) echo "-rmbgopflip 38" ;;
     cppc) echo "-rmbcppc-epp 0" ;;
+    hdmidiag) echo "-rmbhdmidiag 74" ;;
     *) return 1 ;;
   esac
 }
@@ -92,7 +94,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done
