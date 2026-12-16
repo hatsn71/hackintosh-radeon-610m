@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### DAL dry run, step 2: links, display detection, boot display (2026-12-16)
+
+- `establishBootDisplay` is not a mode set: it takes the EFI start-up mode from `AmdBootModeParser` (`getStartUpMode` copies `0x7c8` bytes from `+0x330` when `+0x328` bit 0 is set) and checks it against the links. The mode set is `AmdRadeonFramebuffer::setDisplayMode` -> `AmdDalHelper::setDisplayMode(AmdFbDisplayPath *, AmdFbGamma *)` (needs the DAL powered, a display path, a detected sink; afterwards `AmdRadeonController::notify(9)` sets up HDCP); `gopfb` routes the framebuffer side.
+- Patch `0096` (kext label `0096`): `sudo nvram rmb-dal=m` runs, after `AmdDalHelper::powerUp` and in the same window, `setupLinks` (`AmdLink::initializeLink`), `detectAllDisplays` (`detectLink` + `commitLinkStatus`) and `establishBootDisplay`. `DP_AUXn_AUX_SW_STATUS` reads return `DONE | RX_TIMEOUT`, so no AUX transaction reaches the panel. Logged: each step's result, time and write range, each link's status, and whether there is an EFI start-up mode (its display path is dumped if so). Kext staged in `~/Radeon610M-kexts/0096`, installed with `deploy-kext.sh`. Not yet run.
+
 ### DAL dry run: what Apple's Navi 23 DAL would program on the 610M (2026-12-16)
 
 - Apple's DAL (DCN 3.0.2) has never run on the 610M: since `0023` stage 3 drops every DAL write, raw `AmdRegisterAccess` write and VBIOS command table, and `gopfb` serves the GOP's mode. Read from the Tahoe 26.7.3 `AMDRadeonX6000Framebuffer`: `AmdRadeonController::powerUp` runs BiosParser (`+0x7908`), AsicInfo (`+0x7900`), PowerPlay (`+0x7928`), then `AmdDalHelper::powerUp` (`[ctrl+0x7938]` vt `0x118`), then cursors, links, HDCP, interrupts, message 6, `detectAllDisplays`, `establishBootDisplay` and `createAgdc`. `AmdDalHelper::powerUp` needs only `getFeatures`/`getBootModeParser` and the DAL interface `[+0x48]` that `createDalHelper` already made at controller start, so it can be called on its own.
