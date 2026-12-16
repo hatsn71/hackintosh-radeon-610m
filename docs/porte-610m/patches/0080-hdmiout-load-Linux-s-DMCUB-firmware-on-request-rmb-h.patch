@@ -1,4 +1,4 @@
-From 76983ce5c91717c5de4c1ba15f0a126bb2d30fc9 Mon Sep 17 00:00:00 2001
+From 5c213a6f4219ea715e45da3b1844890330da0e0c Mon Sep 17 00:00:00 2001
 From: hatsn71 <mhats721@gmail.com>
 Date: Wed, 16 Dec 2026 12:55:52 +0700
 Subject: [PATCH] hdmiout: load Linux's DMCUB firmware on request, rmb-hdmi=L
@@ -45,11 +45,11 @@ Kext label 0080.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/RembrandtGfx/display.cpp    | 170 +++++++++++++++++++++++++++++++-
- src/RembrandtGfx/firmware.cpp   |  40 ++++++++
+ src/RembrandtGfx/firmware.cpp   |  44 +++++++++
  src/RembrandtGfx/kern_start.cpp |   2 +-
  src/RembrandtGfx/mmio.cpp       |  14 ++-
  src/RembrandtGfx/rmb.hpp        |   7 ++
- 5 files changed, 229 insertions(+), 4 deletions(-)
+ 5 files changed, 233 insertions(+), 4 deletions(-)
 
 diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
 index 25384ac..51c7f84 100644
@@ -261,7 +261,7 @@ index 25384ac..51c7f84 100644
  		case 'd': enable(false); break;
  		case '0': disable(); break;
 diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
-index 09e702e..7b7880a 100644
+index 09e702e..a209063 100644
 --- a/src/RembrandtGfx/firmware.cpp
 +++ b/src/RembrandtGfx/firmware.cpp
 @@ -288,7 +288,10 @@ uint64_t wrapPspCmdKmBufPrep(uint64_t psp, uint64_t inBuf, uint64_t handle, uint
@@ -275,10 +275,12 @@ index 09e702e..7b7880a 100644
  	uint32_t cmd = inBuf ? *reinterpret_cast<const uint32_t *>(inBuf) : 0;
  	uint32_t fwType = (inBuf && cmd == 6) ? *reinterpret_cast<const uint32_t *>(inBuf + 0x10) : 0;
  	// Where each firmware sits (GPU address) and its size: fields +4, +8, +0xc of the request.
-@@ -317,6 +320,43 @@ uint64_t wrapPspCmdKmSubmit(uint64_t psp, uint64_t inBuf, uint64_t outResp, uint
+@@ -317,6 +320,47 @@ uint64_t wrapPspCmdKmSubmit(uint64_t psp, uint64_t inBuf, uint64_t outResp, uint
  	return r;
  }
  
++}  // namespace (0080: pspLoadIpFw is called from display.cpp, so it must not be in the anonymous namespace)
++
 +// Patch 0080: one LOAD_IP_FW at run time, built as HWLibs' psp_np_fw_load builds it (disassembly of
 +// Tahoe's AMDRadeonX6000HWLibs): a zeroed 0x314-byte request, +0 = 6, +4/+8 = staging buffer MC address,
 +// +0xc = size, +0x10 = HWLibs firmware type; the image copied to the staging buffer (psp+0xb38 MC,
@@ -315,6 +317,8 @@ index 09e702e..7b7880a 100644
 +		*tos = ent[0];
 +	return static_cast<int>(r & 0xFFFFFFFF);
 +}
++
++namespace {
 +
  // DMCUB: dmcub_set_fw_entry_info sends DCN 3.1.x to dmcub_dcn31_get_fw_constrant, which only
  // records the version; HWLibs has no DCN 3.1 image, so the DMUB firmware is never handed to the
