@@ -15,8 +15,8 @@
 #   gopflip    -rmbgopflip    0038  GPU-composited display flips (on in a normal install)
 #   cppc       -rmbcppc-epp   -     MendocinoPowerManagement's CPPC/EPP user client (power-mendocino.sh cppc-on)
 #   hdmidiag   -rmbhdmidiag   0074  HDMI research: HPD/DIG/PHY log (0073) + the monitor's EDID over DDC2 (0074)
-#   hdmiout    -rmbhdmiout    0077  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|h|d|0 (census, DMUB ping,
-#                                   HDMI / DVI test pattern on pipe 1, off); includes hdmidiag's log
+#   hdmiout    -rmbhdmiout    0078  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|g|h|d|0 (census, DMUB ping,
+#                                   GOP ring + DIG0/DIG1 dump, HDMI / DVI test pattern on pipe 1, off); includes hdmidiag's log
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
 # in ~/Radeon610M-kexts), --efi DISK, --yes.
@@ -37,7 +37,7 @@ feature_arg() {
     gopflip) echo "-rmbgopflip 38" ;;
     cppc) echo "-rmbcppc-epp 0" ;;
     hdmidiag) echo "-rmbhdmidiag 74" ;;
-    hdmiout) echo "-rmbhdmiout 77" ;;
+    hdmiout) echo "-rmbhdmiout 78" ;;
     *) return 1 ;;
   esac
 }

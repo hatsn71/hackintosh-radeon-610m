@@ -1,0 +1,171 @@
+From 9736e7dfc9485a2ed60c0e976143c4e187452c1d Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:04:05 +0700
+Subject: [PATCH] hdmiout: dump the GOP's own inbox-1 commands and DIG0/DIG1
+ (0078)
+
+0077 on the V14 G4 AMN (rmb-hdmi=h): all seven steps logged, OTG1 ran at
+1080p on DP DTO1 (7 frames in 100 ms) and the three VBIOS commands
+(SET_PIXEL_CLOCK, DIGX_ENCODER_CONTROL STREAM_SETUP, DIG1_TRANSMITTER_
+CONTROL ENABLE) were consumed, each in 1 ms. Nothing they should do
+happened: OTG1 PIXEL_RATE stayed 8000c090 (still on the DTO), DIG1 BE_EN
+100, CLKPAT 63, PHYBSYMCLK 0. The Xiaomi showed "no signal"; its HPD
+dropped and came back every ~6.5 s and the EDID stopped answering after
+50 s. The firmware the GOP started takes these commands but does not run
+them, or not in this format.
+
+Read only. At the first poll (before any request of ours) INBOX1_WPTR is
+kept; slots [0, WPTR) hold the commands the GOP sent to light the eDP
+(12 or 15 in recent boots: wptr 300 or 3c0). Logged at start and on
+rmb-hdmi=g, each with its header decoded (type, sub type, ret, multi,
+reg based, payload bytes, name) and its 16 dwords, plus how many slots
+after them are non-zero. Then DIG0 (eDP, lit) and DIG1 (HDMI) blocks,
+0x554b / 0x564b + 0..0x53, and LINKA/B, PHYA/B SYMCLK, OTG0/1 PIXEL_RATE.
+Nothing is written.
+
+Kext label 0078.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 89 ++++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 89 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index b9906e3..d5574d2 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4209,6 +4209,7 @@ void edidLog(const char *why) {
+ // the CPU never reads or writes PHY B's UNIPHY/RDPCS registers. Nothing runs unless asked at run time:
+ //   sudo nvram rmb-hdmi=c   census only (DMUB mailbox, pipe 1, DIG1), read only
+ //   sudo nvram rmb-hdmi=p   census + two DMUB queries (QUERY_FEATURE_CAPS, VBIOS QUERY_DP_ALT phy 2)
++//   sudo nvram rmb-hdmi=g   census + the GOP's own inbox-1 commands + DIG0/DIG1 dump, read only (0078; also at start)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -4358,6 +4359,87 @@ void census(const char *when) {
+ 	    r(PhyBSymclk));
+ }
+ 
++// Patch 0078: what the GOP itself sent the firmware. 0077's enable had all three VBIOS commands consumed
++// in 1 ms with no effect (PIXEL_RATE still on the DTO, DIG1 BE_EN 100, PHYBSYMCLK 0), so the command
++// format this firmware acts on is read back from the GOP's own commands: slots [0, WPTR) of inbox 1 as
++// found at the first poll, before any request of ours. Read only, like the DIG0 (eDP, lit) / DIG1 dump.
++uint32_t gGopWptr = ~0u;  // INBOX1_WPTR at the first poll
++const char *cmdName(uint32_t h) {
++	uint32_t type = h & 0xFF, sub = (h >> 8) & 0xFF;
++	if (type == 128)
++		switch (sub) {  // dmub_cmd_vbios_type
++			case 0: return "VBIOS DIGX_ENCODER_CONTROL";
++			case 1: return "VBIOS DIG1_TRANSMITTER_CONTROL";
++			case 2: return "VBIOS SET_PIXEL_CLOCK";
++			case 3: return "VBIOS ENABLE_DISP_POWER_GATING";
++			case 15: return "VBIOS LVTMA_CONTROL";
++			case 26: return "VBIOS TRANSMITTER_QUERY_DP_ALT";
++			case 28: return "VBIOS DOMAIN_CONTROL";
++			default: return "VBIOS ?";
++		}
++	switch (type) {  // dmub_cmd_type
++		case 0: return "NULL";
++		case 1: return "REG_SEQ_READ_MODIFY_WRITE";
++		case 2: return "REG_SEQ_FIELD_UPDATE_SEQ";
++		case 3: return "REG_SEQ_BURST_WRITE";
++		case 4: return "REG_REG_WAIT";
++		case 6: return "QUERY_FEATURE_CAPS";
++		case 64: return "PSR";
++		case 66: return "ABM";
++		case 69: return "HW_LOCK";
++		case 70: return "DP_AUX_ACCESS";
++		case 72: return "IDLE_OPT";
++		case 73: return "CLK_MGR";
++		case 74: return "PANEL_CNTL";
++		default: return "?";
++	}
++}
++void gopRing(const char *when) {
++	Ring rg;
++	if (!ringMap(rg, false))
++		return;
++	uint32_t wp = r(Inbox1Wptr), end = gGopWptr;
++	if (end == ~0u || end > rg.size || (end & 63))
++		end = wp <= rg.size && !(wp & 63) ? wp : 0;
++	LOG("hdmiout: GOP ring %s: %u commands in [0, %x); wptr now %x rptr %x size %x", when, end / 64, end, wp, r(Inbox1Rptr), rg.size);
++	for (uint32_t o = 0; o < end; o += 64) {
++		uint32_t v[16];
++		for (int i = 0; i < 16; i++)
++			v[i] = reinterpret_cast<volatile uint32_t *>(rg.p + o)[i];
++		LOG("hdmiout: GOP [%03x] type %u sub %u%s%s%s payload %u %s: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
++		    o, v[0] & 0xFF, (v[0] >> 8) & 0xFF, (v[0] >> 16) & 1 ? " ret" : "", (v[0] >> 17) & 1 ? " multi" : "",
++		    (v[0] >> 18) & 1 ? " regbased" : "", (v[0] >> 24) & 0x3F, cmdName(v[0]), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
++		    v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
++	}
++	uint32_t nz = 0, first = ~0u;  // slots after the GOP's: ours (p/h/d/0) or older contents
++	for (uint32_t o = end; o < rg.size; o += 64) {
++		uint32_t any = 0;
++		for (int i = 0; i < 16; i++)
++			any |= reinterpret_cast<volatile uint32_t *>(rg.p + o)[i];
++		if (any) {
++			nz++;
++			if (first == ~0u)
++				first = o;
++		}
++	}
++	LOG("hdmiout: GOP ring %s: %u non-zero slots after [%x]%s%x", when, nz, end, nz ? ", first at " : ", none ", nz ? first : 0);
++	ringUnmap(rg);
++}
++// DIG0 (eDP, UNIPHY A, lit by the GOP) and DIG1 (HDMI, UNIPHY B) blocks 0x554b / 0x564b + 0..0x53, 12 per
++// line, then LINKA/B and PHYA/B SYMCLK (0073's addresses) and both pixel rates. Read only.
++void digCompare(const char *when) {
++	for (uint32_t d = 0; d < 2; d++)
++		for (uint32_t i = 0; i < 0x54; i += 12) {
++			uint32_t b = 0x554b + 0x100 * d + i, v[12] = {};
++			for (uint32_t k = 0; k < 12 && i + k < 0x54; k++)
++				v[k] = r(b + k);
++			LOG("hdmiout: DIG%u %s +%02x (%x): %x %x %x %x %x %x %x %x %x %x %x %x", d, when, i, b, v[0], v[1], v[2], v[3], v[4], v[5],
++			    v[6], v[7], v[8], v[9], v[10], v[11]);
++		}
++	LOG("hdmiout: DIG %s: LINKA %x LINKB %x; PHYASYMCLK %x PHYBSYMCLK %x; OTG0 PIXEL_RATE %x OTG1 PIXEL_RATE %x", when, r(LinkB - 1),
++	    r(LinkB), r(PhyBSymclk - 1), r(PhyBSymclk), r(Rate0), r(Rate1));
++}
++
+ void ping() {
+ 	Ring rg;
+ 	if (!ringMap(rg, true))
+@@ -4603,8 +4685,12 @@ void poll() {
+ 	int v = request();
+ 	if (gLast == -2) {
+ 		gLast = v;
+-		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, h HDMI, d DVI, 0 off)%s", v >= 0 ? "; rmb-hdmi present at boot: ignored" : "");
++		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, h HDMI, d DVI, 0 off)%s",
++		    v >= 0 ? "; rmb-hdmi present at boot: ignored" : "");
+ 		census("at start");
++		gGopWptr = r(Inbox1Wptr);  // 0078: before any command of ours, slots [0, WPTR) are the GOP's
++		gopRing("at start");
++		digCompare("at start");
+ 		return;
+ 	}
+ 	if (v == gLast)
+@@ -4616,6 +4702,7 @@ void poll() {
+ 	switch (v) {
+ 		case 'c': census("on request"); break;
+ 		case 'p': census("on request"); ping(); break;
++		case 'g': census("on request"); gopRing("on request"); digCompare("on request"); break;  // 0078, read only
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+ 		case '0': disable(); break;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index e3d4580..64b0778 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0077, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0078, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

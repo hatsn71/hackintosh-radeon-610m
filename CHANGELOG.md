@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the firmware takes our VBIOS commands but does nothing (2026-12-16)
+
+- First run of `0077` (`rmb-hdmi=h`, Xiaomi P24FBA-RAGL, 1920x1080 at 148.5 MHz): all seven steps logged. OTG1 ran on DP DTO1 (7 frames in 100 ms), OPP1 + DPG and ODM1 -> OPP1 were set, DIG1 FE was on OTG1. `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL STREAM_SETUP` and `DIG1_TRANSMITTER_CONTROL ENABLE` were each consumed in 1 ms, but nothing changed: OTG1 `PIXEL_RATE` stayed `8000c090` (still on the DTO), DIG1 `BE_EN 100`, `CLKPAT 63`, `PHYBSYMCLK 0`. The monitor said "no signal"; its HPD dropped and came back every ~6.5 s and the EDID stopped answering after ~50 s.
+- The kernel panics that day (11:27 and 11:47, and one the evening before, before any HDMI code) are all the same NULL dereference in `AirportMtkBtPatcher` 2.4.3 (`newHostDeviceRequest + 0x2d4`, `CR2 0x1f8`, from `bluetoothd`); the 11:47 one came in a boot where pipe 1 was never touched. Not this driver.
+- Patch `0078` (kext label `0078`), read only: at the first poll it keeps `INBOX1_WPTR` and logs the GOP's own inbox-1 commands (slots `[0, WPTR)`: 12 or 15 in recent boots) with their headers decoded, then the DIG0 (eDP) and DIG1 blocks and LINKA/B, PHYA/B SYMCLK. Again on `sudo nvram rmb-hdmi=g`. `features.sh on hdmiout` now needs `0078`. Built from the full series (sha256 `8341023d821f47a59f1e643bcbe8714d7390d714beb167b13290129aa24c1616`), staged in `~/Radeon610M-kexts/0078`.
+
 ### HDMI bring-up: the DMUB ping is let through (2026-12-16)
 
 - First run of `0076` (`rmb-hdmi=p`): inbox 1 found in DMCUB region 4 (region size `0x10000`, MC `f47fe00000` = VRAM `+7fe00000`, physical `43fe00000`) and mapped; `QUERY_FEATURE_CAPS` written at `[3c0]`. The stage-3 filter then dropped the `INBOX1_WPTR` write (`dropped write 3696 = 400`): the ping never opened the filter (enable and disable do). The firmware never saw the command; the 500 ms wait marked DMUB as stuck for that boot. A driver bug, not a firmware answer.
