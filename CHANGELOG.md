@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: a watchdog on the Linux firmware (2026-12-16)
+
+- `0085`'s hang decoded: `DMCUB_INTERRUPT_STATUS 70` = inbox 1 ready/done and outbox 0 ready pending, so the firmware had stopped serving its inbox.
+- Patch `0086` (kext label `0086`): while the Linux firmware runs, every 500 ms the driver drains `OUTBOX1` (the firmware's notifications, which Linux reads from its outbox interrupt and we never read; they are logged) and pings the firmware with GPINT `GET_FW_VERSION` (2 ms limit). The first time the ping is not answered, the log gets how long after `L` it happened, the HPD sense of HPD0-4, `fwDiag` and the trace buffer; the firmware is then marked stuck. `fwDiag` now decodes `INTERRUPT_STATUS` and shows `OUTBOX1`. `features.sh on hdmiout` now needs `0086`. sha256 `d61fce81100fa0379f1544f10c8dabd70f0364b60ead45d9227d3c2722b47376`.
+
 ### HDMI bring-up: without the VBIOSSMC messages the firmware still hangs (2026-12-16)
 
 - First run of `0085` (`L` 133 s after boot, no VBIOSSMC messages, boot options `0xc0`): GPINT `GET_FW_VERSION` acked (`06001900`) and `QUERY_FEATURE_CAPS` consumed in 1 ms. Its reply came back unchanged, `ret_status` still 1 (Linux takes the reply only once the firmware has cleared it), so the firmware did not answer it. One more trace entry (code `16`) followed about 4 ms later. Five seconds later `TRANSMITTER_CONTROL INIT` was not consumed and GPINT was no longer acked: the firmware had hung on its own, so the mailbox collision was not the cause.
