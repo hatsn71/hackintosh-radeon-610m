@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: Linux's DMCUB firmware runs (2026-12-16)
+
+- First run of `0080` (`rmb-hdmi=L`, 185 s after boot): the GOP's DMCUB stopped (`STOP_FW` answered `deaddead` in 15 us). The PSP took `LOAD_IP_FW` type 35 (`dcn_3_1_6_dmcub`, `0x34910` bytes through the staging buffer `f4_0fc00000`): TOS status 0. The PSP set CW0 itself to the new code in our TMR (physical `43f700000`, top `3470f` = Linux's `0x34710` bytes of code) and CW1 to `43f734800` (`0xcb8f0`). After the windows, mailboxes and boot options (`SCRATCH14 = 0x60`) and the release, `SCRATCH0` read **3** (`dal_fw` + `mailbox_rdy`) within 5 ms: the Linux firmware runs. Inbox 1 now sits in CW4 (`64000000`).
+- `QUERY_FEATURE_CAPS` with `ret_status` was consumed in 1 ms, but the reply came back unchanged (all zero after the header); not conclusive.
+- VBIOSSMC `DisallowZstatesEntry` (`0x16`) answered `0xfe` (unknown command, so the message number differs on this SMU); `SetDisplayIdleOptimizations(0)` answered 1. Z10 is still off through the boot option.
+- The eDP kept running (OTG0 unchanged), and no errors appeared in the log afterwards.
+
 ### HDMI bring-up: Linux's DMCUB firmware on request (2026-12-16)
 
 - **First build of `0080` did not boot** (13:17 and 13:18, both `[PPLIB] Failed to send PPLIB IRI to Accelerator` in `AmdPowerPlayHelper::powerUp` from `enableController`): `pspLoadIpFw` sat inside `firmware.cpp`'s anonymous namespace, so the kext had an undefined symbol, did not load, and the AMD framebuffer ran without the `gopfb` hooks. `ld -kext` accepts undefined symbols, so the build looked clean. Fixed (the function is outside the namespace; the kext's undefined symbols are again exactly `0079`'s), and `build-mac.sh` now fails when the kext has an undefined symbol not listed in `setup/kext-undefined.txt`. The user booted from the USB EFI meanwhile.
