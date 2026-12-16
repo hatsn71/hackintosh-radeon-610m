@@ -1,0 +1,106 @@
+From 9c9db3cbe5e38964797d011f1e54df4b7c7578b3 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:54:49 +0700
+Subject: [PATCH] hdmiout: dump the Linux DMCUB firmware's trace buffer (0084)
+
+0083 on the V14 G4 AMN (L, h, f): GPINT GET_FW_VERSION answers 06001900
+(the Linux blob, alive). After SET_PIXEL_CLOCK every DCCG register it
+should touch is still 0: OTG0/1_PHYPLL_PIXEL_RATE_CNTL 0, PHYPLLA/B_
+PIXCLK_RESYNC_CNTL 0. With DP DTO1 off OTG1 runs at 1200.35 MHz (485
+frames/s at 2200x1125). DIG_CLOCK_PATTERN 0x1F and the DIG_START pulse
+took (CLKPAT 1f), DIG1 BE_EN stays 100. OUTBOX0 WPTR grows by 0x10 (one
+16-byte trace entry) per VBIOS command: the firmware logs each one.
+
+fwTrace (read only) logs the trace buffer header and the last 48 entries
+up to OUTBOX0 WPTR (trace_code, tick_count, param0, param1) after L,
+after the enable, and on rmb-hdmi=f.
+
+Kext label 0084.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 33 ++++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 598cae2..4d4583d 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4623,6 +4623,27 @@ void cwLog(const char *when) {
+ 	    r(Inbox1Base), r(Inbox1Size), r(Inbox1Wptr), r(Inbox1Rptr), r(D + 0x1d8), r(D + 0x1d9), r(D + 0x1dc), r(D + 0x1dd), r(DmcubCntl),
+ 	    r(D + 0x200), r(DmcubScratch0), r(D + 0x1f1));
+ }
++// Patch 0084: the Linux firmware's trace buffer (CW5 / REGION5 at VRAM +7fe50000, ours since L). 0083: OUTBOX0
++// WPTR grows by 0x10 (one 16-byte entry) for each VBIOS command, so the firmware reports something per command.
++// Header dwords (struct dmcub_trace_buf: entry_count, clk_freq), then the entries from TRACE_BUFFER_ENTRY_OFFSET
++// (16) up to OUTBOX0 WPTR: trace_code, tick_count, param0, param1 (dmub_trace_buffer.h). Read only.
++void fwTrace(const char *tag) {
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(Fw5, 0x10100, &p);
++	if (!m) {
++		LOG("hdmiout: %s trace: buffer not mapped", tag);
++		return;
++	}
++	auto d = [p](uint32_t o) { return *reinterpret_cast<volatile uint32_t *>(p + o); };
++	uint32_t wp = r(D + 0x1da), n = wp / 16, first = n > 48 ? n - 48 : 0;
++	LOG("hdmiout: %s trace: OUTBOX0 w %x r %x = %u entries; header %08x %08x %08x %08x", tag, wp, r(D + 0x1db), n, d(0), d(4), d(8), d(12));
++	for (uint32_t i = first; i < n && 16 + i * 16 + 16 <= 0x10010; i++) {
++		uint32_t o = 16 + i * 16;
++		LOG("hdmiout: %s trace %2u: code %08x tick %08x p0 %08x p1 %08x", tag, i, d(o), d(o + 4), d(o + 8), d(o + 12));
++	}
++	OSSafeReleaseNULL(m);
++}
++
+ void dmubLoad() {
+ 	if (gLinuxDmub && !gDmubStuck) {
+ 		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
+@@ -4728,6 +4749,7 @@ void dmubLoad() {
+ 		gDmubStuck = false;
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
++		fwTrace("L");         // 0084: what the firmware logged while it started
+ 	} while (false);
+ 	gDmubLoadWrites = false;
+ 	gHdmiOutWrites = false;
+@@ -4960,6 +4982,8 @@ void enable(bool hdmi) {
+ 		IOSleep(200);
+ 		clkLog("7 after TRANSMITTER ENABLE");
+ 		otgRate("7");
++		if (gLinuxDmub)
++			fwTrace("7");  // 0084
+ 		LOG("hdmiout: 7 lit (%s): %s", hdmi ? "HDMI" : "DVI", ok ? "transmitter enabled" : "transmitter command NOT consumed");
+ 	} while (false);
+ 	census("after enable");
+@@ -5049,7 +5073,14 @@ void poll() {
+ 		case 'g': census("on request"); gopRing("on request"); digCompare("on request"); break;  // 0078, read only
+ 		case 'v': fwVersion("on request"); break;  // 0079, read only
+ 		case 'L': dmubLoad(); break;              // 0080: Linux DMCUB firmware
+-		case 'f': clkLog("f"); otgRate("f"); if (gLinuxDmub) fwVersionGpint("f"); break;  // 0083: clocks, OTG1 rate, fw version
++		case 'f':  // 0083: clocks, OTG1 rate, fw version; 0084: + the firmware's trace buffer
++			clkLog("f");
++			otgRate("f");
++			if (gLinuxDmub) {
++				fwVersionGpint("f");
++				fwTrace("f");
++			}
++			break;
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+ 		case '0': disable(); break;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 7140ae7..bae8c93 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0083, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0084, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

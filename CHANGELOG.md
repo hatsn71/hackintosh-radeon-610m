@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### HDMI bring-up: the Linux firmware answers, its SET_PIXEL_CLOCK touches no DCCG register (2026-12-16)
+
+- First run of `0083` (`L`, `h`, `f`): GPINT `GET_FW_VERSION` answers `06001900`, so the Linux firmware is alive and answers GPINT. After `SET_PIXEL_CLOCK`, `OTG0/1_PHYPLL_PIXEL_RATE_CNTL` and `PHYPLLA/B_PIXCLK_RESYNC_CNTL` are all still 0. With DP DTO1 off, OTG1 runs at 1200.35 MHz (485 frames/s). `DIG_CLOCK_PATTERN 0x1F` and the `DIG_START` pulse took (`CLKPAT 1f`); `BE_EN` stays 100. `OUTBOX0 WPTR` grows by one 16-byte trace entry per VBIOS command.
+- Patch `0084` (kext label `0084`): logs the firmware's trace buffer (header, then the last 48 entries up to `OUTBOX0 WPTR`) after `L`, after the enable and on `rmb-hdmi=f`. Read only. sha256 `da0577034e2fa44a2171cd02519ef5a0897aa9c6b856c744a01389dc0cd882d7`. `features.sh on hdmiout` now needs `0084`.
+
 ### HDMI bring-up: checked against Linux source, clock and DIG diagnostics (2026-12-16)
 
 - Read from Linux master (`command_table2.c`, `dce_clock_source.c`, `dcn31_dccg.c`, `dcn30_dio_stream_encoder.c`, `dcn10_link_encoder.c`, `link_hwss_dio.c`, `dcn316_resource.c`, `dcn_3_1_6` registers): every field of `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL` and `DIG1_TRANSMITTER_CONTROL` now matches what Linux sends. The 610M VBIOS has no DIG or pixel-clock ATOM tables, so Linux takes the fallback paths (encoder v1.5, transmitter v1.7, pixel clock v1.7) with `dmub_command_table`, which `dcn316` sets. `dcn31_program_pix_clk` only clears `PIPE_DTO_SRC_SEL` for TMDS. Linux never writes `OTGn_PHYPLL_PIXEL_RATE_CNTL`, `DIG_ENABLE` or `DIG_SYMCLK_FE_ON`: the firmware's commands own them.
