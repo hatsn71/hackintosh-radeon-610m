@@ -1,0 +1,139 @@
+From 6175be492c9775e49803bb8af8cfbd3f50cbe587 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 16:20:08 +0700
+Subject: [PATCH] hdmiout: L as Linux dm_dmub_hw_init, no VBIOSSMC; firmware
+ diagnostics (0085)
+
+0084 on the V14 G4 AMN: L 97 s after boot, the Linux firmware wrote its
+15 start-up trace entries (1, ed, ea/eb/ec for PHY 0/1/2/4, 11) and then
+answered nothing: GPINT not acked, QUERY_FEATURE_CAPS and TRANSMITTER
+INIT not consumed, DMCUB_CNTL 900c6. The same image hung in
+SET_PIXEL_CLOCK in 0081 and ran in 0080/0082/0083: random.
+
+Against Linux amdgpu_dm_dmub.c (dm_dmub_hw_init) and dmub_dcn31.c:
+- 0080-0084 sent VBIOSSMC DisallowZstatesEntry (0xfe: unknown on this
+  SMU) and SetDisplayIdleOptimizations(0) 5 ms after the release, while
+  the firmware starts; vbiosSmcSend clears the response register first,
+  and the firmware may use the same mailbox. Linux sends neither there.
+  Dropped.
+- boot options: Linux's params for DCN 3.1.6 give enable_dpia (bit 7)
+  only; skip_phy_init_panel_sequence (bit 5) is not set. SCRATCH14 is now
+  bit 7 + z10_disable (bit 6, kept for the eDP; dcn316 has
+  debug.disable_z10).
+- fwDiag, as dmub_dcn31_get_diagnostic_data: CNTL/CNTL2, SEC_CNTL,
+  INTERRUPT_STATUS, TIMER, GPINT_DATAIN1, the undefined-address /
+  instruction-fetch / data-write fault addresses, inbox 1 pointers,
+  SCRATCH0-15 and the VBIOSSMC mailbox. Logged after L, on rmb-hdmi=f
+  and whenever a command is not consumed.
+
+Kext label 0085.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 33 +++++++++++++++++++++++++++------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 4d4583d..b78f4af 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4309,6 +4309,7 @@ void ringUnmap(Ring &rg) {
+ 
+ // One 64-byte command (header in c[0]) at the hardware WPTR, wait until the firmware has consumed it
+ // (RPTR == new WPTR, like dmub_srv_wait_for_idle). reply = the slot afterwards (commands with ret_status).
++void fwDiag(const char *tag);  // 0085, defined below
+ bool gDmubStuck;
+ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
+ 	if (gDmubStuck) {
+@@ -4341,8 +4342,10 @@ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
+ 			reply[i] = slot[i];
+ 	LOG("hdmiout: DMUB %s (%08x %08x %08x %08x) at [%x]: %s after %u ms, rptr %x, SCRATCH0 %x", what, c[0], c[1], c[2], c[3], wp,
+ 	    ok ? "done" : "NOT CONSUMED", ms, r(Inbox1Rptr), r(DmcubScratch0));
+-	if (!ok)
++	if (!ok) {
+ 		gDmubStuck = true;
++		fwDiag(what);  // 0085
++	}
+ 	return ok;
+ }
+ 
+@@ -4357,6 +4360,18 @@ void clkLog(const char *tag) {
+ 	    " OUTBOX0 w %x r %x; SCRATCH0 %x SCRATCH7 %x", tag, r(Rate1), r(0x147), r(0x143), r(0x100), r(0x101), r(DigFe), r(DigBe), r(DigBeEn),
+ 	    r(DigClkPat), r(D + 0x1da), r(D + 0x1db), r(DmcubScratch0), r(D + 0x1ea));
+ }
++// Patch 0085: what Linux dmub_dcn31_get_diagnostic_data reads when the firmware misbehaves: the three fault
++// addresses (UNDEFINED_ADDRESS 0x1fa, INST_FETCH 0x1cc, DATA_WRITE 0x1cd), SEC_CNTL (0x1ce), INTERRUPT_STATUS
++// (0x1c7), TIMER (0x1fd), GPINT_DATAIN1, CNTL (ENABLE bit 16, PWAIT_MODE_STATUS bit 20) and SCRATCH0-15; plus the
++// VBIOSSMC mailbox (MP1 C2PMSG_67/83/91: message, argument, response) the firmware may share. Read only.
++void fwDiag(const char *tag) {
++	LOG("hdmiout: %s fw diag: CNTL %x CNTL2 %x SEC_CNTL %x INT_STATUS %x TIMER %x GPINT %x; faults undef %x ifetch %x dwrite %x;"
++	    " inbox1 w %x r %x; VBIOSSMC msg %x arg %x resp %x", tag, r(DmcubCntl), r(D + 0x200), r(D + 0x1ce), r(D + 0x1c7), r(D + 0x1fd),
++	    r(D + 0x1f8), r(D + 0x1fa), r(D + 0x1cc), r(D + 0x1cd), r(Inbox1Wptr), r(Inbox1Rptr), r(0x16283), r(0x16293), r(0x1629b));
++	LOG("hdmiout: %s fw diag: SCRATCH0-15 %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", tag, r(D + 0x1e3), r(D + 0x1e4), r(D + 0x1e5),
++	    r(D + 0x1e6), r(D + 0x1e7), r(D + 0x1e8), r(D + 0x1e9), r(D + 0x1ea), r(D + 0x1eb), r(D + 0x1ec), r(D + 0x1ed), r(D + 0x1ee),
++	    r(D + 0x1ef), r(D + 0x1f0), r(D + 0x1f1), r(D + 0x1f2));
++}
+ // OTG1's real pixel clock: frames over one second at the programmed totals.
+ void otgRate(const char *tag) {
+ 	uint32_t f0 = r(OtgFrames) & 0xFFFFFF;
+@@ -4722,8 +4737,10 @@ void dmubLoad() {
+ 		w(D + 0x1dd, 0x10000 - 0x2000);
+ 		w(D + 0x1d8, 0xA0000000u + 16);  // setup_outbox0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
+ 		w(D + 0x1d9, 0x10010 - 16);
+-		// 4
+-		w(D + 0x1f1, 1u << 6 | 1u << 5);
++		// 4. 0085: as dmub_dcn31_enable_dmub_boot_options with amdgpu_dm_dmub.c's params for DCN 3.1.6: enable_dpia
++		// (bit 7, disable_dpia is 0) and nothing else; skip_phy_init_panel_sequence (bit 5, 0080-0084) is not set by
++		// Linux here. z10_disable (bit 6) stays: dcn316 has debug.disable_z10 ("hw not support it") and the eDP lives.
++		w(D + 0x1f1, 1u << 7 | 1u << 6);
+ 		cwLog("before release");
+ 		LOG("hdmiout: L: windows set (VRAM zeroed %s, VBIOS %s)", z ? "ok" : "NOT ALL", rom ? "in CW3" : "missing");
+ 		// 5
+@@ -4731,9 +4748,11 @@ void dmubLoad() {
+ 		w(DmcubCntl, r(DmcubCntl) | 1u << 16 | 1u << 19);
+ 		w(D + 0x200, r(D + 0x200) & ~1u);
+ 		IOSleep(5);
+-		uint32_t z1 = vbiosSmcSend(0x16, 0), z2 = vbiosSmcSend(0x12, 0);
+-		LOG("hdmiout: L: released; after 5 ms SCRATCH0 %x; VBIOSSMC DisallowZstatesEntry %x, SetDisplayIdleOptimizations(0) %x",
+-		    r(DmcubScratch0), z1, z2);
++		// 0085: no VBIOSSMC messages here any more. 0080-0084 sent DisallowZstatesEntry (0x16, unknown on this SMU:
++		// 0xfe) and SetDisplayIdleOptimizations(0) 5 ms after the release, while the firmware starts and may use
++		// the same mailbox; vbiosSmcSend clears the response register first. Linux sends neither at this point,
++		// and the firmware hung at random points in 0081 and 0084.
++		LOG("hdmiout: L: released; after 5 ms SCRATCH0 %x", r(DmcubScratch0));
+ 		// 6
+ 		uint32_t ms = 0;
+ 		while ((r(DmcubScratch0) & 3) != 3 && ms < 1000) {
+@@ -4749,6 +4768,7 @@ void dmubLoad() {
+ 		gDmubStuck = false;
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
++		fwDiag("L");          // 0085
+ 		fwTrace("L");         // 0084: what the firmware logged while it started
+ 	} while (false);
+ 	gDmubLoadWrites = false;
+@@ -5080,6 +5100,7 @@ void poll() {
+ 				fwVersionGpint("f");
+ 				fwTrace("f");
+ 			}
++			fwDiag("f");  // 0085
+ 			break;
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index bae8c93..4dc306c 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0084, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0085, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
