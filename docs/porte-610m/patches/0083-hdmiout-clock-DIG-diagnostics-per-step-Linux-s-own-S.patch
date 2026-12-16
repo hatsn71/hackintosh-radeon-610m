@@ -1,0 +1,185 @@
+From 8f026e5e50f8e5cbe870a87ac9cfb45697106f42 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:33:36 +0700
+Subject: [PATCH] hdmiout: clock/DIG diagnostics per step, Linux's own
+ STREAM_SETUP registers (0083)
+
+0082 on the V14 G4 AMN (L, then h): TRANSMITTER_CONTROL INIT,
+SET_PIXEL_CLOCK, STREAM_SETUP and TRANSMITTER_CONTROL ENABLE each
+consumed in 1 ms, no hang. Still DIG1 BE_EN 100 (no DIG_ENABLE), FE
+without SYMCLK_FE_ON, CLOCK_PATTERN 0x63; OTG1 PIXEL_RATE 8000c000
+(OTG1_DIO_FIFO_ERROR set); with DP DTO1 off OTG1 counted 484.8 frames/s
+at 2200x1125, a 1200 MHz pixel clock, not PHY PLL B's 148.5 MHz.
+
+Read from Linux (master): every field of the three commands now matches
+command_table2.c (the 610M VBIOS has no DIG/pixel-clock ATOM tables, so
+Linux takes the *_fallback paths: encoder v1.5, transmitter v1.7, pixel
+clock v1.7); dcn31_program_pix_clk only clears PIPE_DTO_SRC_SEL for TMDS;
+OTGn_PHYPLL_PIXEL_RATE_CNTL is never written by Linux (the firmware's
+SET_PIXEL_CLOCK owns it); DIG_ENABLE and DIG_SYMCLK_FE_ON are never written
+by Linux either (the firmware's TRANSMITTER_CONTROL owns them).
+
+0083:
+- clkLog after SET_PIXEL_CLOCK, after the DTO step, after STREAM_SETUP
+  and after TRANSMITTER ENABLE: OTG1 PIXEL_RATE_CNTL, OTG0/1
+  PHYPLL_PIXEL_RATE_CNTL (0x143/0x147), PHYPLLA/B_PIXCLK_RESYNC_CNTL
+  (0x100/0x101), DIG1 FE/BE/BE_EN/CLOCK_PATTERN, OUTBOX0 pointers,
+  SCRATCH0/7. Read only.
+- after STREAM_SETUP, what enc3_stream_encoder_hdmi_set_stream_attribute
+  does itself under debug.avoid_vbios_exec_table: DIG_CLOCK_PATTERN 0x1F
+  (Linux: "default value 0x63 does not work"), DIG_START 1 -> 0 (FIFO
+  reset). DIG1 registers only.
+- OTG1's pixel clock measured over one second after the enable.
+- GPINT GET_FW_VERSION after L (answer in SCRATCH7), to see the firmware
+  answers GPINT.
+- rmb-hdmi=f: clkLog, OTG1 rate and GPINT version on request.
+
+Kext label 0083.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 58 ++++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index ac616ca..598cae2 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4213,6 +4213,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=g   census + the GOP's own inbox-1 commands + DIG0/DIG1 dump, read only (0078; also at start)
+ //   sudo nvram rmb-hdmi=v   which DMCUB firmware runs (CW0/CW1, metadata, vs the Linux blob), read only (0079; also at start)
+ //   sudo nvram rmb-hdmi=L   stop the GOP's DMCUB, have the PSP load Linux's, bring it up (0080; writes; then h)
++//   sudo nvram rmb-hdmi=f   clock routing + DIG state, OTG1's measured pixel clock, GPINT firmware version (0083)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -4345,6 +4346,46 @@ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
+ 	return ok;
+ }
+ 
++// Patch 0083: the clock and DIG state a TMDS stream depends on, after each firmware step (dcn_3_1_6 regs):
++// OTG1_PIXEL_RATE_CNTL (0x144: source, DP_DTO1_ENABLE, PIPE1_DTO_SRC_SEL, DIO_FIFO_ERROR 14-15, DIO_ERROR_COUNT
++// 16-27), OTG0/1_PHYPLL_PIXEL_RATE_CNTL (0x143/0x147, which PHY PLL feeds the OTG; Linux never writes them,
++// the firmware's SET_PIXEL_CLOCK does), PHYPLLA/B_PIXCLK_RESYNC_CNTL (0x100/0x101, PIXCLK_ENABLE bit 8), DIG1 FE
++// (SYMCLK_FE_ON bit 24) / BE / BE_EN (DIG_ENABLE bit 0) / CLOCK_PATTERN, the trace outbox (OUTBOX0 WPTR) and
++// SCRATCH0/7. Read only.
++void clkLog(const char *tag) {
++	LOG("hdmiout: %s clocks: OTG1 PIXEL_RATE %x PHYPLL %x (OTG0 %x); PHYPLLA_RESYNC %x PHYPLLB_RESYNC %x; DIG1 FE %x BE %x BE_EN %x CLKPAT %x;"
++	    " OUTBOX0 w %x r %x; SCRATCH0 %x SCRATCH7 %x", tag, r(Rate1), r(0x147), r(0x143), r(0x100), r(0x101), r(DigFe), r(DigBe), r(DigBeEn),
++	    r(DigClkPat), r(D + 0x1da), r(D + 0x1db), r(DmcubScratch0), r(D + 0x1ea));
++}
++// OTG1's real pixel clock: frames over one second at the programmed totals.
++void otgRate(const char *tag) {
++	uint32_t f0 = r(OtgFrames) & 0xFFFFFF;
++	uint64_t t0 = mach_absolute_time();
++	IOSleep(1000);
++	uint32_t f1 = r(OtgFrames) & 0xFFFFFF;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	uint32_t df = (f1 - f0) & 0xFFFFFF, ht = (r(OtgHTotal) & 0x7FFF) + 1, vt = (r(OtgVTotal) & 0x7FFF) + 1;
++	uint64_t mhz100 = ns ? (uint64_t)df * ht * vt * 100000ull / ns : 0;  // MHz x 100
++	LOG("hdmiout: %s OTG1 rate: %u frames in %llu ms at %ux%u = %llu.%02llu MHz pixel clock (CONTROL %x)", tag, df, ns / 1000000, ht, vt,
++	    mhz100 / 100, mhz100 % 100, r(OtgControl));
++}
++// DMUB_GPINT__GET_FW_VERSION (command 1) through DMCUB_GPINT_DATAIN1 (status 1 in bits 28-31, command in 16-27; the
++// firmware clears the status when done), answer in SCRATCH7 (dmub_dcn31_set_gpint / get_gpint_response).
++void fwVersionGpint(const char *tag) {
++	gDmubLoadWrites = true;
++	w(D + 0x1f8, 1u << 28 | 1u << 16);
++	uint32_t us = 0;
++	while ((r(D + 0x1f8) >> 28) && us < 10000) {
++		IODelay(10);
++		us += 10;
++	}
++	bool ack = !(r(D + 0x1f8) >> 28);
++	LOG("hdmiout: %s GPINT GET_FW_VERSION: %s after %u us, SCRATCH7 %08x", tag, ack ? "acked" : "NOT acked", us, r(D + 0x1ea));
++	w(D + 0x1f8, 0);
++	gDmubLoadWrites = false;
++}
++
+ void census(const char *when) {
+ 	LOG("hdmiout: census %s: DMCUB CNTL %x SCRATCH0 %x; inbox1 base %x size %x wptr %x rptr %x; HPD1 %x; DENTIST %x", when,
+ 	    r(DmcubCntl), r(DmcubScratch0), r(Inbox1Base), r(Inbox1Size), r(Inbox1Wptr), r(Inbox1Rptr), r(Hpd1Status), r(Dentist));
+@@ -4686,6 +4727,7 @@ void dmubLoad() {
+ 		gLinuxDmub = true;
+ 		gDmubStuck = false;
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
++		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
+ 	} while (false);
+ 	gDmubLoadWrites = false;
+ 	gHdmiOutWrites = false;
+@@ -4821,6 +4863,7 @@ void enable(bool hdmi) {
+ 		uint32_t pc[16] = {0x10000280, t.pclk * 10, 21u | 0x1Eu << 8 | gMode << 16, 1};  // PLL1, UNIPHY, mode, misc 0; CRTC2, 24 bpp
+ 		bool ok = cmd(rg, pc, nullptr, "VBIOS SET_PIXEL_CLOCK");
+ 		LOG("hdmiout: 2 after SET_PIXEL_CLOCK: PIXEL_RATE %x DTO %u/%u, OTG1 CLOCK %x", r(Rate1), r(Rate1 + 1), r(Rate1 + 2), r(OtgClock));
++		clkLog("2");
+ 		if (!ok)
+ 			break;
+ 		// 0081: for TMDS the driver, not the firmware, takes OTG1 off its DP DTO once the PHY PLL is set
+@@ -4830,6 +4873,7 @@ void enable(bool hdmi) {
+ 		upd(Rate1, 0x1010, 0);
+ 		IOSleep(1);
+ 		LOG("hdmiout: 2b DP DTO1 off (TMDS): PIXEL_RATE %x, OTG1 CLOCK %x", r(Rate1), r(OtgClock));
++		clkLog("2b");
+ 		// 3. OTG1 timing (optc1_program_timing / set_vtg_params / program_global_sync); TMDS: start point 0.
+ 		uint32_t hBs = hT - t.hFp, hBe = hBs - t.hA, vBs = vT - t.vFp, vBe = vBs - t.vA;
+ 		uint32_t vstartup = r(OtgVStartup - Otg0Offset) & 0x3FF;
+@@ -4885,6 +4929,15 @@ void enable(bool hdmi) {
+ 		// (0081: PANEL_8BIT_PER_COLOR = 2, as encoder_control_digx_v1_5 sets for COLOR_DEPTH_888; 0075-0080 sent 0)
+ 		uint32_t ec[16] = {0x0c000080, 1u | 0x0Fu << 8 | gMode << 16 | 4u << 24, t.pclk / 10, 2};  // DIG1, STREAM_SETUP, 4 lanes, 8 bpc
+ 		ok = cmd(rg, ec, nullptr, "VBIOS DIGX_ENCODER_CONTROL STREAM_SETUP");
++		clkLog("6 after STREAM_SETUP");
++		// 0083: what enc3_stream_encoder_hdmi_set_stream_attribute does itself when Linux skips the VBIOS table
++		// (debug.avoid_vbios_exec_table): DIG_CLOCK_PATTERN 0x1F ("default value 0x63 does not work"), then
++		// DIG_START 1 -> 0 to reset the DIG FIFO. The firmware's STREAM_SETUP left CLOCK_PATTERN at 0x63.
++		upd(DigClkPat, 0x3FF, 0x1F);
++		upd(DigFe, 0x400, 0x400);
++		IODelay(1);
++		upd(DigFe, 0x400, 0);
++		IODelay(1);
+ 		upd(DigFe, 0xD0000000u, 0);  // TMDS_PIXEL_ENCODING 4:4:4, TMDS_COLOR_FORMAT 0
+ 		if (hdmi) {
+ 			upd(HdmiControl, 0x3100001F, 0x1 | 0x8 | 0x10);  // KEEPOUT, NO_EXTRA_NULL, PACKET_GEN_VERSION; no deep colour/scramble
+@@ -4905,6 +4958,8 @@ void enable(bool hdmi) {
+ 		upd(DigBe, 0x70000, gMode << 16);  // link_set_dpms_on sets the mode again after enable_link
+ 		gLit = true;
+ 		IOSleep(200);
++		clkLog("7 after TRANSMITTER ENABLE");
++		otgRate("7");
+ 		LOG("hdmiout: 7 lit (%s): %s", hdmi ? "HDMI" : "DVI", ok ? "transmitter enabled" : "transmitter command NOT consumed");
+ 	} while (false);
+ 	census("after enable");
+@@ -4973,7 +5028,7 @@ void poll() {
+ 	int v = request();
+ 	if (gLast == -2) {
+ 		gLast = v;
+-		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, v DMCUB firmware, L load Linux DMCUB, h HDMI, d DVI, 0 off)%s",
++		LOG("hdmiout: armed (rmb-hdmi=c census, p DMUB ping, g GOP ring + DIG0/DIG1, v DMCUB firmware, L load Linux DMCUB, f clocks, h HDMI, d DVI, 0 off)%s",
+ 		    v >= 0 ? "; rmb-hdmi present at boot: ignored" : "");
+ 		census("at start");
+ 		gGopWptr = r(Inbox1Wptr);  // 0078: before any command of ours, slots [0, WPTR) are the GOP's
+@@ -4994,6 +5049,7 @@ void poll() {
+ 		case 'g': census("on request"); gopRing("on request"); digCompare("on request"); break;  // 0078, read only
+ 		case 'v': fwVersion("on request"); break;  // 0079, read only
+ 		case 'L': dmubLoad(); break;              // 0080: Linux DMCUB firmware
++		case 'f': clkLog("f"); otgRate("f"); if (gLinuxDmub) fwVersionGpint("f"); break;  // 0083: clocks, OTG1 rate, fw version
+ 		case 'h': enable(true); break;
+ 		case 'd': enable(false); break;
+ 		case '0': disable(); break;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index fde0a86..7140ae7 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0082, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0083, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+
