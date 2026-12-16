@@ -33,6 +33,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### CPU power: CPPC + EPP profile at every boot (2026-12-16)
 
+- `power-mendocino.sh cppc-on --epp N`: any EPP value 0..255 instead of one of the four profiles (the runner uses `mendocino-pmctl --cppc-epp N`). Test laptop now on **EPP 224**, between `balanced-efficiency` (192) and `efficiency` (255, too sluggish to open apps): `EPP profile EPP 224 (224) applied`, 8/8 threads.
 - MendocinoPowerManagement leaves the P-states alone; without CPPC the processor runs the firmware's policy (boost on). Its CPPC user client (`-rmbcppc-epp`) can switch the 7520U to CPPC autonomous mode (write-once `ENABLE`, min 16, max 166, desired 0) and set the energy/performance preference (EPP).
 - `installer/power-mendocino.sh cppc-on [--profile efficiency|balanced-efficiency|balanced|performance]` adds `-rmbcppc-epp` (`features.sh on cppc`) and a LaunchDaemon (`com.local.mendocino-cppc`, log `/var/log/mendocino-cppc.log`) that runs `mendocino-pmctl --cppc-auto` and `--cppc-profile P` at boot and re-applies P when the CPU reports another EPP (firmware restores it on a wake). `cppc-off` removes both; `cppc-status` shows what the CPU reports.
 - `installer/features.sh`: new feature `cppc` (`-rmbcppc-epp`).
