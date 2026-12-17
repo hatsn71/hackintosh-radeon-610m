@@ -377,9 +377,50 @@ class Mmio:
             return None
         return struct.unpack_from("<I", self.mm, r * 4)[0]
     def vread(self, off, n):
-        if not self.vr or off + n > self.vrsize:
+        if self.vr and off + n <= self.vrsize:
+            return bytes(self.vr[off:off + n])
+        # APU: VRAM is a carve-out of system RAM at DCN_VM_FB_OFFSET << 24 and BAR0 only shows the first 256 MB.
+        # Read-only mmap of /dev/mem (read() is refused above high_memory; the carve-out is "Reserved", so allowed).
+        phys = (self.reg(0x3937) & 0xFFFFFF) << 24
+        if not phys:
             return b""
-        return bytes(self.vr[off:off + n])
+        try:
+            fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+            a = (phys + off) & ~0xFFF
+            m = mmap.mmap(fd, (phys + off + n - a + 0xFFF) & ~0xFFF, mmap.MAP_SHARED, mmap.PROT_READ, offset=a)
+            b = bytes(m[phys + off - a:phys + off - a + n])
+            m.close(); os.close(fd)
+            return b
+        except (OSError, ValueError):
+            return b""
+
+# dmub_cmd.h: header = type:8 sub_type:8 ret_status:1 multi_cmd_pending:1 is_reg_based:1 rsvd:5 payload_bytes:6
+CMD = {0: "NULL", 5: "PLAT_54186_WA", 6: "QUERY_FEATURE_CAPS", 8: "GET_VISUAL_CONFIRM_COLOR", 64: "PSR", 65: "MALL",
+       66: "ABM", 67: "UPDATE_DIRTY_RECT", 68: "UPDATE_CURSOR_INFO", 69: "HW_LOCK", 70: "DP_AUX_ACCESS",
+       71: "OUTBOX1_ENABLE", 72: "IDLE_OPT", 73: "CLK_MGR", 74: "PANEL_CNTL", 75: "CAB_FOR_SS",
+       76: "FW_ASSISTED_MCLK_SWITCH", 77: "DPIA", 79: "EDID_CEA", 81: "GET_USBC_CABLE_ID", 82: "QUERY_HPD_STATE",
+       83: "REPLAY", 85: "SECURE_DISPLAY", 86: "DPIA_HPD_INT_ENABLE", 91: "IPS", 128: "VBIOS"}
+SUB = {66: {0: "INIT_CONFIG", 1: "SET_PIPE", 2: "SET_BACKLIGHT", 3: "SET_LEVEL", 4: "SET_AMBIENT_LEVEL",
+            5: "SET_PWM_FRAC", 6: "PAUSE", 7: "SAVE_RESTORE", 8: "QUERY_CAPS"},
+       73: {0: "NOTIFY_CLOCKS"},
+       128: {0: "DIGX_ENCODER_CONTROL", 1: "DIG1_TRANSMITTER_CONTROL", 2: "SET_PIXEL_CLOCK",
+             3: "ENABLE_DISP_POWER_GATING", 15: "LVTMA_CONTROL", 26: "TRANSMITTER_QUERY_DP_ALT",
+             28: "DOMAIN_CONTROL", 29: "TRANSMITTER_SET_PHY_FSM"}}
+
+def decode_ring(raw, rptr, wptr):
+    """One line per 64-byte command, oldest first, starting at wptr (the ring wraps). '>' marks rptr..wptr."""
+    n = len(raw) // 64
+    lines = ["# slot type sub ret/multi/reg payload | first 32 payload bytes   (* = not yet consumed: rptr..wptr)\n"]
+    for k in range(n):
+        o = (wptr + k * 64) % (n * 64)
+        c = raw[o:o + 64]
+        if not any(c):
+            continue
+        pend = (o - rptr) % (n * 64) < (wptr - rptr) % (n * 64)
+        lines.append("%s%04x %-22s %-26s %d/%d/%d %2d | %s\n" % ("*" if pend else " ", o, CMD.get(c[0], "?%d" % c[0]),
+                     SUB.get(c[0], {}).get(c[1], str(c[1])), c[2] & 1, c[2] >> 1 & 1, c[2] >> 2 & 1, c[3] & 0x3F,
+                     c[4:36].hex()))
+    return "".join(lines)
 
 def hexdump(b, base=0):
     out = []
@@ -418,21 +459,25 @@ def main():
         fb_base = int(m.group(1), 16)
     if fb_base is None and g("DCN_VM_FB_LOCATION_BASE"):
         fb_base = (g("DCN_VM_FB_LOCATION_BASE") & 0xFFFFFF) << 24
+    # (name, lo, hi, mc offset, enable). The CW registers keep 28 bits: the driver uses them at 0x6n000000
+    # (dmub_srv.c DMUB_CWn_BASE), so a 0x0/0x6 top nibble is the same window. REGION4/5 sit at fixed bases.
     wins = []
     for i in range(8):
         base, top = g("DMCUB_REGION3_CW%d_BASE_ADDRESS" % i), g("DMCUB_REGION3_CW%d_TOP_ADDRESS" % i)
         off = g("DMCUB_REGION3_CW%d_OFFSET_HIGH" % i) << 32 | g("DMCUB_REGION3_CW%d_OFFSET" % i)
-        wins.append(("CW%d" % i, base, top, off))
+        wins.append(("CW%d" % i, base & 0x0FFFFFFF, top & 0x0FFFFFFF, off, top >> 31))
     for r, fixed in ((4, 0x80000000), (5, 0xA0000000)):
+        top = g("DMCUB_REGION%d_TOP_ADDRESS" % r)
         off = g("DMCUB_REGION%d_OFFSET_HIGH" % r) << 32 | g("DMCUB_REGION%d_OFFSET" % r)
-        wins.append(("REGION%d" % r, fixed, fixed + (g("DMCUB_REGION%d_TOP_ADDRESS" % r) & 0x7FFFFFFF), off))
+        wins.append(("REGION%d" % r, fixed, fixed + (top & 0x7FFFFFFF), off, top >> 31))
     txt = "fb_base %s\n" % (hex(fb_base) if fb_base is not None else "unknown")
-    for n, b, t, o in wins:
-        txt += "%-8s dmcub %08x..%08x  mc %016x  enable-bit %u\n" % (n, b, t & 0x7FFFFFFF if t else 0, o, (t >> 31) & 1 if t else 0)
+    for n, b, t, o, en in wins:
+        txt += "%-8s dmcub %08x..%08x  mc %016x  enable-bit %u\n" % (n, b, t, o, en)
     def to_vram(dmcub_addr):
-        for n, b, t, o in wins:
-            if b and o and b <= dmcub_addr <= (t & 0x7FFFFFFF if t else b):
-                mc = o + (dmcub_addr - b)
+        for n, b, t, o, en in wins:
+            a = dmcub_addr & 0x0FFFFFFF if n.startswith("CW") and dmcub_addr >> 28 in (0x0, 0x6) else dmcub_addr
+            if en and o and b <= a <= t:
+                mc = o + (a - b)
                 return n, mc, (mc - fb_base) if fb_base is not None and mc >= fb_base else None
         return None, None, None
     for box in ("INBOX0", "INBOX1", "OUTBOX0", "OUTBOX1"):
@@ -441,9 +486,21 @@ def main():
         win, mc, voff = to_vram(base) if base else (None, None, None)
         txt += "%s base %08x size %x rptr %x wptr %x -> %s mc %s vram %s\n" % (box, base, size, rp, wp, win,
                hex(mc) if mc else "-", hex(voff) if voff is not None else "-")
-        if voff is not None and 0 < size <= 0x10000:
-            w("%s.hex" % box.lower(), hexdump(src.vread(voff, size), base))
+        if voff is not None and 0 < size <= 0x20000:
+            raw = src.vread(voff, size)
+            w("%s.hex" % box.lower(), hexdump(raw, base))
+            if box in ("INBOX1", "OUTBOX1") and raw:
+                w("%s_cmds.txt" % box.lower(), decode_ring(raw, rp, wp))
     w("windows.txt", txt)
+
+    # raw copy of every enabled window backed by VRAM (CW6 = fw state, CW5 = trace: works when debugfs refuses)
+    roles = {"CW3": "data", "CW4": "mailbox", "CW5": "trace", "CW6": "fw_state", "CW7": "cw7", "REGION4": "region4"}
+    for n, b, t, o, en in wins:
+        size = (t - b + (1 if n.startswith("REGION") else 0) + 3) & ~3   # CW top is exclusive, REGION top inclusive
+        if n in roles and en and o and fb_base is not None and o >= fb_base and 0 < size <= 0x100000:
+            raw = src.vread(o - fb_base, size)
+            if raw:
+                open(os.path.join(out, "win_%s_%s.bin" % (n, roles[n])), "wb").write(raw)
 
     # what amdgpu itself shows
     if not mmio:
