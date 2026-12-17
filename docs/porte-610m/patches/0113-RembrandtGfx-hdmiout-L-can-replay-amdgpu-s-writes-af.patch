@@ -1,0 +1,120 @@
+From a8f921b63f908ccbb9575d2208dda279a72fb311 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:41:48 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L can replay amdgpu's writes after the
+ DMCUB starts
+
+NVRAM rmb-hdmi-dcninit=<mask>, right after the firmware is up: bit 0 DCN_VM
+AGP off and CONTEXT0/15 page table = the MMHUB's context 0, bit 1 DCHVM_CTRL0
+HOSTVM_INIT_REQ, bit 2 MMHUBBUB_MEM_PWR_CNTL 0x181 + DIO_MEM_PWR_CTRL 1,
+bit 3 DCCG clock gating back on + DCFCLK_CNTL 0x200, as linux-capture C5 has
+them. The firmware's trace shows code 0x99 (an error) whenever it has to
+write a result, then it refuses commands (0x16); these are what amdgpu sets
+around its DMCUB that the GOP and HWLibs leave different.
+---
+ src/RembrandtGfx/display.cpp | 45 ++++++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/mmio.cpp    | 12 +++++++++-
+ src/RembrandtGfx/rmb.hpp     |  1 +
+ 3 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c0555e1..ef035f8 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5933,6 +5933,51 @@ void dmubLoad() {
+ 		gDmubStuck = false;
+ 		gLinuxAt = mach_absolute_time();  // 0086
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
++		// 0113: NVRAM rmb-hdmi-dcninit="<mask>": what amdgpu writes right after its DMCUB starts (linux-capture C5,
++		// 47.8457-47.847 s), which the GOP's and HWLibs' set-up leaves different here. bit 0: DCN_VM, AGP off
++		// (BOT ffffff, TOP 0, BASE 0) and CONTEXT0/15 page table = the MMHUB's context 0 (the GART, as DC copies
++		// gart_config), CNTL 0; bit 1: DCHVM_CTRL0 = 1 (HOSTVM_INIT_REQ); bit 2: MMHUBBUB_MEM_PWR_CNTL 0x181,
++		// DIO_MEM_PWR_CTRL 1; bit 3: DCCG_GATE_DISABLE_CNTL/2 0 (clock gating back on), DCFCLK_CNTL 0x200.
++		{
++			uint32_t dm[1] = {};
++			if (nvramHex("rmb-hdmi-dcninit", dm, 1) == 1 && (dm[0] & 0xF)) {
++				uint32_t m = dm[0];
++				gDcnInitWrites = true;
++				if (m & 1) {
++					uint32_t bLo = r(0x1a940), bHi = r(0x1a941), sLo = r(0x1a942), sHi = r(0x1a943), eLo = r(0x1a944), eHi = r(0x1a945);
++					LOG("hdmiout: L dcninit: before AGP %x/%x/%x CTX0 cntl %x base %x_%08x; MMHUB ctx0 base %x_%08x start %x_%08x end %x_%08x",
++					    r(0x3938), r(0x3939), r(0x393a), r(0x3a19), r(0x3a1a), r(0x3a1b), bHi, bLo, sHi, sLo, eHi, eLo);
++					w(0x3938, 0xffffff);
++					w(0x3939, 0);
++					w(0x393a, 0);
++					static const uint32_t ctxs[2] = {0x3a19u, 0x3a82u};  // DCN_VM_CONTEXT0 / CONTEXT15_CNTL
++					for (uint32_t c : ctxs) {
++						w(c + 3, sHi);
++						w(c + 4, sLo);
++						w(c + 5, eHi);
++						w(c + 6, eLo);
++						w(c, 0);
++						w(c + 1, bHi);
++						w(c + 2, bLo);
++					}
++				}
++				if (m & 2)
++					w(0x6ac3, 1);
++				if (m & 4) {
++					w(0x3800, 0x181);
++					w(0x539e, 1);
++				}
++				if (m & 8) {
++					w(0x134, 0);
++					w(0x13c, 0);
++					w(0x39f3, 0x200);
++				}
++				gDcnInitWrites = false;
++				LOG("hdmiout: L dcninit %x: AGP %x/%x/%x CTX0 %x %x_%08x %x_%08x-%x_%08x CTX15 base %x_%08x; DCHVM_CTRL0 %x; MMHUBBUB_MEM_PWR %x DIO_MEM_PWR %x;"
++				    " DCCG_GATE_DIS %x/%x DCFCLK_CNTL %x", m, r(0x3938), r(0x3939), r(0x393a), r(0x3a19), r(0x3a1a), r(0x3a1b), r(0x3a1c), r(0x3a1d),
++				    r(0x3a1e), r(0x3a1f), r(0x3a83), r(0x3a84), r(0x6ac3), r(0x3800), r(0x539e), r(0x134), r(0x13c), r(0x39f3));
++			}
++		}
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
+ 		fwDiag("L");          // 0085
+ 		dcnVm("L");           // 0088
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index b84baec..4639f7c 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -112,6 +112,16 @@ static bool dmubLoadMayWrite(uint32_t reg) {
+ 	return gDmubLoadWrites && rmbStage() == 3 && rmbStage3Armed() &&
+ 	       ((reg >= D + 0x196 && reg <= D + 0x200) || reg == D + 0x342 || reg == 0x16283 || reg == 0x16293 || reg == 0x1629b);
+ }
++// Patch 0113: set only while rmb-hdmi=L replays what amdgpu writes right after the DMCUB starts (linux-capture
++// C5): DCN_VM FB/AGP (0x3935-0x393a), DCN_VM_CONTEXT0 / CONTEXT15 (0x3a19-0x3a1f, 0x3a82-0x3a88), DCHVM_CTRL0
++// (0x6ac3), MMHUBBUB_MEM_PWR_CNTL (0x3800), DIO_MEM_PWR_CTRL (0x539e), DCCG_GATE_DISABLE_CNTL/2 (0x134, 0x13c),
++// DCFCLK_CNTL (0x39f3).
++bool gDcnInitWrites;
++static bool dcnInitMayWrite(uint32_t reg) {
++	return gDcnInitWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= 0x3935 && reg <= 0x393a) || (reg >= 0x3a19 && reg <= 0x3a1f) || (reg >= 0x3a82 && reg <= 0x3a88) || reg == 0x6ac3 ||
++	        reg == 0x3800 || reg == 0x539e || reg == 0x134 || reg == 0x13c || reg == 0x39f3);
++}
+ static bool hwCursorMayWrite(uint32_t reg) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	return (gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+@@ -121,7 +131,7 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) && !dcnInitMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 54d4e64..5a22368 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -66,6 +66,7 @@ extern bool gHdmiDdcWrites;   // patch 0074
+ extern bool gHdmiOutWrites;
+ // Patch 0080: while rmb-hdmi=L brings up the Linux DMCUB: the DMCUB block, MMHUBBUB_SOFT_RESET, VBIOSSMC mailbox.
+ extern bool gDmubLoadWrites;
++extern bool gDcnInitWrites;  // 0113
+ // Patch 0080: LOAD_IP_FW through HWLibs' own PSP submit at run time (firmware.cpp). Returns the submit's
+ // result, or -1 no PSP seen yet, -2 per-entry staging buffers (not handled), -3 no staging buffer, -4 too big.
+ int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc);
+-- 
+2.50.1 (Apple Git-155)
+
