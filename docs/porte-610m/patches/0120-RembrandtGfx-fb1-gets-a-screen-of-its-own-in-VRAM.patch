@@ -1,0 +1,100 @@
+From a6032e1b09a518a9ab417800cf3d3709ef90d43a Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 05:08:13 +0700
+Subject: [PATCH] RembrandtGfx: fb1 gets a screen of its own in VRAM
+
+0119's X panicked in IOAccelDisplayMachine::display_mode_did_change
+("AMDRadeonAccelerator driver returns false") when WindowServer set fb1's
+mode: AMDAccelDisplayMachine::set_display_mode_and_vram reserves each
+display's screen at VRAM base + "ATY,fb_offset" (size "ATY,fb_size"); fb1
+had none, so offset 0, on top of the console reservation, and the second
+attempt failed, as fb0 did before 0028b. fb1 now publishes ATY,fb_offset
+0x1800000 (right after fb0's 1080p screen, inside the 0xa000000 block the
+accelerator frees), fb_size and fb_linebytes before its 'dci ' fires; its
+aperture and HUBP1's first surface are that range.
+---
+ src/RembrandtGfx/display.cpp | 39 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c3ce22a..2b1ddf3 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4520,7 +4520,10 @@ void fb1FlipProgram(uint64_t a) {
+ 	OSIncrementAtomic(&gFlip1Ok);
+ }
+ // 0119: tell IOFramebuffer fb1's connection changed (its 'dci ' interrupt): it asks kConnectionEnable again.
++void publishFb1Props();  // 0120, below
+ void fb1Connect() {
++	if (gFb1Online)
++		publishFb1Props();  // 0120: before IOFramebuffer re-reads fb1 and WindowServer sets its mode
+ 	int n = 0;
+ 	for (auto &q : gIrq)
+ 		if (q.used && q.on && q.proc && q.type == 'dci ' && fbIndex(q.fb) == 1) {
+@@ -4686,6 +4689,29 @@ mach_vm_address_t gfbOrgRegIrq, gfbOrgUnregIrq, gfbOrgSetIrqState;
+ // scanning out the console at VRAM offset 0 (aperture unchanged, BAR0 + 0); the accelerator's own
+ // screen resource sits at VRAM + 16 MB until patch 0029 points the HUBP0 at it.
+ constexpr uint64_t NdrvReserve = 0x1000000, FbOffset = 0x1000000;
++// Patch 0120: fb1's screen right after fb0's (fb0's 1080p screen is 0x7e9000 bytes), still inside the 0xa000000
++// block set_display_mode_and_vram frees. 0119 gave fb1 no "ATY,fb_offset", so the accelerator reserved it at
++// offset 0, on top of the console reservation, failed twice and IOAccelDisplayMachine::display_mode_did_change
++// panicked ("AMDRadeonAccelerator driver returns false"), as fb0 did before 0028b.
++constexpr uint64_t Fb1Offset = 0x1800000;
++void publishFb1Props() {
++	auto svc = static_cast<IOService *>(gFbPtr[1]);
++	if (!svc)
++		return;
++	uint64_t off = Fb1Offset, size = (static_cast<uint64_t>(gFb1W) * 4 * gFb1H + PAGE_MASK) & ~static_cast<uint64_t>(PAGE_MASK);
++	uint32_t line = gFb1W * 4;
++	auto set = [&](const char *key, const void *bytes, unsigned len) {
++		if (auto d = OSData::withBytes(bytes, len)) {
++			svc->setProperty(key, d);
++			d->release();
++		}
++	};
++	set("ATY,fb_offset", &off, sizeof(off));
++	set("ATY,fb_size", &size, sizeof(size));
++	set("ATY,fb_linebytes", &line, sizeof(line));
++	LOG("gopfb: fb1 ATY,fb_offset %llx ATY,fb_size %llx ATY,fb_linebytes %u (fits the freed block: %s)", off, size, line,
++	    off >= FbOffset + 0x800000 && off + size <= NdrvReserve + 0xa000000 ? "yes" : "NO");
++}
+ void publishFbProps(void *fb) {
+ 	static bool done;
+ 	if (done || fbIndex(fb) != 0 || !gMode.ok)
+@@ -4857,7 +4883,8 @@ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+ 			auto mem = dev->getDeviceMemoryWithIndex(i);
+ 			uint64_t pa = mem ? mem->getPhysicalAddress() : 0, len = mem ? mem->getLength() : 0;
+ 			uint64_t bytes = (static_cast<uint64_t>(gMode.rowBytes) * gMode.h + PAGE_MASK) & ~static_cast<uint64_t>(PAGE_MASK);
+-			if (!mem || gMode.consolePhys < pa || gMode.consolePhys + bytes > pa + len)
++			uint64_t at = gMode.consolePhys + (fb1(fb) ? Fb1Offset : 0);  // 0120: fb1's own screen
++			if (!mem || at < pa || at + bytes > pa + len)
+ 				continue;
+ 			static bool logged;
+ 			if (!logged) {
+@@ -4865,7 +4892,7 @@ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+ 				LOG("gopfb: aperture = %s memory %u (%llx + %llx) offset %llx length %llx; HUBP0 offset from FB base %llx",
+ 				    dev->getName(), i, pa, len, gMode.consolePhys - pa, bytes, gMode.hubpMc - gMode.fbBaseMc);
+ 			}
+-			return IODeviceMemory::withSubRange(mem, gMode.consolePhys - pa, bytes);
++			return IODeviceMemory::withSubRange(mem, at - pa, bytes);
+ 		}
+ 	}
+ 	LOG("gopfb: console %llx is in no device memory range of the framebuffer's providers", gMode.consolePhys);
+@@ -6610,6 +6637,14 @@ void extend() {
+ 	uint64_t tot = static_cast<uint64_t>(t.hA + t.hB) * (t.vA + t.vB);
+ 	gFb1W = t.hA, gFb1H = t.vA, gFb1EdidLen = len;
+ 	gFb1MilliHz = tot ? static_cast<uint32_t>(static_cast<uint64_t>(t.pclk) * 1000000ULL / tot) : 60000;
++	// 0120: HUBP1 at fb1's own screen (VRAM + Fb1Offset) until the accelerator's first flip for fb1
++	if (gopfb::gMode.fbBaseMc) {
++		uint64_t mc = gopfb::gMode.fbBaseMc + gopfb::Fb1Offset;
++		gMirrorWrites = true;
++		w(0x3ba7, static_cast<uint32_t>(mc >> 32) & 0xffff);
++		w(0x3ba6, static_cast<uint32_t>(mc));
++		gMirrorWrites = false;
++	}
+ 	gHdmiMirror = false;
+ 	gFb1Online = true;
+ 	LOG("hdmiout: X: fb1 = HDMI %ux%u %u.%03u Hz, EDID %u bytes", gFb1W, gFb1H, gFb1MilliHz / 1000, gFb1MilliHz % 1000, len);
+-- 
+2.50.1 (Apple Git-155)
+
