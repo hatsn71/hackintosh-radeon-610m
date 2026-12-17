@@ -720,3 +720,29 @@ Keep raw values; do not round or omit. List what could not be captured and why.
 Copy `dmcub-capture/` from stick 2 to `~/Radeon610M-kexts/linux-capture/` on the Mac and tell the macOS-side
 assistant where it is. The first thing to compare is A1 (what the GOP leaves, as macOS sees it) against A2 (what
 Linux sets up), then the trace codes.
+
+## 6. Second capture: every DCN register (C1/C2, 2026-12-17)
+
+The first capture showed the DMCUB registers on macOS already match Linux, yet on macOS the Linux firmware
+only runs inbox commands that were in the ring before it started; commands written afterwards trace `0x16`,
+and its own writes (trace, replies, state) rarely reach memory. The difference has to be somewhere on the
+DMCUB's memory path (MMHUBBUB / DMUIF, DCHVM, DCHUBBUB, DCN VM, DMU clocks and power), which the first
+capture did not read. `--full` reads all 6443 registers of DCN segments 0-3 (`dcn316_regs_full.txt`, from
+`dcn_3_1_6_offset.h`; index/data ports left out) into `regs_full.txt`. Read only, like the rest.
+
+The two files are on the OpenCore EFI partition in `rmb-capture/` (`dmcub_capture.py`,
+`dcn316_regs_full.txt`). On the installed Fedora, at the normal GNOME desktop (amdgpu loaded):
+
+```
+sudo mkdir -p /mnt/oc && sudo mount /dev/nvme0n1p1 /mnt/oc
+cd /mnt/oc/rmb-capture
+sudo python3 dmcub_capture.py C1-full --full          # HDMI monitor unplugged
+# plug the HDMI monitor in, wait until GNOME shows a picture on it, then:
+sudo python3 dmcub_capture.py C2-full-hdmi --full
+cd / && sync && sudo umount /mnt/oc
+```
+
+(`/dev/nvme0n1p1` is the 200 MB EFI partition OpenCore boots from; `lsblk -f` shows it as vfat, label `EFI`.)
+Each run writes about 1 MB to `rmb-capture/dmcub-capture/<label>/`; macOS reads it back at
+`/Volumes/EFI/rmb-capture/dmcub-capture/`. On macOS the same registers are then read with `rmb-hdmi=r`
+(only the blocks that matter) and compared.

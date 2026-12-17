@@ -1,0 +1,156 @@
+From 1bf7cf5d58e2a30586f84f35436e4704f79439f6 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:06:00 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout H, the HDMI commands preloaded into a
+ fresh Linux firmware
+
+rmb-hdmi=H runs h's pipe-1 set-up with cmd() only recording the four VBIOS
+commands (TRANSMITTER INIT, SET_PIXEL_CLOCK, STREAM_SETUP, TRANSMITTER
+ENABLE), OTG1 left on DP DTO1, then L with those four written into inbox 1
+before the release; once they are consumed OTG1 leaves DTO1 for PHY PLL B
+and the clocks, OTG1's rate and DIG1 are logged. 0108/0109: commands in the
+ring before the start run, later ones trace 0x16.
+---
+ src/RembrandtGfx/display.cpp | 76 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 69 insertions(+), 7 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 9f7fc39..55d949e 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5029,6 +5029,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=r   read registers rmb-hdmi-reg="<dword reg> [count]" (0089, read only)
+ //   sudo nvram rmb-hdmi=w   the firmware state window, non-zero dwords (0093, read only)
+ //   sudo nvram rmb-hdmi=k   what amdgpu's DMUB window area (VRAM +7fad4800..+7fafe700) holds here (0107, read only)
++//   sudo nvram rmb-hdmi=H   h's pipe 1 set-up, then L with h's four VBIOS commands preloaded before the start (0110)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -5126,7 +5127,24 @@ void ringUnmap(Ring &rg) {
+ // (RPTR == new WPTR, like dmub_srv_wait_for_idle). reply = the slot afterwards (commands with ret_status).
+ void fwDiag(const char *tag);  // 0085, defined below
+ bool gDmubStuck;
++// Patch 0110 (rmb-hdmi=H): while gCollect is set, cmd() only records the command (up to 8) for dmubLoad to put in
++// inbox 1 before the firmware starts: 0108/0109 showed commands written there before the release run, those
++// written after the start do not (trace 0x16).
++bool gCollect;
++uint32_t gColl[8][16], gNColl;
+ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
++	if (gCollect) {
++		if (gNColl >= 8)
++			return false;
++		for (int i = 0; i < 16; i++)
++			gColl[gNColl][i] = c[i];
++		gNColl++;
++		if (reply)
++			for (int i = 0; i < 16; i++)
++				reply[i] = c[i];
++		LOG("hdmiout: DMUB %s (%08x %08x %08x %08x): kept for the preload (%u)", what, c[0], c[1], c[2], c[3], gNColl);
++		return true;
++	}
+ 	if (gDmubStuck) {
+ 		LOG("hdmiout: %s not sent: DMUB stopped answering earlier this boot", what);
+ 		return false;
+@@ -5655,7 +5673,7 @@ void dmubLoad() {
+ 	if (gDmubStuck)  // 0082: a command hung the firmware; stop it and have the PSP load it again
+ 		LOG("hdmiout: L: DMCUB stopped answering earlier; reloading the firmware");
+ 	gLinuxDmub = false;
+-	if (gTouched) {
++	if (gTouched && !gNColl) {  // 0110: H sets pipe 1 up first on purpose
+ 		LOG("hdmiout: L refused: pipe 1 is set up; rmb-hdmi=0 first");
+ 		return;
+ 	}
+@@ -5841,7 +5859,21 @@ void dmubLoad() {
+ 			// 0109: the value is a mask of which to preload, in this order: bit 0 PANEL_CNTL QUERY_BACKLIGHT_INFO,
+ 			// bit 1 QUERY_FEATURE_CAPS, bit 2 VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2, bit 3 NULL (type 0). 0108's "1" ran
+ 			// the first three: all consumed, then the firmware hung (GPINT not acked).
+-			if (nvramHex("rmb-hdmi-preload", pv, 1) == 1 && (pv[0] & 0xF)) {
++			if (gNColl) {  // 0110: the HDMI commands enable() kept
++				preRing = inbox == 0x80000000u ? R4 : Fw4;
++				volatile uint8_t *pp;
++				IOMemoryMap *pm = carveMapRw(preRing, gNColl * 64, &pp);
++				if (pm) {
++					for (uint32_t k = 0; k < gNColl; k++)
++						for (uint32_t i = 0; i < 16; i++)
++							*reinterpret_cast<volatile uint32_t *>(pp + k * 64 + i * 4) = gColl[k][i];
++					__asm__ volatile("mfence" ::: "memory");
++					preCount = gNColl;
++					preload = true;
++					OSSafeReleaseNULL(pm);
++				}
++				LOG("hdmiout: L: preload of the %u HDMI commands into inbox 1 (VRAM +%x): %s", gNColl, preRing, preload ? "written" : "NOT mapped");
++			} else if (nvramHex("rmb-hdmi-preload", pv, 1) == 1 && (pv[0] & 0xF)) {
+ 				preRing = inbox == 0x80000000u ? R4 : Fw4;
+ 				uint32_t mask = pv[0] == 1 ? 7 : pv[0] & 0xF;
+ 				volatile uint8_t *pp;
+@@ -5919,6 +5951,18 @@ void dmubLoad() {
+ 					    sl[4], sl[5], sl[6], sl[7]);
+ 				}
+ 				fwTrace("L after preloaded");
++				if (gNColl) {  // 0110: what enable() left for after SET_PIXEL_CLOCK: OTG1 off DTO1 onto PHY PLL B
++					upd(Rate1, 0x1010, 0);
++					upd(DigBe, 0x70000, 3u << 16);  // HDMI (rmb-hdmi=H always drives HDMI)
++					IOSleep(200);
++					clkLog("H after preloaded");
++					otgRate("H");
++					LOG("hdmiout: H: DIG1 FE %x BE %x BE_EN %x CLKPAT %x; look at the monitor", r(DigFe), r(DigBe), r(DigBeEn), r(DigClkPat));
++					gHdmiOutWrites = false;
++					ringUnmap(rg);
++					census("after H");
++					return;
++				}
+ 			}
+ 			// 0102: as amdgpu sends them (linux-capture B1 inbox): QUERY_FEATURE_CAPS = type 6, no flag, payload 14
+ 			// bytes, the firmware writes the caps back into the slot; then a query that changes nothing,
+@@ -6080,7 +6124,7 @@ void enable(bool hdmi) {
+ 		// link encoder when Linux loads (engine unknown = digfe_sel 0, signal none = digmode 0, 4 lanes, HPD2,
+ 		// connector HDMI type A). 0081 skipped it: the Linux firmware then hung in SET_PIXEL_CLOCK (rptr stuck,
+ 		// DMCUB_CNTL 1900c6 -> 900c6), most likely waiting for PHY PLL B on a PHY nobody had initialised.
+-		if (gLinuxDmub) {
++		if (gLinuxDmub || gCollect) {
+ 			uint32_t ic[16] = {0x3c000180, 1u | 7u << 8 | 0u << 16 | 4u << 24, 0, 2u | 0u << 8 | 0x0Cu << 16};
+ 			bool ok0 = cmd(rg, ic, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL INIT");
+ 			LOG("hdmiout: 0 PHY B INIT %s; DIG1 BE %x BE_EN %x", ok0 ? "done" : "NOT consumed", r(DigBe), r(DigBeEn));
+@@ -6116,10 +6160,14 @@ void enable(bool hdmi) {
+ 		// (dccg31_set_dp_dto with a non-DP signal: DP_DTO_ENABLE 0, PIPE_DTO_SRC_SEL 0); OTG1 then runs on
+ 		// PHY PLL B. 0080's PIXEL_RATE 8000c090 after the command was this step missing, not a sign the
+ 		// firmware ignored it. Whether OTG1 counts frames in step 5 now tells whether the PLL runs.
+-		upd(Rate1, 0x1010, 0);
+-		IOSleep(1);
+-		LOG("hdmiout: 2b DP DTO1 off (TMDS): PIXEL_RATE %x, OTG1 CLOCK %x", r(Rate1), r(OtgClock));
+-		clkLog("2b");
++		if (gCollect) {  // 0110: the PLL is set only once the preloaded commands run; OTG1 stays on DTO1 till then
++			LOG("hdmiout: 2b DP DTO1 left on until the preloaded SET_PIXEL_CLOCK has run");
++		} else {
++			upd(Rate1, 0x1010, 0);
++			IOSleep(1);
++			LOG("hdmiout: 2b DP DTO1 off (TMDS): PIXEL_RATE %x, OTG1 CLOCK %x", r(Rate1), r(OtgClock));
++			clkLog("2b");
++		}
+ 		// 3. OTG1 timing (optc1_program_timing / set_vtg_params / program_global_sync); TMDS: start point 0.
+ 		uint32_t hBs = hT - t.hFp, hBe = hBs - t.hA, vBs = vT - t.vFp, vBe = vBs - t.vA;
+ 		uint32_t vstartup = r(OtgVStartup - Otg0Offset) & 0x3FF;
+@@ -6430,6 +6478,20 @@ void poll() {
+ 			dcnVm("f");   // 0088
+ 			break;
+ 		case 'h': enable(true); break;
++		case 'H':  // 0110: pipe 1 as h, the four VBIOS commands preloaded into a fresh Linux firmware (instead of L)
++			if (gLinuxDmub) {
++				LOG("hdmiout: H refused: the Linux firmware already runs (H replaces L, once per boot)");
++				break;
++			}
++			gNColl = 0;
++			gCollect = true;
++			enable(true);
++			gCollect = false;
++			if (gNColl == 4 && gTouched)
++				dmubLoad();
++			else
++				LOG("hdmiout: H: enable kept %u commands (want 4); firmware not reloaded; rmb-hdmi=0 undoes pipe 1", gNColl);
++			break;
+ 		case 'd': enable(false); break;
+ 		case '0': disable(); break;
+ 		default: LOG("hdmiout: unknown request, nothing done"); break;
+-- 
+2.50.1 (Apple Git-155)
+
