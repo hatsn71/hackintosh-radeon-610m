@@ -1,0 +1,85 @@
+From 039325b159afde2310af56095f768fd8377bb597 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:03:58 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L windows at a VRAM offset from NVRAM
+
+rmb-hdmi-layout=<VRAM offset> (64 KB aligned): CW3-CW7 and REGION5 there, same
+relative layout as in the console reservation, if the 0x60000 bytes read as
+zeros; rmb-hdmi=k reports the area. The DMCUB firmware (inbox processor
+0x600096c0) reads commands written after its start as zeros at VRAM
++0xc10000, while Linux's windows sit at the top of the carve-out.
+---
+ src/RembrandtGfx/display.cpp | 36 +++++++++++++++++++++++++++++-------
+ 1 file changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index ef035f8..797fb35 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5541,18 +5541,22 @@ bool vramSurvey(uint32_t off, uint32_t len, uint32_t &zeros, uint32_t &ones, uin
+ // CW5/REGION5 trace +7fae3600, CW6 fw state +7faf3700, CW7 +7fafe500 (ends +7fafe5f8), all below the top 2 MB.
+ constexpr uint32_t LxVb = 0x7fad4800, LxFw4 = 0x7fadf600, LxFw5 = 0x7fae3600, LxFw6 = 0x7faf3700, LxCw7 = 0x7fafe500,
+                    LxEnd = 0x7fafe700;
+-void linuxAreaSurvey(const char *tag) {
++void areaSurvey(const char *tag, const char *what, uint32_t from, uint32_t to) {
+ 	uint32_t zeros, ones, other;
+-	bool ok = vramSurvey(LxVb, LxEnd - LxVb, zeros, ones, other);
+-	LOG("hdmiout: %s: amdgpu's DMUB area VRAM +%x..+%x: %s; dwords zero %u, ffffffff %u, other %u", tag, LxVb, LxEnd,
+-	    ok ? "read" : "NOT mapped", zeros, ones, other);
++	bool ok = vramSurvey(from, to - from, zeros, ones, other);
++	LOG("hdmiout: %s: %s VRAM +%x..+%x: %s; dwords zero %u, ffffffff %u, other %u", tag, what, from, to, ok ? "read" : "NOT mapped", zeros,
++	    ones, other);
+ 	constexpr uint32_t step = 0x4000;
+-	for (uint32_t o = LxVb & ~(step - 1); o < LxEnd; o += step) {
++	for (uint32_t o = from & ~(step - 1); o < to; o += step) {
+ 		uint32_t z1, o1, x1;
+ 		if (vramSurvey(o, step, z1, o1, x1) && (o1 || x1))
+ 			LOG("hdmiout: %s:   +%x..+%x zero %u ffffffff %u other %u", tag, o, o + step, z1, o1, x1);
+ 	}
+ }
++void linuxAreaSurvey(const char *tag) { areaSurvey(tag, "amdgpu's DMUB area", LxVb, LxEnd); }
++// 0114: rmb-hdmi-layout="<VRAM offset>" (64 KB aligned, >= 1 MB): all windows there instead, same relative layout
++// as the console reservation (CW3 +0, CW4 +0x10000, CW5/REGION5 +0x20000, CW6 +0x40000, CW7 +0x50000; 0x50100 bytes).
++constexpr uint32_t UserLayoutLen = 0x60000;
+ void cwLog(const char *when) {
+ 	for (uint32_t n = 0; n < 8; n++) {
+ 		uint32_t top = r(CwTop + n);
+@@ -5750,7 +5754,19 @@ void dmubLoad() {
+ 		// memory holds only zeros now (else it is someone's and the console-reservation layout above stays).
+ 		{
+ 			uint32_t lv[1] = {};
+-			if (nvramHex("rmb-hdmi-layout", lv, 1) == 1 && lv[0] == 1) {
++			bool userBase = nvramHex("rmb-hdmi-layout", lv, 1) == 1 && lv[0] >= 0x100000 && !(lv[0] & 0xFFFF) &&
++			                lv[0] + UserLayoutLen <= 0x80000000u;
++			if (userBase) {  // 0114
++				uint32_t zeros, ones, other, ub = lv[0];
++				bool ok = vramSurvey(ub, UserLayoutLen, zeros, ones, other);
++				areaSurvey("L", "rmb-hdmi-layout area", ub, ub + UserLayoutLen);
++				if (ok && !ones && !other) {
++					Vb = ub, Fw4 = ub + 0x10000, Fw5 = ub + 0x20000, Fw6 = ub + 0x40000, Cw7 = ub + 0x50000;
++					LOG("hdmiout: L: windows at VRAM +%x (rmb-hdmi-layout)", ub);
++				} else
++					LOG("hdmiout: L: rmb-hdmi-layout %x refused: the area is %s; windows stay in the console reservation", ub,
++					    ok ? "in use" : "not mapped");
++			} else if (nvramHex("rmb-hdmi-layout", lv, 1) == 1 && lv[0] == 1) {
+ 				uint32_t zeros, ones, other;
+ 				bool ok = vramSurvey(LxVb, LxEnd - LxVb, zeros, ones, other);
+ 				linuxAreaSurvey("L");
+@@ -6526,7 +6542,13 @@ void poll() {
+ 		case 'x': inject(); break;       // 0089
+ 		case 'r': regRead(); break;      // 0089
+ 		case 'w': fwStateDump(); break;  // 0093
+-		case 'k': linuxAreaSurvey("k"); break;  // 0107, read only
++		case 'k': {  // 0107, read only; 0114: + the rmb-hdmi-layout area
++			linuxAreaSurvey("k");
++			uint32_t kb[1] = {};
++			if (nvramHex("rmb-hdmi-layout", kb, 1) == 1 && kb[0] >= 0x100000 && kb[0] + UserLayoutLen <= 0x80000000u)
++				areaSurvey("k", "rmb-hdmi-layout area", kb[0], kb[0] + UserLayoutLen);
++			break;
++		}
+ 		case 'f':  // 0083: clocks, OTG1 rate, fw version; 0084: + the firmware's trace buffer
+ 			clkLog("f");
+ 			otgRate("f");
+-- 
+2.50.1 (Apple Git-155)
+
