@@ -4,8 +4,9 @@ Status 2026-12-18: the kext lights the HDMI port at the monitor's preferred mode
 8 bpc), with a test pattern (DPG1 colour squares, `h`), **mirroring the eDP** (`M`: pipe 1 scans out the
 panel's surface, flips and the hardware cursor follow) or **as a second display macOS extends the desktop onto**
 (`X`: fb1 comes online with the monitor's EDID and mode, WindowServer composites it and the accelerator's flips
-for fb1 go to HUBP1; windows and the cursor show there). Tested at 1920x1080 on both. Still manual (`L`, `h`,
-`X` after each boot; no automatic hotplug), only monitors as wide as the panel for `X`, no audio.
+for fb1 go to HUBP1; windows and the cursor show there). Tested at 1920x1080 on both. Since 0125 plugging and
+unplugging the monitor is handled by the kext; since 0126 fb1 has its own hardware cursor (also in macOS's Mirror
+mode). Not yet: monitors of another width than the panel for `X`, audio.
 
 ## How it works
 
