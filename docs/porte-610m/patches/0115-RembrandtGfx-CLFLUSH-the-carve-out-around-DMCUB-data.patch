@@ -1,0 +1,145 @@
+From 62f7f6a3ba35d9e47684b18a75410295af8c1f23 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:11:01 +0700
+Subject: [PATCH] RembrandtGfx: CLFLUSH the carve-out around DMCUB data
+
+The DMCUB read zeros where the kext had written commands and the VBIOS
+image, and the CPU read zeros where the firmware had written its trace: the
+carve-out mapping behaves as CPU-cached despite kIOMapInhibitCache. carveFlush
+writes each 64-byte line back and drops it: carveMapRw flushes a new mapping
+(reads come from memory), and every write path (zeroVram, the VBIOS image,
+the REGION4 copy, preloads, inbox commands) flushes before the DMCUB is told.
+---
+ src/RembrandtGfx/display.cpp | 12 +++++++++---
+ src/RembrandtGfx/mmio.cpp    | 15 ++++++++++++++-
+ src/RembrandtGfx/rmb.hpp     |  1 +
+ 3 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 797fb35..9c8ab72 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5158,7 +5158,7 @@ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
+ 	volatile uint32_t *slot = reinterpret_cast<volatile uint32_t *>(rg.p + wp);
+ 	for (int i = 15; i >= 0; i--)  // header last
+ 		slot[i] = c[i];
+-	__asm__ volatile("mfence" ::: "memory");
++	carveFlush(slot, 64);  // 0115: into memory before WPTR moves
+ 	uint32_t nw = (wp + 64) % rg.size;
+ 	w(Inbox1Wptr, nw);
+ 	if (r(Inbox1Wptr) != nw) {  // 0077: the write filter or the block refused WPTR; the firmware never saw the command
+@@ -5171,6 +5171,7 @@ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
+ 		ms++;
+ 	}
+ 	bool ok = r(Inbox1Rptr) == nw;
++	carveFlush(slot, 64);  // 0115: the firmware's reply, not a cached copy
+ 	if (reply)
+ 		for (int i = 0; i < 16; i++)
+ 			reply[i] = slot[i];
+@@ -5520,6 +5521,7 @@ bool zeroVram(uint32_t off, uint32_t len) {
+ 		return false;
+ 	for (uint32_t i = 0; i < len; i += 4)
+ 		*reinterpret_cast<volatile uint32_t *>(p + i) = 0;
++	carveFlush(p, len);  // 0115
+ 	OSSafeReleaseNULL(m);
+ 	return true;
+ }
+@@ -5789,6 +5791,7 @@ void dmubLoad() {
+ 			if (vmap) {
+ 				for (uint32_t i = 0; i < vbLen; i++)
+ 					vp[i] = vbImg[i];
++				carveFlush(vp, vbLen);  // 0115
+ 				vbOk = vp[0] == 0x55 && vp[1] == 0xAA;
+ 				OSSafeReleaseNULL(vmap);
+ 			}
+@@ -5827,6 +5830,7 @@ void dmubLoad() {
+ 					*reinterpret_cast<volatile uint32_t *>(dst + i) = v;
+ 					(v == 0 ? zeros : v == 0xFFFFFFFFu ? ones : other)++;
+ 				}
++				carveFlush(dst, 0x10000);  // 0115
+ 			}
+ 			LOG("hdmiout: L: GOP's REGION4 (VRAM +7fe00000) copied to +%x: %s; dwords zero %u, ffffffff %u, other %u; first %08x, +2000 %08x",
+ 			    R4, ms && md ? "done" : "NOT mapped", zeros, ones, other, md ? *reinterpret_cast<volatile uint32_t *>(dst) : 0,
+@@ -5894,7 +5898,7 @@ void dmubLoad() {
+ 					for (uint32_t k = 0; k < gNColl; k++)
+ 						for (uint32_t i = 0; i < 16; i++)
+ 							*reinterpret_cast<volatile uint32_t *>(pp + k * 64 + i * 4) = gColl[k][i];
+-					__asm__ volatile("mfence" ::: "memory");
++					carveFlush(pp, gNColl * 64);  // 0115
+ 					preCount = gNColl;
+ 					preload = true;
+ 					OSSafeReleaseNULL(pm);
+@@ -5914,7 +5918,7 @@ void dmubLoad() {
+ 							*reinterpret_cast<volatile uint32_t *>(pp + preCount * 64 + i * 4) = i < 4 ? pre[k][i] : 0;
+ 						preCount++;
+ 					}
+-					__asm__ volatile("mfence" ::: "memory");
++					carveFlush(pp, 0x100);  // 0115
+ 					preload = preCount > 0;
+ 					OSSafeReleaseNULL(pm);
+ 				}
+@@ -6019,6 +6023,7 @@ void dmubLoad() {
+ 				fwVersionGpint("L after preloaded");  // 0109: alive after them?
+ 				for (uint32_t k = 0; k < preCount; k++) {
+ 					volatile uint32_t *sl = reinterpret_cast<volatile uint32_t *>(rg.p + k * 64);
++					carveFlush(sl, 64);  // 0115
+ 					LOG("hdmiout: L: preloaded slot [%x] %08x %08x %08x %08x %08x %08x %08x %08x", k * 64, sl[0], sl[1], sl[2], sl[3],
+ 					    sl[4], sl[5], sl[6], sl[7]);
+ 				}
+@@ -6442,6 +6447,7 @@ void inject() {
+ 	    rep[1], rep[2], rep[3], rep[4], rep[5], rep[6], rep[7]);
+ 	IOSleep(100);
+ 	auto sl = reinterpret_cast<volatile uint32_t *>(rg.p + wp);
++	carveFlush(sl, 64);  // 0115
+ 	LOG("hdmiout: x: slot after 100 ms %08x %08x %08x %08x %08x %08x %08x %08x; SCRATCH0 %x", sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6],
+ 	    sl[7], r(DmcubScratch0));
+ 	ringUnmap(rg);
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 4639f7c..612644e 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -259,6 +259,17 @@ uint64_t carveRead64(uint64_t off) {
+ 	return v;
+ }
+ 
++// Patch 0115: the DMCUB read zeros where the kext had written its commands, VBIOS image and REGION4 copy, while
++// the CPU read back what it wrote, and the CPU read zeros where the firmware had written its trace: the carve-out
++// pages behave as if cached on the CPU side despite kIOMapInhibitCache (the DMCUB's reads and writes are not
++// snooped). CLFLUSH writes a line back to memory and drops it, whatever the mapping's memory type.
++void carveFlush(volatile const void *p, uint32_t len) {
++	uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(63), e = reinterpret_cast<uintptr_t>(p) + len;
++	__asm__ volatile("mfence" ::: "memory");
++	for (; a < e; a += 64)
++		__asm__ volatile("clflush (%0)" ::"r"(a) : "memory");
++	__asm__ volatile("mfence" ::: "memory");
++}
+ IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr) {
+ 	uint64_t base = carvePhysBase();
+ 	if (!ptr || !base || base == 0xFFFFFFull << 24 || !len || off + len > 0x80000000ULL)
+@@ -269,8 +280,10 @@ IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr) {
+ 		return nullptr;
+ 	auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, 0, size);
+ 	md->release();
+-	if (map)
++	if (map) {
+ 		*ptr = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + (off - first));
++		carveFlush(*ptr, len);  // 0115: reads after this come from memory
++	}
+ 	return map;
+ }
+ 
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 5a22368..e5f66b2 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -200,6 +200,7 @@ uint64_t carveRead64(uint64_t off);
+ // (physical carvePhysBase() + off); *ptr = the byte at off. Release the map when done. nullptr if unavailable.
+ class IOMemoryMap;
+ IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr);
++void carveFlush(volatile const void *p, uint32_t len);  // 0115: CLFLUSH each 64-byte line (write back + drop)
+ // 32-bit write to CPU-visible VRAM (BAR0 window only).
+ bool vramWrite32(uint64_t off, uint32_t value);
+ 
+-- 
+2.50.1 (Apple Git-155)
+
