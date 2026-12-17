@@ -1,0 +1,61 @@
+From 4e9a55428c9901603a6992916f339eab419eb272 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 09:14:42 +0700
+Subject: [PATCH] hdmiout: L gives the firmware the GOP's REGION4 contents
+ (0104)
+
+The 0103 run (2026-12-17 09:12): clean VBIOS in CW3 (rebuilt from
+ATY,bin_image, 0xae00 bytes, checksum 0x34 as on Linux), REGION4 in our
+own memory, and the firmware lives: GPINT acked (06001900),
+QUERY_FEATURE_CAPS and a VBIOS TRANSMITTER_QUERY_DP_ALT consumed within
+1 ms. But both still left trace code 0x16, and the start trace shows
+why: 237 with p0 0 p1 0 and no 234-236 entries, where Linux logs 237 p0
+23 p1 5 and 234-236 for PHYs 0, 1, 2, 4. The firmware found no PHY.
+
+Linux never touches REGION4: its 64 KB are byte for byte what the GOP
+left (the GOP's inbox ring, then data from +0x2000; linux-capture A1 =
+A2), and the Linux firmware uses them. 0103 gave it a zeroed REGION4.
+Now the GOP's 64 KB (VRAM +7fe00000) are copied into our REGION4
+before the firmware is released; the copy is logged (zero / ffffffff /
+other dwords, first words).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index e7767d6..4b47eb9 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5725,6 +5725,27 @@ void dmubLoad() {
+ 		// Linux leaves it, but there that memory is reachable. Inbox 1 stays in CW4.
+ 		constexpr uint32_t R4 = 0xC60000;
+ 		z = z && zeroVram(R4, 0x10000);
++		// 0104: with REGION4 zeroed (0103) the firmware lived but found no PHY: trace 237 with p0 0 p1 0 and no
++		// 234-236 entries, where Linux logs 237 p0 23 p1 5 and 234-236 for PHYs 0, 1, 2, 4. Linux never touches
++		// REGION4: its 64 KB are byte for byte what the GOP left (the GOP's inbox ring, then data from +0x2000;
++		// linux-capture A1 = A2). Copy them from the GOP's REGION4 (VRAM +7fe00000, still the old offset here).
++		{
++			volatile uint8_t *src, *dst;
++			IOMemoryMap *ms = carveMapRw(0x7fe00000, 0x10000, &src), *md = carveMapRw(R4, 0x10000, &dst);
++			uint32_t zeros = 0, ones = 0, other = 0;
++			if (ms && md) {
++				for (uint32_t i = 0; i < 0x10000; i += 4) {
++					uint32_t v = *reinterpret_cast<volatile uint32_t *>(src + i);
++					*reinterpret_cast<volatile uint32_t *>(dst + i) = v;
++					(v == 0 ? zeros : v == 0xFFFFFFFFu ? ones : other)++;
++				}
++			}
++			LOG("hdmiout: L: GOP's REGION4 (VRAM +7fe00000) copied to +%x: %s; dwords zero %u, ffffffff %u, other %u; first %08x, +2000 %08x",
++			    R4, ms && md ? "done" : "NOT mapped", zeros, ones, other, md ? *reinterpret_cast<volatile uint32_t *>(dst) : 0,
++			    md ? *reinterpret_cast<volatile uint32_t *>(dst + 0x2000) : 0);
++			OSSafeReleaseNULL(ms);
++			OSSafeReleaseNULL(md);
++		}
+ 		w(D + 0x196, static_cast<uint32_t>(fbBase + R4));  // REGION4_OFFSET / _HIGH
+ 		w(D + 0x197, static_cast<uint32_t>((fbBase + R4) >> 32));
+ 		w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);
+-- 
+2.50.1 (Apple Git-155)
+
