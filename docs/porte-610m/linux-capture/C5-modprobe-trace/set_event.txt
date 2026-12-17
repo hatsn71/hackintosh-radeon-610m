@@ -1,0 +1,2 @@
+amdgpu_dm:amdgpu_dc_wreg
+amdgpu:amdgpu_device_wreg

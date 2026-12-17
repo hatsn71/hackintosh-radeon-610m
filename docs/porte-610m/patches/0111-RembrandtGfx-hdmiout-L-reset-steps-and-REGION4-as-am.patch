@@ -1,0 +1,121 @@
+From 2499b9cc138e261b6f83b05a3141a82d6b4c6ded Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:11:20 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L, reset steps and REGION4 as amdgpu on
+ request
+
+Linux's trace of amdgpu loading shows no DMCUB stop of its own: the PSP's
+LOAD_IP_FW stops the GOP's DMCUB, amdgpu writes no CNTL2 soft reset, no
+DMUIF soft reset (MMHUBBUB_SOFT_RESET bit 8), no GPINT STOP_FW, and never
+REGION4. NVRAM rmb-hdmi-rst=<mask> leaves those parts of dmubResetForLoad
+out (1 DMUIF, 2 CNTL2/ENABLE, 4 STOP_FW); rmb-hdmi-r4=1 keeps the GOP's
+REGION4.
+---
+ src/RembrandtGfx/display.cpp | 18 ++++++++++++++----
+ src/RembrandtGfx/dmub.cpp    | 22 ++++++++++++++--------
+ src/RembrandtGfx/rmb.hpp     |  2 +-
+ 3 files changed, 29 insertions(+), 13 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 55d949e..143bd24 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5716,7 +5716,10 @@ void dmubLoad() {
+ 	gDmubLoadWrites = true;
+ 	do {
+ 		// 1
+-		dmubResetForLoad();
++		uint32_t rstSkip[1] = {};  // 0111: NVRAM rmb-hdmi-rst="<mask>" (dmub.cpp dmubResetForLoad)
++		if (nvramHex("rmb-hdmi-rst", rstSkip, 1) != 1)
++			rstSkip[0] = 0;
++		dmubResetForLoad(rstSkip[0] & 7);
+ 		cwLog("after stop");
+ 		// 2
+ 		uint32_t tos = 0xFFFFFFFF;
+@@ -5814,9 +5817,16 @@ void dmubLoad() {
+ 			OSSafeReleaseNULL(ms);
+ 			OSSafeReleaseNULL(md);
+ 		}
+-		w(D + 0x196, static_cast<uint32_t>(fbBase + R4));  // REGION4_OFFSET / _HIGH
+-		w(D + 0x197, static_cast<uint32_t>((fbBase + R4) >> 32));
+-		w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);
++		// 0111: NVRAM rmb-hdmi-r4="1" leaves REGION4 as the GOP left it (VRAM +7fe00000), as amdgpu does (its trace,
++		// linux-capture C5, never writes REGION4). 0102 tried that with the VBIOS missing at the same time.
++		uint32_t r4keep[1] = {};
++		if (nvramHex("rmb-hdmi-r4", r4keep, 1) == 1 && r4keep[0] == 1) {
++			LOG("hdmiout: L: REGION4 left as the GOP set it (offset %x_%08x, top %x; rmb-hdmi-r4)", r(D + 0x197), r(D + 0x196), r(D + 0x1a1));
++		} else {
++			w(D + 0x196, static_cast<uint32_t>(fbBase + R4));  // REGION4_OFFSET / _HIGH
++			w(D + 0x197, static_cast<uint32_t>((fbBase + R4) >> 32));
++			w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);
++		}
+ 		// 0106: with 0x06001800 and boot options 0x80 the firmware lives, but every inbox command, even a NULL
+ 		// one, leaves trace 0x16 and nothing else, and most of its writes to the region-3 (cache) windows never
+ 		// reach memory. The GOP ran its inbox in REGION4 (DMCUB 0x80000000) and its commands worked, and 0104
+diff --git a/src/RembrandtGfx/dmub.cpp b/src/RembrandtGfx/dmub.cpp
+index 48e5005..b447915 100644
+--- a/src/RembrandtGfx/dmub.cpp
++++ b/src/RembrandtGfx/dmub.cpp
+@@ -195,14 +195,17 @@ uint32_t phyPeek() { return phyPollOn() ? mmioRead(PhyA) : 0xeeeeeeee; }
+ 
+ // Before the PSP (re)loads the DMUB image: S3 wake leaves the DMCUB running from before sleep, and the
+ // PSP rejects LOAD_IP_FW (0x80000029) for a running DMCUB. Same sequence as Linux dmub_dcn31_reset.
+-// -rmbnodmubrst skips it.
+-void dmubResetForLoad() {
++// -rmbnodmubrst skips it. 0111: skip (hdmiout L only, NVRAM rmb-hdmi-rst) leaves parts out: bit 0 the DMUIF soft
++// reset (MMHUBBUB_SOFT_RESET bit 8, the DMCUB's memory interface), bit 1 CNTL2 soft reset + ENABLE 0, bit 2 the
++// GPINT STOP_FW. Linux's trace of amdgpu loading (linux-capture C5) has none of them: the PSP's LOAD_IP_FW stops
++// the GOP's DMCUB itself, and amdgpu only writes MMHUBBUB_SOFT_RESET 0 before ENABLE.
++void dmubResetForLoad(uint32_t skip) {
+ 	if (!mmioAvailable() || checkKernelArgument("-rmbnodmubrst"))
+ 		return;
+ 	uint32_t cntl2 = mmioRead(DmcubCntl2);
+ 	uint32_t i, ack = 0, resp = 0, cntl = mmioRead(DmcubCntl);
+ 	// Already in soft reset (e.g. after sleep): no fw to stop, but ENABLE may still be set.
+-	if (!(cntl2 & 1)) {
++	if (!(cntl2 & 1) && !(skip & 4)) {
+ 		mmioWrite(DmcubGpintIn1, (1u << 28) | (2u << 16));  // status 1, DMUB_GPINT__STOP_FW
+ 		for (i = 0; i < 100 && (mmioRead(DmcubGpintIn1) >> 28) & 1; i++)
+ 			IODelay(1);
+@@ -212,17 +215,20 @@ void dmubResetForLoad() {
+ 		for (i = 0; i < 100 && !((cntl = mmioRead(DmcubCntl)) & (1u << 20)); i++)
+ 			IODelay(1);
+ 	}
+-	mmioWrite(DmcubCntl2, cntl2 | 1u);
+-	mmioWrite(DmcubCntl, mmioRead(DmcubCntl) & ~(1u << 16));
+-	mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) | 0x100u);
++	if (!(skip & 2)) {
++		mmioWrite(DmcubCntl2, cntl2 | 1u);
++		mmioWrite(DmcubCntl, mmioRead(DmcubCntl) & ~(1u << 16));
++	}
++	if (!(skip & 1))
++		mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) | 0x100u);
+ 	const uint32_t zero[] = {DmcubInbox1Rptr, DmcubInbox1Wptr, DmcubOutbox1Rptr, DmcubOutbox1Wptr,
+ 							 DmcubOutbox0Rptr, DmcubOutbox0Wptr, DmcubScratch0};
+ 	for (uint32_t r : zero)
+ 		mmioWrite(r, 0);
+ 	mmioWrite(DmcubGpintIn1, 0);
+ 	inboxReset();
+-	LOG("dmub-reset: DMCUB stopped for fw load (CNTL2 was %x, ack %u us, resp %x, CNTL %x) -> CNTL %x CNTL2 %x", cntl2, ack, resp, cntl,
+-		mmioRead(DmcubCntl), mmioRead(DmcubCntl2));
++	LOG("dmub-reset: DMCUB stopped for fw load (CNTL2 was %x, ack %u us, resp %x, CNTL %x; skip %x) -> CNTL %x CNTL2 %x MMHUBBUB_SOFT_RESET %x",
++		cntl2, ack, resp, cntl, skip, mmioRead(DmcubCntl), mmioRead(DmcubCntl2), mmioRead(MmhubbubSoftReset));
+ }
+ 
+ void dmubPollerStart() {
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index cd1e7f7..54d4e64 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -102,7 +102,7 @@ extern volatile bool gKiqSleepSkip;
+ void diskLogSync(unsigned ms);
+ void syncSdmaAddrConfig(const char *when);
+ void dmubPollerStart();
+-void dmubResetForLoad();
++void dmubResetForLoad(uint32_t skip = 0);  // 0111: skip mask, see dmub.cpp
+ void inboxReset();
+ // VBIOSSMC (Rembrandt display SMU mailbox) message; returns the response, arg reg holds the granted value.
+ uint32_t vbiosSmcSend(uint32_t msg, uint32_t param);
+-- 
+2.50.1 (Apple Git-155)
+
