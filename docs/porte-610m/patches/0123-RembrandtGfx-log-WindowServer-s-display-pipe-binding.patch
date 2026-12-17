@@ -1,0 +1,141 @@
+From a06e2dfe9020bc4125f2b8a2b604ee00aa62be4f Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 05:48:41 +0700
+Subject: [PATCH] RembrandtGfx: log WindowServer's display pipe binding
+ (IOAccelDisplayPipeUserClient2)
+
+0122: fb1's accelerator pipe gets its screen resource like fb0's, and
+WindowServer renders the second display (screencapture -D 2 shows the
+desktop), but CoreDisplay::DisplayPipe::Commit logs "No plane indices" and
+"Attempting to get capabilities when none exist", and no transaction for
+fb1 reaches the accelerator. CoreDisplay binds one display pipe user client
+per display with setPipeIndex(i), which fails when i is past the display
+machine's framebuffer count or the pipe already has a user client, and then
+reads getCapabilitiesData, empty when nothing is bound.
+
+Route IOAcceleratorFamily2 (new KextInfo, last so the other indices stay)
+and log setPipeIndex, getCapabilitiesData, canUseDisplayPipe and the first
+transactionBegin per pipe index.
+---
+ src/RembrandtGfx/kern_start.cpp | 11 ++++++++
+ src/RembrandtGfx/probe.cpp      | 50 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/rmb.hpp        |  1 +
+ 3 files changed, 62 insertions(+)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 1789ca0..171b0c9 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -22,6 +22,7 @@ static const char *pathBacklight[] {"/System/Library/Extensions/AppleBacklight.k
+ static const char *pathPCI[] {"/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"};
+ static const char *pathBacklightExpert[] {"/System/Library/Extensions/AppleBacklightExpert.kext/Contents/MacOS/AppleBacklightExpert"};
+ static const char *pathIOGraphics[] {"/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily"};
++static const char *pathAccelFamily[] {"/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2"};
+ static KernelPatcher::KextInfo kexts[] {
+ 	{"com.apple.kext.AMDRadeonX6000HWLibs", pathHWLibs, arrsize(pathHWLibs), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ 	{"com.apple.kext.AMDRadeonX6000Framebuffer", pathFB, arrsize(pathFB), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+@@ -33,11 +34,14 @@ static KernelPatcher::KextInfo kexts[] {
+ 	{"com.apple.driver.AppleBacklightExpert", pathBacklightExpert, arrsize(pathBacklightExpert), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ 	// Patch 0071: IOFramebuffer::convertCursorImage for the hardware cursor (-rmbhwcursor); nothing is patched.
+ 	{"com.apple.iokit.IOGraphicsFamily", pathIOGraphics, arrsize(pathIOGraphics), {true}, {}, KernelPatcher::KextInfo::Unloaded},
++	// Patch 0123: IOAccelDisplayPipeUserClient2 (WindowServer's display pipes), diagnostics for fb1 (HDMI).
++	{"com.apple.iokit.IOAcceleratorFamily2", pathAccelFamily, arrsize(pathAccelFamily), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ };
+ constexpr size_t BacklightIdx = 4;
+ constexpr size_t PciIdx = 5;
+ constexpr size_t BacklightExpertIdx = 6;
+ constexpr size_t IOGraphicsIdx = 7;
++constexpr size_t AccelFamilyIdx = 8;
+ static auto &kextHWLibs = kexts[0];
+ 
+ // Only hook functions whose first instructions are position-independent: Lilu copies them into
+@@ -1844,6 +1848,13 @@ static void scanKmods() {
+ 			    "__ZN13IOFramebuffer18convertCursorImageEPvP26IOHardwareCursorDescriptorP20IOHardwareCursorInfo", kmod->address, size));
+ 			gPatcher->clearError();
+ 		}
++		auto &af = kexts[AccelFamilyIdx];
++		if (stage == 3 && !hooked[AccelFamilyIdx] && !strncmp(kmod->name, af.id, KMOD_MAX_NAME) && kinfoReady(AccelFamilyIdx)) {
++			hooked[AccelFamilyIdx] = true;
++			auto size = gPatcher->updateRunningInfo(af.loadIndex, kmod->address, kmod->size);
++			LOG("found %s, size %zx", af.id, size);
++			accelFamilyRoute(*gPatcher, af.loadIndex, kmod->address, size);
++		}
+ 		auto &pci = kexts[PciIdx];
+ 		if (!hooked[PciIdx] && !strncmp(kmod->name, pci.id, KMOD_MAX_NAME) && kinfoReady(PciIdx)) {
+ 			hooked[PciIdx] = true;
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 2334fc3..aa96b0d 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -1203,6 +1203,56 @@ void *wrapInitFbRes(void *pipe, uint32_t which, void *res) {
+ 	}
+ 	return r;
+ }
++// Patch 0123 (diagnostic): fb1 (HDMI) is online and WindowServer renders it (screencapture -D 2 shows the
++// desktop), but CoreDisplay::DisplayPipe::Commit logs "No plane indices" / "Attempting to get capabilities
++// when none exist" and no transaction reaches the accelerator. CoreDisplay binds one
++// IOAccelDisplayPipeUserClient2 per display with setPipeIndex(i) (fails with 0xe00002c2 when i >=
++// IOAccelDisplayMachine::getFramebufferCount, 0xe00002c5 when the pipe already has a user client), then reads
++// getCapabilitiesData (empty when no pipe is bound). Log both, canUseDisplayPipe, and the first
++// transactionBegin per pipe index (+0x1a4).
++mach_vm_address_t orgSetPipeIndex, orgGetCapsData, orgCanUsePipe, orgTxnBegin;
++IOReturn wrapSetPipeIndex(void *uc, uint32_t idx, uint64_t *out) {
++	auto r = reinterpret_cast<IOReturn (*)(void *, uint32_t, uint64_t *)>(orgSetPipeIndex)(uc, idx, out);
++	static uint32_t n;
++	if (n++ < 32)
++		LOG("accel: setPipeIndex(uc %llx, %u) -> %x, out %llx", reinterpret_cast<uint64_t>(uc) & 0xffffff, idx, r, out ? *out : 0);
++	return r;
++}
++IOReturn wrapGetCapsData(void *uc, uint8_t *buf, uint64_t *size) {
++	uint64_t in = size ? *size : 0;
++	auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, uint64_t *)>(orgGetCapsData)(uc, buf, size);
++	static uint32_t n;
++	if (n++ < 32) {
++		auto b = static_cast<const uint8_t *>(uc);
++		LOG("accel: getCapabilitiesData(uc %llx, pipe idx %u, bound %s, size in %llx) -> %x, size %llx", reinterpret_cast<uint64_t>(uc) & 0xffffff,
++		    *reinterpret_cast<const uint32_t *>(b + 0x1a4), *reinterpret_cast<void *const *>(b + 0xe8) ? "yes" : "no", in, r, size ? *size : 0);
++	}
++	return r;
++}
++bool wrapCanUsePipe(void *uc) {
++	bool r = reinterpret_cast<bool (*)(void *)>(orgCanUsePipe)(uc);
++	static uint32_t n;
++	if (n++ < 16)
++		LOG("accel: canUseDisplayPipe(uc %llx) -> %d", reinterpret_cast<uint64_t>(uc) & 0xffffff, r);
++	return r;
++}
++IOReturn wrapTxnBegin(void *uc, uint32_t *id) {
++	auto r = reinterpret_cast<IOReturn (*)(void *, uint32_t *)>(orgTxnBegin)(uc, id);
++	static uint32_t seen[4];
++	uint32_t pi = *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(uc) + 0x1a4);
++	if (pi < 4 && seen[pi]++ < 2)
++		LOG("accel: transactionBegin(uc %llx, pipe idx %u) -> %x", reinterpret_cast<uint64_t>(uc) & 0xffffff, pi, r);
++	return r;
++}
++void accelFamilyRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	KernelPatcher::RouteRequest reqs[] {
++		{"__ZN29IOAccelDisplayPipeUserClient212setPipeIndexEjPy", wrapSetPipeIndex, orgSetPipeIndex},
++		{"__ZN29IOAccelDisplayPipeUserClient219getCapabilitiesDataEPhPy", wrapGetCapsData, orgGetCapsData},
++		{"__ZN29IOAccelDisplayPipeUserClient217canUseDisplayPipeEv", wrapCanUsePipe, orgCanUsePipe},
++		{"__ZN29IOAccelDisplayPipeUserClient216transactionBeginEPj", wrapTxnBegin, orgTxnBegin},
++	};
++	route(patcher, index, address, size, reqs, arrsize(reqs));
++}
+ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	gAccelBase = address;
+ 	gKeepScanoutDcc = checkKernelArgument("-rmbscandcc");
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 4d40bff..ce81137 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -239,6 +239,7 @@ bool ipDiscGet(uint32_t hwId, uint32_t &major, uint32_t &minor, uint32_t &rev, u
+ // VRAM probes (framebuffer memory size, accelerator AMDHWMemory).
+ void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++void accelFamilyRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);  // 0123
+ 
+ // GCVM fault watchdog (logs page-table walks for new faults).
+ void vmWatchStart();
+-- 
+2.50.1 (Apple Git-155)
+
