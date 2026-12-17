@@ -1,0 +1,234 @@
+From c27d79e9609ffe0f555f80dc9029099a8bef6dd5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 04:47:58 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout M, pipe 1 scans out the eDP's surface
+ (HDMI mirror)
+
+After h (pipe 1 timing, PHY B lit, colour squares), rmb-hdmi=M sets up pipe 1
+as a copy of pipe 0, as Linux has it when it drives both (linux-capture C3):
+DET1 gets as many segments as DET0, DPP1 = DPP0 (colour path bypassed on
+macOS), HUBP1 = HUBP0 (surface, pitch, tiling, viewport, DLG/TTU) with
+VTG_SEL 1, MPCC1 = DPP1 -> OPP1, MPC_OUT1 = MPCC1, DPG1 off. gopfb's flip
+then writes each new surface (and tiling) into HUBP1 as well. rmb-hdmi=0
+undoes it first. A write filter entry allows exactly pipe 1's blocks.
+---
+ src/RembrandtGfx/display.cpp | 125 +++++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/mmio.cpp    |  16 ++++-
+ src/RembrandtGfx/rmb.hpp     |   2 +
+ 3 files changed, 141 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 2d5949c..520673f 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4451,6 +4451,10 @@ void flipTiling() {
+ 		    pkrs, sw, addrCfg, mmioRead(D + 0x5e6), tiling, cur);
+ 	mmioWrite(D + 0x5e6, addrCfg);
+ 	mmioWrite(D + 0x5e7, tiling);
++	if (gHdmiMirror) {  // 0117
++		mmioWrite(D + 0x5e6 + 0xdc, addrCfg);
++		mmioWrite(D + 0x5e7 + 0xdc, tiling);
++	}
+ 	gAddrCfgLast = addrCfg, gTilingLast = tiling;
+ }
+ 
+@@ -4464,6 +4468,10 @@ void gopFlipProgram(uint64_t a) {
+ 		flipTiling();
+ 		mmioWrite(0x3acb, static_cast<uint32_t>(mc >> 32) & 0xffff);
+ 		mmioWrite(0x3aca, static_cast<uint32_t>(mc));
++		if (gHdmiMirror) {  // 0117: HDMI mirrors the eDP: pipe 1 follows each flip
++			mmioWrite(0x3ba7, static_cast<uint32_t>(mc >> 32) & 0xffff);
++			mmioWrite(0x3ba6, static_cast<uint32_t>(mc));
++		}
+ 		gFlipLastMc = mc;
+ 		OSIncrementAtomic(&gFlipOk);
+ 	} else
+@@ -5031,6 +5039,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=k   what amdgpu's DMUB window area (VRAM +7fad4800..+7fafe700) holds here (0107, read only)
+ //   sudo nvram rmb-hdmi=J   L, then h at once (0112)
+ //   sudo nvram rmb-hdmi=H   h's pipe 1 set-up, then L with h's four VBIOS commands preloaded before the start (0110)
++//   sudo nvram rmb-hdmi=M   after h: pipe 1 scans out the eDP's surface (HDMI mirrors the panel, 0117)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -6350,7 +6359,122 @@ void enable(bool hdmi) {
+ // Undo, in Linux's disable order: transmitter DISABLE (dcn10_link_encoder_disable_output), BE/FE apart,
+ // DPG off, optc31_disable_crtc, clocks off, DCCG back as found. PHY PLL B is left to the firmware
+ // (the 680M notes: PLL power-down commands hung it).
++// MirHubp: 89 registers, pipe 1 = pipe 0 + 0xdc (generated from dcn_3_1_6_offset.h)
++static const uint16_t MirHubp[] = {
++	0x3aa5, 0x3aa6, 0x3aa7, 0x3aa9, 0x3aaa, 0x3aab, 0x3aac, 0x3aad, 0x3aae, 0x3aaf, 0x3ab0, 0x3ab1,
++	0x3ab2, 0x3ab5, 0x3ac7, 0x3ac8, 0x3aca, 0x3acb, 0x3acc, 0x3acd, 0x3ace, 0x3acf, 0x3ad0, 0x3ad1,
++	0x3ad2, 0x3ad3, 0x3ad4, 0x3ad5, 0x3ad6, 0x3ad7, 0x3ad8, 0x3ad9, 0x3ada, 0x3ae0, 0x3ae9, 0x3aea,
++	0x3aeb, 0x3aec, 0x3aed, 0x3aee, 0x3aef, 0x3af0, 0x3af1, 0x3af2, 0x3af3, 0x3af5, 0x3af6, 0x3b03,
++	0x3b04, 0x3b05, 0x3b06, 0x3b07, 0x3b08, 0x3b09, 0x3b0a, 0x3b0b, 0x3b0c, 0x3b0d, 0x3b0e, 0x3b0f,
++	0x3b10, 0x3b11, 0x3b12, 0x3b13, 0x3b14, 0x3b15, 0x3b16, 0x3b17, 0x3b18, 0x3b19, 0x3b1a, 0x3b1b,
++	0x3b1c, 0x3b1d, 0x3b1e, 0x3b1f, 0x3b23, 0x3b24, 0x3b25, 0x3b26, 0x3b27, 0x3b28, 0x3b2c, 0x3b2d,
++	0x3b2f, 0x3b30, 0x3b31, 0x3b32, 0x3b33,
++};
++// MirDpp: 300 registers, pipe 1 = pipe 0 + 0x16b (generated from dcn_3_1_6_offset.h)
++static const uint16_t MirDpp[] = {
++	0x4185, 0x4186, 0x418a, 0x418f, 0x4190, 0x4191, 0x4192, 0x4193, 0x4194, 0x4195, 0x4196, 0x4197,
++	0x4198, 0x4199, 0x419a, 0x419b, 0x419d, 0x419e, 0x419f, 0x41a0, 0x41a1, 0x41a2, 0x41a3, 0x41a4,
++	0x41a5, 0x41a6, 0x41a7, 0x41a8, 0x41a9, 0x41aa, 0x41ab, 0x41ac, 0x41ad, 0x41ae, 0x41b9, 0x41bb,
++	0x41bc, 0x41bd, 0x41be, 0x41bf, 0x41c0, 0x41c1, 0x41c2, 0x41c3, 0x41c4, 0x41c5, 0x41c6, 0x41c7,
++	0x41c8, 0x41c9, 0x41ca, 0x41cb, 0x41cc, 0x41cd, 0x41ce, 0x41d1, 0x41d2, 0x41d3, 0x41d4, 0x41d5,
++	0x41d7, 0x41d9, 0x41da, 0x41e0, 0x41e1, 0x41e2, 0x41e3, 0x41e4, 0x41e5, 0x41e6, 0x41e7, 0x41e8,
++	0x41e9, 0x41ea, 0x41eb, 0x41ec, 0x41ed, 0x41ee, 0x41ef, 0x41f0, 0x41f1, 0x41f2, 0x41f3, 0x41f4,
++	0x41f5, 0x41f6, 0x41f7, 0x41f8, 0x41f9, 0x41fa, 0x41fb, 0x41fc, 0x41fd, 0x4200, 0x4201, 0x4202,
++	0x4203, 0x4204, 0x4205, 0x4206, 0x4207, 0x4208, 0x4209, 0x420a, 0x420b, 0x420c, 0x420d, 0x420e,
++	0x420f, 0x4210, 0x4211, 0x4212, 0x4213, 0x4214, 0x4215, 0x4216, 0x4217, 0x4218, 0x4219, 0x421a,
++	0x421b, 0x421c, 0x421d, 0x421e, 0x421f, 0x4220, 0x4221, 0x4222, 0x4223, 0x4224, 0x4225, 0x4226,
++	0x4227, 0x4228, 0x4229, 0x422a, 0x422b, 0x422c, 0x422d, 0x422e, 0x422f, 0x4230, 0x4231, 0x4232,
++	0x4233, 0x4234, 0x4235, 0x4236, 0x4237, 0x4238, 0x4239, 0x423a, 0x423b, 0x423c, 0x423d, 0x423e,
++	0x423f, 0x4240, 0x4241, 0x4242, 0x4243, 0x4244, 0x4245, 0x4246, 0x4247, 0x424a, 0x424b, 0x424c,
++	0x424d, 0x424e, 0x424f, 0x4250, 0x4251, 0x4252, 0x4253, 0x4254, 0x4255, 0x4256, 0x4257, 0x4258,
++	0x4259, 0x425a, 0x425b, 0x425c, 0x425d, 0x425e, 0x425f, 0x4260, 0x4261, 0x4262, 0x4263, 0x4264,
++	0x4265, 0x4266, 0x4267, 0x4268, 0x4269, 0x426a, 0x426b, 0x426c, 0x426d, 0x426e, 0x426f, 0x4270,
++	0x4271, 0x4272, 0x4273, 0x4274, 0x4275, 0x4276, 0x4277, 0x4278, 0x4279, 0x427a, 0x427b, 0x427c,
++	0x427d, 0x427e, 0x427f, 0x4280, 0x4281, 0x4282, 0x4283, 0x4284, 0x4285, 0x4286, 0x4287, 0x4288,
++	0x4289, 0x428a, 0x428b, 0x428c, 0x428d, 0x428e, 0x428f, 0x4290, 0x4291, 0x4292, 0x4295, 0x4296,
++	0x4297, 0x4298, 0x4299, 0x429a, 0x429b, 0x429c, 0x429f, 0x42a0, 0x42a1, 0x42a2, 0x42a3, 0x42a4,
++	0x42a5, 0x42a6, 0x42a7, 0x42a8, 0x42a9, 0x42aa, 0x42ab, 0x42ac, 0x42ad, 0x42ae, 0x42af, 0x42b0,
++	0x42b1, 0x42b2, 0x42b3, 0x42b4, 0x42b5, 0x42b6, 0x42b7, 0x42b8, 0x42b9, 0x42ba, 0x42bb, 0x42bc,
++	0x42bd, 0x42be, 0x42bf, 0x42c0, 0x42c1, 0x42c2, 0x42c3, 0x42c4, 0x42c5, 0x42c6, 0x42c7, 0x42c8,
++	0x42c9, 0x42ca, 0x42cb, 0x42cc, 0x42cd, 0x42ce, 0x42d0, 0x42d4, 0x42d5, 0x42d6, 0x42d7, 0x42d8,
++};
++
++// Patch 0117 (rmb-hdmi=M, after h): pipe 1 = a copy of pipe 0, so the HDMI port shows the eDP's picture
++// (the panel and the monitor are both 1920x1080 here). As Linux has pipe 1 when it drives both (linux-capture C3:
++// pipe 1 differs from pipe 0 only in the surface, the DLG/TTU timing values, the cursor, DCHUBP_CNTL's VTG_SEL,
++// MPCC1 = DPP1 -> OPP1, MPC_OUT1_MUX = MPCC1, and a DET segment allocation of its own). Pipe 0 is only read.
++// gopfb's flip then writes the same surface into HUBP1 (gHdmiMirror). DPP0's colour path is bypassed on macOS
++// (CM_CONTROL 1), so no LUT has to be copied; DPPCLK1's DTO already runs (DPPCLK_DTO_CTRL 0x1111).
++void unmirror(const char *why) {
++	if (!gHdmiMirror)
++		return;
++	gHdmiMirror = false;
++	gMirrorWrites = true;
++	upd(0x3b8f, 1, 1);           // HUBP1 blank
++	w(0x9584, (r(0x9584) & ~0xfu) | 0xf);  // MPC_OUT1 from no MPCC
++	w(0x9020, 0xf);              // MPCC1 top: none
++	w(0x9022, 0xf);
++	upd(0x3b90, 1, 0);           // HUBP1 clock off
++	upd(0x42f0, 0x10, 0);        // DPP1 clock off
++	w(0x398d, 0);                // DET1 back to 0 segments
++	gMirrorWrites = false;
++	LOG("hdmiout: mirror off (%s)", why);
++}
++void mirror() {
++	if (!gLit || !(r(OtgControl) & 1)) {
++		LOG("hdmiout: M refused: pipe 1 is not lit (rmb-hdmi=h first)");
++		return;
++	}
++	if (gHdmiMirror) {
++		LOG("hdmiout: M: already mirroring");
++		return;
++	}
++	gMirrorWrites = true;
++	// DET: pipe 0 keeps its segments; pipe 1 gets as many (macOS: DET0 3 + COMPBUF 2 of the budget in use).
++	uint32_t det0 = r(0x398c) & 0x1f, want = det0 ? det0 : 3;
++	w(0x398d, want);
++	uint32_t ms = 0;
++	while (((r(0x398d) >> 8) & 0x1f) != want && ms < 20) {
++		IOSleep(1);
++		ms++;
++	}
++	LOG("hdmiout: M: DET1 %x after %u ms (DET0 %x, COMPBUF %x%s)", r(0x398d), ms, r(0x398c), r(0x398b),
++	    (r(0x398b) >> 31) ? ", CONFIG_ERROR" : "");
++	// DPP1: clock as DPP0's, then DPP0's registers
++	w(0x42f0, r(0x4185));
++	for (uint16_t a : MirDpp)
++		w(a + 0x16b, r(a));
++	// HUBP1: clock as HUBP0's, then HUBP0/HUBPREQ0/HUBPRET0's registers (surface, pitch, tiling, viewport, DLG/TTU)
++	w(0x3b90, r(0x3ab4));
++	for (uint16_t a : MirHubp)
++		w(a + 0xdc, r(a));
++	w(0x3ba7, r(0x3acb));
++	w(0x3ba6, r(0x3aca));
++	// MPCC1: DPP1 alone -> OPP1; MPC_OUT1 from MPCC1
++	w(0x9021, 0xf);
++	w(0x9023, r(0x9003));
++	w(0x9022, 1);
++	w(0x9025, 1);
++	w(0x9020, 1);
++	w(0x9584, (r(0x9584) & ~0xfu) | 1);
++	// the colour squares off: OPP1 takes the MPC's output
++	upd(DpgControl, 1, 0);
++	// HUBP1 on, timed by OTG1 (VTG_SEL 1), unblanked
++	uint32_t c = (r(0x3ab3) & ~(0xf0u | 1u | (1u << 26) | (1u << 31))) | (1u << 4);
++	w(0x3b8f, c | (1u << 31));  // + UNDERFLOW_CLEAR
++	w(0x3b8f, c);
++	gHdmiMirror = true;
++	gMirrorWrites = false;
++	IOSleep(100);
++	uint32_t c1 = r(0x3b8f);
++	LOG("hdmiout: M: mirroring: HUBP1 CNTL %x (blank %u, in blank %u, underflow %u) surface %x_%08x pitch %x; MPCC1 %x/%x/%x status %x; "
++	    "MPC_OUT1_MUX %x; DPG1 %x; OTG1 CONTROL %x",
++	    c1, c1 & 1, (c1 >> 3) & 1, (c1 >> 28) & 1, r(0x3ba7), r(0x3ba6), r(0x3ba3), r(0x9020), r(0x9022), r(0x9023), r(0x902d), r(0x9584),
++	    r(DpgControl), r(OtgControl));
++}
++
+ void disable() {
++	unmirror("rmb-hdmi=0");
+ 	census("before disable");
+ 	Ring rg;
+ 	bool ring = ringMap(rg, false);
+@@ -6567,6 +6691,7 @@ void poll() {
+ 			dcnVm("f");   // 0088
+ 			break;
+ 		case 'h': enable(true); break;
++		case 'M': mirror(); break;  // 0117: pipe 1 = pipe 0 (HDMI mirrors the eDP)
+ 		case 'J':  // 0112: L, then h straight away (0111: with the GOP's REGION4 kept, commands sent right after the
+ 			// start run as on Linux, but seconds to minutes later every command traces 0x16 again)
+ 			dmubLoad();
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 612644e..4abb943 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -78,7 +78,19 @@ static bool stage3MayWrite(uint32_t reg) {
+ // dcn_3_1_6_offset.h), written by gopfb's 'amtr' flip. Nothing else of the DCN.
+ bool gGopFlipWrites;
+ static bool gopFlipMayWrite(uint32_t reg) {
+-	return gGopFlipWrites && rmbStage() == 3 && rmbStage3Armed() && (reg == 0x3aca || reg == 0x3acb || reg == 0x3aa6 || reg == 0x3aa7);  // + HUBP0 ADDR/TILING_CONFIG (0040)
++	return gGopFlipWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       (reg == 0x3aca || reg == 0x3acb || reg == 0x3aa6 || reg == 0x3aa7 ||  // + HUBP0 ADDR/TILING_CONFIG (0040)
++	        (gHdmiMirror && (reg == 0x3ba6 || reg == 0x3ba7 || reg == 0x3b82 || reg == 0x3b83)));  // 0117: HUBP1, same flip
++}
++// Patch 0117 (rmb-hdmi=M): pipe 1 set up as a copy of pipe 0 (the eDP's), to scan out the same surface on the
++// HDMI port: HUBP1/HUBPREQ1/HUBPRET1 (0x3b81-0x3c11), DPP_TOP1/CNVC_CFG1/DSCL1/CM1 (0x42f0-0x4445), MPCC1
++// (0x9020-0x902d), MPC_OUT1_MUX (0x9584), DCHUBBUB_DET1_CTRL (0x398d), DPG1 (0x4d6e). Never pipe 0.
++bool gMirrorWrites;
++volatile bool gHdmiMirror;
++static bool mirrorMayWrite(uint32_t reg) {
++	return gMirrorWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= 0x3b81 && reg <= 0x3c11) || (reg >= 0x42f0 && reg <= 0x4445) || (reg >= 0x9020 && reg <= 0x902d) || reg == 0x9584 ||
++	        reg == 0x398d || reg == 0x4d6e);
+ }
+ 
+ // Patch 0071 (-rmbhwcursor): the HUBP0 cursor block (CURSOR0_0_CURSOR_CONTROL..DST_OFFSET 0x678-0x67f,
+@@ -131,7 +143,7 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) && !dcnInitMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) && !dcnInitMayWrite(reg) && !mirrorMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index e5f66b2..ba51467 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -67,6 +67,8 @@ extern bool gHdmiOutWrites;
+ // Patch 0080: while rmb-hdmi=L brings up the Linux DMCUB: the DMCUB block, MMHUBBUB_SOFT_RESET, VBIOSSMC mailbox.
+ extern bool gDmubLoadWrites;
+ extern bool gDcnInitWrites;  // 0113
++extern bool gMirrorWrites;  // 0117
++extern volatile bool gHdmiMirror;  // 0117: pipe 1 scans out what pipe 0 shows
+ // Patch 0080: LOAD_IP_FW through HWLibs' own PSP submit at run time (firmware.cpp). Returns the submit's
+ // result, or -1 no PSP seen yet, -2 per-entry staging buffers (not handled), -3 no staging buffer, -4 too big.
+ int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc);
+-- 
+2.50.1 (Apple Git-155)
+

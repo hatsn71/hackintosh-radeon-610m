@@ -33,7 +33,8 @@ DMCUB firmware, so the PHY (PHY B, DIG1) is driven by VBIOS-type commands to the
 sudo nvram rmb-hdmi=L     # once per boot: Linux DMCUB firmware up (eDP stays on)
 # plug the HDMI monitor in (or have it plugged in), wait a second
 sudo nvram rmb-hdmi=h     # pipe 1 + PHY B on: colour squares on the monitor
-sudo nvram rmb-hdmi=0     # off again; h works again afterwards
+sudo nvram rmb-hdmi=M     # after h: pipe 1 scans out the eDP's surface (HDMI mirrors the panel; patch 0117)
+sudo nvram rmb-hdmi=0     # off again (undoes M first); h works again afterwards
 ```
 
 `rmb-hdmi=J` runs `L` and `h` back to back. Each new value of `rmb-hdmi` runs once (set another value or delete
