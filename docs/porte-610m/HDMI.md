@@ -1,9 +1,11 @@
 # HDMI port (Radeon 610M, DCN 3.1.6): status and how to drive it
 
 Status 2026-12-18: the kext lights the HDMI port at the monitor's preferred mode (single-link TMDS up to 165 MHz,
-8 bpc), with a test pattern (DPG1 colour squares, `h`) or **mirroring the eDP** (`M`: pipe 1 scans out the
-panel's surface, flips and the hardware cursor follow; tested at 1920x1080 on both). macOS does not see it as a
-display yet (no second framebuffer, no hotplug into WindowServer, no audio).
+8 bpc), with a test pattern (DPG1 colour squares, `h`), **mirroring the eDP** (`M`: pipe 1 scans out the
+panel's surface, flips and the hardware cursor follow) or **as a second display macOS extends the desktop onto**
+(`X`: fb1 comes online with the monitor's EDID and mode, WindowServer composites it and the accelerator's flips
+for fb1 go to HUBP1; windows and the cursor show there). Tested at 1920x1080 on both. Still manual (`L`, `h`,
+`X` after each boot; no automatic hotplug), only monitors as wide as the panel for `X`, no audio.
 
 ## How it works
 
@@ -15,6 +17,12 @@ DMCUB firmware, so the PHY (PHY B, DIG1) is driven by VBIOS-type commands to the
   16 MB console reservation, keeps the GOP's REGION4, boot options `0x80`, and releases it.
 - Step `h` programs pipe 1 (OTG1 timing from the EDID, OPP1/DPG1 pattern, DIG1 FE/BE, HDMI packets) and sends
   SET_PIXEL_CLOCK, DIGX_ENCODER_CONTROL STREAM_SETUP and DIG1_TRANSMITTER_CONTROL ENABLE; `0` disables it again.
+- Step `X` (0119-0124) brings Apple's fb1 online as the HDMI display: one mode from the EDID's preferred timing,
+  the EDID itself (`getDDCBlock`), its own screen at VRAM `+0x1800000` (`ATY,fb_offset`/`fb_size`, needed by the
+  accelerator's screen reservation), a `'dci '` interrupt so IOFramebuffer probes it, and AGDC `0x711` (scaler
+  capability) / `0x921` (link timing) answered for fb 1, without which IOPresentment has no device for it and
+  CoreDisplay never sends a transaction ("No plane indices"). The accelerator's `'amtr'` flips for fb1 go to
+  HUBP1.
 - The kext's view of the carve-out is cached on the CPU side even with `kIOMapInhibitCache`, while the DMCUB
   reads and writes DRAM directly: every buffer shared with the DMCUB is `CLFLUSH`ed (`carveFlush`, patch 0115).
   Without that the firmware reads zeros for every command (trace `0x16`, type 0) and its replies never show up.
@@ -35,7 +43,7 @@ sudo nvram rmb-hdmi=L     # once per boot: Linux DMCUB firmware up (eDP stays on
 # plug the HDMI monitor in (or have it plugged in), wait a second
 sudo nvram rmb-hdmi=h     # pipe 1 + PHY B on: colour squares on the monitor
 sudo nvram rmb-hdmi=M     # after h: pipe 1 scans out the eDP's surface (HDMI mirrors the panel; patch 0117)
-sudo nvram rmb-hdmi=X     # after h: fb1 becomes the HDMI display, macOS extends the desktop (patch 0119, same-width monitors)
+sudo nvram rmb-hdmi=X     # after h: fb1 becomes the HDMI display, macOS extends the desktop (0119-0124, same-width monitors)
 sudo nvram rmb-hdmi=0     # off again (undoes M first); h works again afterwards
 ```
 
