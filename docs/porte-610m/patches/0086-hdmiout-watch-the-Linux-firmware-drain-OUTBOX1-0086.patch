@@ -1,0 +1,153 @@
+From 7c87cdd3e4f42bd27221687bf3449916ddc5a61b Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 16:33:45 +0700
+Subject: [PATCH] hdmiout: watch the Linux firmware, drain OUTBOX1 (0086)
+
+0085 on the V14 G4 AMN: without the VBIOSSMC messages the firmware
+still stopped answering within 5 s of L, with no fault address. At the
+hang DMCUB_INTERRUPT_STATUS was 70: inbox 1 ready/done and outbox 0
+ready pending (dcn_3_1_6_sh_mask.h), so it had stopped serving its
+inbox. QUERY_FEATURE_CAPS's reply was never written (ret_status still
+1; Linux takes the reply only once the firmware cleared it). The hangs
+come at random times (0 s, 5 s, minutes), as if something asynchronous
+set them off; the Xiaomi's HPD drops and returns every ~6.5 s.
+
+- fwWatch, every poll (500 ms) while the Linux firmware runs: drain
+  OUTBOX1 (64-byte notifications after inbox 1 in CW4, which Linux reads
+  from its outbox interrupt and we never did: logged, RPTR = WPTR), then
+  GPINT GET_FW_VERSION with a 2 ms limit. The first time it is not
+  acked: how long after L, the HPD sense of HPD0-4, fwDiag and the trace
+  buffer, once; the firmware is marked stuck (h refuses, L reloads).
+- fwDiag adds INTERRUPT_STATUS decoded, INTERRUPT_ENABLE, GPINT_DATAOUT
+  and the OUTBOX1 pointers.
+
+Kext label 0086.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 67 +++++++++++++++++++++++++++++++--
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index b78f4af..957bd87 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4365,9 +4365,15 @@ void clkLog(const char *tag) {
+ // (0x1c7), TIMER (0x1fd), GPINT_DATAIN1, CNTL (ENABLE bit 16, PWAIT_MODE_STATUS bit 20) and SCRATCH0-15; plus the
+ // VBIOSSMC mailbox (MP1 C2PMSG_67/83/91: message, argument, response) the firmware may share. Read only.
+ void fwDiag(const char *tag) {
+-	LOG("hdmiout: %s fw diag: CNTL %x CNTL2 %x SEC_CNTL %x INT_STATUS %x TIMER %x GPINT %x; faults undef %x ifetch %x dwrite %x;"
+-	    " inbox1 w %x r %x; VBIOSSMC msg %x arg %x resp %x", tag, r(DmcubCntl), r(D + 0x200), r(D + 0x1ce), r(D + 0x1c7), r(D + 0x1fd),
+-	    r(D + 0x1f8), r(D + 0x1fa), r(D + 0x1cc), r(D + 0x1cd), r(Inbox1Wptr), r(Inbox1Rptr), r(0x16283), r(0x16293), r(0x1629b));
++	uint32_t is = r(D + 0x1c7);
++	// 0086: DMCUB_INTERRUPT_STATUS bits (dcn_3_1_6_sh_mask.h): timer0/1 0-1, inbox0 ready/done 2-3, inbox1 ready/done 4-5,
++	// outbox0 ready/done 6-7, outbox1 ready/done 8-9, GPINT0-6 10-16, GPINT_IH 17, faults 18-20
++	LOG("hdmiout: %s fw diag: CNTL %x CNTL2 %x SEC_CNTL %x INT_STATUS %x (%s%s%s%s%s%s%s) INT_ENABLE %x TIMER %x GPINT %x DATAOUT %x;"
++	    " faults undef %x ifetch %x dwrite %x; inbox1 w %x r %x; outbox1 w %x r %x; VBIOSSMC msg %x arg %x resp %x", tag, r(DmcubCntl),
++	    r(D + 0x200), r(D + 0x1ce), is, is & 0x30 ? "inbox1 " : "", is & 0xc0 ? "outbox0 " : "", is & 0x300 ? "outbox1 " : "",
++	    is & 0x1fc00 ? "gpint " : "", is & 0x20000 ? "gpint_ih " : "", is & 0x1c0000 ? "FAULT " : "", is & 3 ? "timer" : "", r(D + 0x1c5),
++	    r(D + 0x1fd), r(D + 0x1f8), r(D + 0x1f9), r(D + 0x1fa), r(D + 0x1cc), r(D + 0x1cd), r(Inbox1Wptr), r(Inbox1Rptr), r(D + 0x1de),
++	    r(D + 0x1df), r(0x16283), r(0x16293), r(0x1629b));
+ 	LOG("hdmiout: %s fw diag: SCRATCH0-15 %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", tag, r(D + 0x1e3), r(D + 0x1e4), r(D + 0x1e5),
+ 	    r(D + 0x1e6), r(D + 0x1e7), r(D + 0x1e8), r(D + 0x1e9), r(D + 0x1ea), r(D + 0x1eb), r(D + 0x1ec), r(D + 0x1ed), r(D + 0x1ee),
+ 	    r(D + 0x1ef), r(D + 0x1f0), r(D + 0x1f1), r(D + 0x1f2));
+@@ -4611,6 +4617,7 @@ void fwVersion(const char *when) {
+ bool gLit, gTouched;  // gTouched: an enable wrote pipe-1 registers (rmb-hdmi=0 restores what it found)
+ constexpr uint32_t Fw3 = 0x7fe20000, Fw4 = 0x7fe40000, Fw5 = 0x7fe50000, Fw6 = 0x7fe60100;
+ bool gLinuxDmub;
++uint64_t gLinuxAt;  // 0086: mach_absolute_time of the last successful L
+ void setCw(uint32_t n, uint32_t base, uint64_t mc, uint32_t size) {
+ 	w(CwOff + 2 * n, static_cast<uint32_t>(mc));
+ 	w(CwOff + 2 * n + 1, static_cast<uint32_t>(mc >> 32));
+@@ -4766,6 +4773,7 @@ void dmubLoad() {
+ 		}
+ 		gLinuxDmub = true;
+ 		gDmubStuck = false;
++		gLinuxAt = mach_absolute_time();  // 0086
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
+ 		fwDiag("L");          // 0085
+@@ -4787,6 +4795,58 @@ void dmubLoad() {
+ 	census("after L");
+ }
+ 
++// Patch 0086: watch the Linux firmware while it runs. 0081/0084/0085: it stops answering on its own, at random
++// (right after start, 5 s, minutes). Every poll (500 ms): drain OUTBOX1 (64-byte notifications in CW4 after inbox 1,
++// which Linux reads from its outbox interrupt and we never did: log the first dwords, RPTR = WPTR), then a GPINT
++// GET_FW_VERSION with a 2 ms limit. The first time it is not acked: log how long after L, the HDMI HPD sense, fwDiag
++// and the trace buffer once, mark the firmware stuck (h refuses; L reloads) and stop pinging.
++uint32_t gOutbox1Seen;
++void outbox1Drain() {
++	uint32_t wp = r(D + 0x1de), rp = r(D + 0x1df), size = r(D + 0x1dd);
++	if (wp == rp || !size || size > 0xE000 || (wp & 63) || (rp & 63))
++		return;
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(Fw4 + 0x2000, size, &p);
++	if (!m)
++		return;
++	for (uint32_t o = rp, k = 0; o != wp && k < 8; o = (o + 64) % size, k++) {
++		auto d = [p, o](uint32_t i) { return *reinterpret_cast<volatile uint32_t *>(p + o + i * 4); };
++		LOG("hdmiout: outbox1 #%u [%x]: %08x %08x %08x %08x %08x %08x", gOutbox1Seen + k, o, d(0), d(1), d(2), d(3), d(4), d(5));
++	}
++	gOutbox1Seen += ((wp + size - rp) % size) / 64;
++	OSSafeReleaseNULL(m);
++	gDmubLoadWrites = true;
++	w(D + 0x1df, wp);
++	gDmubLoadWrites = false;
++}
++void fwWatch() {
++	if (!gLinuxDmub || gDmubStuck)
++		return;
++	outbox1Drain();
++	gDmubLoadWrites = true;
++	w(D + 0x1f8, 1u << 28 | 1u << 16);
++	uint32_t us = 0;
++	while ((r(D + 0x1f8) >> 28) && us < 2000) {
++		IODelay(10);
++		us += 10;
++	}
++	bool ack = !(r(D + 0x1f8) >> 28);
++	w(D + 0x1f8, 0);
++	gDmubLoadWrites = false;
++	if (ack)
++		return;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - gLinuxAt, &ns);
++	uint32_t sense = 0;
++	for (uint32_t i = 0; i < 5; i++)
++		sense |= ((r(0x53d4 + 8 * i) >> 1) & 1) << i;
++	LOG("hdmiout: watch: the Linux firmware stopped answering GPINT %llu ms after L (HPD sense HPD0-4 %x, OTG1 CONTROL %x)", ns / 1000000,
++	    sense, r(OtgControl));
++	fwDiag("watch");
++	fwTrace("watch");
++	gDmubStuck = true;
++}
++
+ void ping() {
+ 	Ring rg;
+ 	if (!ringMap(rg, true))
+@@ -5069,6 +5129,7 @@ int gLast = -2;
+ void poll() {
+ 	if (!gOn)
+ 		return;
++	fwWatch();  // 0086
+ 	int v = request();
+ 	if (gLast == -2) {
+ 		gLast = v;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 4dc306c..0a3d045 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0085, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0086, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

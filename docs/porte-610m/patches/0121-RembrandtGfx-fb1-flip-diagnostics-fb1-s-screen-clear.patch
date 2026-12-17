@@ -1,0 +1,77 @@
+From 8b0f3899094e29da7fd2ac462015f8fe07164c03 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 05:27:36 +0700
+Subject: [PATCH] RembrandtGfx: fb1 flip diagnostics, fb1's screen cleared at X
+
+0120's X: no panic, macOS lists the HDMI display (online, extended), but
+HUBP1 stayed at fb1's screen (VRAM +0x1800000) showing stale VRAM: no flip
+for fb1 reached it. Count 'amtr' transactions per framebuffer, log fb1's
+first four (flags, flip pointer, surface) and, every 300 ticks while fb1 is
+online, the counts, fb1 flips written / rejected and HUBP1's address. X
+clears fb1's screen first.
+---
+ src/RembrandtGfx/display.cpp | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 2b1ddf3..7e8d665 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4490,6 +4490,10 @@ void gopFlipProgram(uint64_t a) {
+ // Patch 0119: fb1's flips (HDMI as a display of its own) go to HUBP1, tiling from fb1's own _AMD_PIPE_FLIP.
+ volatile uint64_t gFlipPtr1, gFlipLast1;
+ volatile SInt32 gFlip1Ok, gFlip1Bad;
++// 0121: 'amtr' transactions per framebuffer, and fb1's first ones (flags, flip pointer, surface) for the tick log
++volatile SInt32 gAmtrFb[4];
++struct Fb1Txn { volatile bool ready, logged; uint64_t t0, t1, t2, surf; };
++Fb1Txn gFb1Txn[4];
+ volatile uint32_t gTiling1Last = 0xffffffff, gAddrCfg1Last = 0xffffffff;
+ void fb1FlipProgram(uint64_t a) {
+ 	constexpr uint32_t D = 0x34C0;
+@@ -4653,6 +4657,17 @@ void tickThread(void *, wait_result_t) {
+ 			    x.flip[1], x.flip[2], x.flip[3], x.flip[4], x.flip[5], x.flip[6], x.flip[7], x.flip[8], x.flip[9], x.flip[10], x.flip[11],
+ 			    x.flip[12], x.flip[13], x.flip[14], x.flip[15]);
+ 		}
++		for (uint32_t k = 0; k < 4; k++) {  // 0121
++			auto &x = gFb1Txn[k];
++			if (x.ready && !x.logged) {
++				x.logged = true;
++				LOG("gopfb: fb1 amtr #%u: flags %llx %llx flip %s surface %llx", k + 1, x.t0, x.t1, x.t2 >= 0xffffff8000000000ULL ? "kernel ptr" : "none",
++				    x.surf);
++			}
++		}
++		if (gFb1Online && (gTicks % 300) == 0 && gTicks <= 36000)
++			LOG("gopfb: fb1 tick %u: amtr fb0 %d fb1 %d fb2 %d; fb1 flips written %d rejected %d, last %llx; HUBP1 %x_%08x", gTicks, gAmtrFb[0],
++			    gAmtrFb[1], gAmtrFb[2], gFlip1Ok, gFlip1Bad, gFlipLast1, mmioRead(0x3ba7), mmioRead(0x3ba6));
+ 		if (gTicks == 600 || gTicks % 36000 == 0)
+ 			LOG("gopfb: tick %u, amtr transactions seen %u; flips written %d rejected %d (%d by polling), last surface %llx -> mc %llx", gTicks,
+ 			    gTxnSeen, gFlipOk, gFlipBad, gFlipPolled, gFlipLast, gFlipLastMc);
+@@ -6637,6 +6652,9 @@ void extend() {
+ 	uint64_t tot = static_cast<uint64_t>(t.hA + t.hB) * (t.vA + t.vB);
+ 	gFb1W = t.hA, gFb1H = t.vA, gFb1EdidLen = len;
+ 	gFb1MilliHz = tot ? static_cast<uint32_t>(static_cast<uint64_t>(t.pclk) * 1000000ULL / tot) : 60000;
++	// 0121: fb1's screen black before it is shown (it held whatever the VRAM had)
++	bool z = zeroVram(static_cast<uint32_t>(gopfb::Fb1Offset), t.hA * 4 * t.vA);
++	LOG("hdmiout: X: fb1 screen at VRAM +%llx cleared: %s", gopfb::Fb1Offset, z ? "yes" : "NO");
+ 	// 0120: HUBP1 at fb1's own screen (VRAM + Fb1Offset) until the accelerator's first flip for fb1
+ 	if (gopfb::gMode.fbBaseMc) {
+ 		uint64_t mc = gopfb::gMode.fbBaseMc + gopfb::Fb1Offset;
+@@ -7176,6 +7194,15 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 			gFlipPtr = t[2] + 8;
+ 			gopFlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
+ 		}
++		if (i >= 0 && i < 4) {  // 0121
++			SInt32 k = OSIncrementAtomic(&gAmtrFb[i]);
++			if (i == 1 && k < 4) {
++				auto &x = gFb1Txn[k];
++				x.t0 = t[0], x.t1 = t[1], x.t2 = t[2];
++				x.surf = (t[0] & 1) && t[2] >= 0xffffff8000000000ULL ? *reinterpret_cast<const uint64_t *>(t[2] + 8) : 0;
++				x.ready = true;
++			}
++		}
+ 		if (gFlipOn && i == 1 && gFb1Online && gMode.fbBaseMc && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {  // 0119
+ 			gFlipPtr1 = t[2] + 8;
+ 			fb1FlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
+-- 
+2.50.1 (Apple Git-155)
+

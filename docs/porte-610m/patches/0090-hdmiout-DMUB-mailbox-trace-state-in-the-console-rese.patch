@@ -1,0 +1,73 @@
+From 67b64f1f61665355c7938d7aa3e28b9eb6527b43 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 17:24:10 +0700
+Subject: [PATCH] hdmiout: DMUB mailbox/trace/state in the console reservation,
+ +12 MB (0090)
+
+0089 on the V14 G4 AMN, with the firmware answering GPINT: the reply
+to QUERY_FEATURE_CAPS was still not in slot [0] 7.5 s later. Then
+rmb-hdmi=x wrote 10010006 0 0 0 to slot [40] of the mailbox (PSP
+staging buffer since 0087) and the slot read, right after:
+0000024e 040c2040 00000250 040c2040 00000252 00000088 000003bc 0
+(register / value pairs); slot [80] later held other foreign data. HWLibs
+writes that buffer (register lists, np_fw save): the firmware read
+garbage instead of our commands (one 0x16 trace entry each, no effect,
+random hangs) and its replies were overwritten. The VBIOS-reserved 2 MB
+used in 0080-0086 is most likely shared the same way.
+
+CW4 (mailbox), CW5/REGION5 (trace, outbox 0) and CW6 (fw state) now
+sit at VRAM +12 MB (+0xc00000, +0xc10000, +0xc20100, up to +0xc2af00),
+inside the 16 MB console reservation ('fbrs', NdrvReserve) that only
+the 8 MB console (1080p: 0x7e9000 bytes) and the hardware cursor
+(+15 MB, patch 0071) use.
+
+Kext label 0090.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 15 +++++++++------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 011a75e..076d8a1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4786,12 +4786,15 @@ void dmubLoad() {
+ 			LOG("hdmiout: L stopped: the PSP did not load the image; DMCUB left in reset (reboot to get the GOP's back)");
+ 			break;
+ 		}
+-		// 3. 0087: CW4-6 in the PSP staging buffer (see Fw4 above)
+-		if (smc >= fbBase && smc - fbBase + 0x2af00 <= 0x80000000ULL && !((smc - fbBase) & 0xFF)) {
+-			uint32_t sb = static_cast<uint32_t>(smc - fbBase);
+-			Fw4 = sb, Fw5 = sb + 0x10000, Fw6 = sb + 0x20100;
+-		}
+-		LOG("hdmiout: L: mailbox VRAM +%x, trace +%x, fw state +%x%s", Fw4, Fw5, Fw6, Fw4 == 0x7fe40000 ? " (top 2 MB: staging buffer unusable)" : " (PSP staging buffer)");
++		// 3. 0090: CW4-6 at VRAM +12 MB, inside the 16 MB console reservation ('fbrs', NdrvReserve) that only the
++		// 8 MB console (1080p: 0x7e9000 bytes) and the hardware cursor (+15 MB, 256 KB) use. 0089: in the PSP staging
++		// buffer (0087) slot [40] read 0000024e 040c2040 00000250 040c2040 ... right after we wrote our command there,
++		// and slot [80] other foreign data: HWLibs writes that buffer (register lists, np_fw save), so the firmware read
++		// garbage (trace 0x16, no effect, random hangs) and its replies were overwritten. The VBIOS-reserved 2 MB
++		// (0080-0086) is likely shared the same way (with the SMU / the GOP's leftovers). Pure memory, MC = FB base + off.
++		Fw4 = 0xC00000, Fw5 = 0xC10000, Fw6 = 0xC20100;
++		(void)smc;
++		LOG("hdmiout: L: mailbox VRAM +%x, trace +%x, fw state +%x (console reservation, 12 MB)", Fw4, Fw5, Fw6);
+ 		bool z = zeroVram(Fw4, 0x10000) && zeroVram(Fw5, 0x10100) && zeroVram(Fw6, 0xae00);
+ 		setCw(3, 0x63000000, fbBase + Fw3, 0x20000);
+ 		setCw(4, 0x64000000, fbBase + Fw4, 0x10000);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 751c8eb..44ae7e0 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0089, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0090, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

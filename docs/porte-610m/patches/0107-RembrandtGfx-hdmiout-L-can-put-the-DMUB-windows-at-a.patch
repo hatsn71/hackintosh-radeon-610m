@@ -1,0 +1,100 @@
+From c5964d2dd0e74e54d477dac662184b37b5fb3769 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 15:03:57 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L can put the DMUB windows at amdgpu's
+ VRAM offsets
+
+rmb-hdmi-layout="1": CW3-CW7 and REGION5 at the VRAM offsets amdgpu uses on
+this laptop (+7fad4800..+7fafe5f8), if that memory holds only zeros, else the
+console-reservation layout stays. rmb-hdmi=k reports what that area holds
+(read only).
+---
+ src/RembrandtGfx/display.cpp | 50 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index e8366e0..6c3a360 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5028,6 +5028,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=x   send the DMUB command in rmb-hdmi-cmd="<hex dwords>" (0089)
+ //   sudo nvram rmb-hdmi=r   read registers rmb-hdmi-reg="<dword reg> [count]" (0089, read only)
+ //   sudo nvram rmb-hdmi=w   the firmware state window, non-zero dwords (0093, read only)
++//   sudo nvram rmb-hdmi=k   what amdgpu's DMUB window area (VRAM +7fad4800..+7fafe700) holds here (0107, read only)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -5503,6 +5504,36 @@ bool zeroVram(uint32_t off, uint32_t len) {
+ 	OSSafeReleaseNULL(m);
+ 	return true;
+ }
++// Patch 0107: what a stretch of VRAM holds now (dwords zero / ffffffff / other), read only.
++bool vramSurvey(uint32_t off, uint32_t len, uint32_t &zeros, uint32_t &ones, uint32_t &other) {
++	zeros = ones = other = 0;
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(off, len, &p);
++	if (!m)
++		return false;
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t v = *reinterpret_cast<volatile uint32_t *>(p + i);
++		(v == 0 ? zeros : v == 0xFFFFFFFFu ? ones : other)++;
++	}
++	OSSafeReleaseNULL(m);
++	return true;
++}
++// 0107: amdgpu's DMUB windows on this laptop (linux-capture A2): CW3 VBIOS +7fad4800, CW4 mailbox +7fadf600,
++// CW5/REGION5 trace +7fae3600, CW6 fw state +7faf3700, CW7 +7fafe500 (ends +7fafe5f8), all below the top 2 MB.
++constexpr uint32_t LxVb = 0x7fad4800, LxFw4 = 0x7fadf600, LxFw5 = 0x7fae3600, LxFw6 = 0x7faf3700, LxCw7 = 0x7fafe500,
++                   LxEnd = 0x7fafe700;
++void linuxAreaSurvey(const char *tag) {
++	uint32_t zeros, ones, other;
++	bool ok = vramSurvey(LxVb, LxEnd - LxVb, zeros, ones, other);
++	LOG("hdmiout: %s: amdgpu's DMUB area VRAM +%x..+%x: %s; dwords zero %u, ffffffff %u, other %u", tag, LxVb, LxEnd,
++	    ok ? "read" : "NOT mapped", zeros, ones, other);
++	constexpr uint32_t step = 0x4000;
++	for (uint32_t o = LxVb & ~(step - 1); o < LxEnd; o += step) {
++		uint32_t z1, o1, x1;
++		if (vramSurvey(o, step, z1, o1, x1) && (o1 || x1))
++			LOG("hdmiout: %s:   +%x..+%x zero %u ffffffff %u other %u", tag, o, o + step, z1, o1, x1);
++	}
++}
+ void cwLog(const char *when) {
+ 	for (uint32_t n = 0; n < 8; n++) {
+ 		uint32_t top = r(CwTop + n);
+@@ -5689,8 +5720,24 @@ void dmubLoad() {
+ 		// CW6 the firmware state (0xae00), CW7 0xf8 (ABM's config, zero until an ABM INIT_CONFIG). REGION4: see 0103
+ 		// below. SCRATCH14 = 0x80 (enable_dpia only). Not copied: DMCUB_INTERRUPT_ENABLE 0x800
+ 		// (an outbox-1 interrupt Apple's IH handler would not know).
+-		constexpr uint32_t Vb = 0xC00000, Cw7 = 0xC50000;
++		uint32_t Vb = 0xC00000, Cw7 = 0xC50000;
+ 		Fw4 = 0xC10000, Fw5 = 0xC20000, Fw6 = 0xC40000;
++		// 0107: NVRAM rmb-hdmi-layout="1" puts CW3-CW7 and REGION5 at amdgpu's own VRAM offsets (LxVb..), if that
++		// memory holds only zeros now (else it is someone's and the console-reservation layout above stays).
++		{
++			uint32_t lv[1] = {};
++			if (nvramHex("rmb-hdmi-layout", lv, 1) == 1 && lv[0] == 1) {
++				uint32_t zeros, ones, other;
++				bool ok = vramSurvey(LxVb, LxEnd - LxVb, zeros, ones, other);
++				linuxAreaSurvey("L");
++				if (ok && !ones && !other) {
++					Vb = LxVb, Fw4 = LxFw4, Fw5 = LxFw5, Fw6 = LxFw6, Cw7 = LxCw7;
++					LOG("hdmiout: L: windows at amdgpu's VRAM offsets (rmb-hdmi-layout)");
++				} else
++					LOG("hdmiout: L: rmb-hdmi-layout refused: amdgpu's area is %s; windows stay in the console reservation",
++					    ok ? "in use" : "not mapped");
++			}
++		}
+ 		(void)smc;
+ 		uint32_t vbLen = 0;
+ 		uint8_t *vbImg = cleanVbios(vbLen);
+@@ -6317,6 +6364,7 @@ void poll() {
+ 		case 'x': inject(); break;       // 0089
+ 		case 'r': regRead(); break;      // 0089
+ 		case 'w': fwStateDump(); break;  // 0093
++		case 'k': linuxAreaSurvey("k"); break;  // 0107, read only
+ 		case 'f':  // 0083: clocks, OTG1 rate, fw version; 0084: + the firmware's trace buffer
+ 			clkLog("f");
+ 			otgRate("f");
+-- 
+2.50.1 (Apple Git-155)
+

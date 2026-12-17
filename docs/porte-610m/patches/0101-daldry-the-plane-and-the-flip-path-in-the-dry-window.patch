@@ -1,0 +1,215 @@
+From c5154166782b1b5660fbeef68c4f8a73013f28d5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 05:21:58 +0700
+Subject: [PATCH] daldry: the plane and the flip path in the dry window (0101)
+
+The 0100 mode set programmed no surface: prepareDalDisplaySurfaceParameters
+(AmdDalHelper vt 0x1b8, Tahoe 26.7.3) skips the plane while the path's
+bits per pixel (+0x754) is 0, and the path built here had none.
+
+sudo nvram rmb-dal=f: everything rmb-dal=s does, with the surface the
+panel shows now in the path: DCSURF_PRIMARY_SURFACE_ADDRESS(_HIGH) and
+DCSURF_SURFACE_PITCH of HUBP0 as +0x740 (offset from
+AmdAsicInfo::getFbLocationBase, [ctrl+0x7900] vt 0x178), +0x750 (bytes
+per row), +0x754 = 32 bpp; depth mode +0xc stays 1. Then the flip path:
+an AmdFalconUpdatePlane built by prepareDalDisplaySurfaceParameters as
+setDisplayMode builds its own (+0 fb, +1 valid, +8 MC address, +0x18
+format, +0x20 pitch in pixels, +0x24 / +0x78 rectangles, +0x88 viewport)
+is handed to AmdDalHelper::updateSurfaceInfo (DAL interface vt 0x180),
+in trail mode like the mode set. Logged: the surface, the plane, both
+steps' results and write ranges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 87 ++++++++++++++++++++++++++++++------
+ 1 file changed, 73 insertions(+), 14 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 95f866f..a685d0a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2215,10 +2215,12 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ //                          is answered here and logged (-rmbdalnoaux: all answered RX_TIMEOUT as 0096).
+ //   sudo nvram rmb-dal=s   0098: m, then AmdDalHelper::setDisplayMode on a display path built from the
+ //                          EDID's preferred timing (link 0); AmdRadeonController::notify is not run.
++//   sudo nvram rmb-dal=f   0101: s with the surface HUBP0 shows now in the path (so the mode set gets a
++//                          plane), then AmdDalHelper::updateSurfaceInfo with that plane (the flip path).
+ // A value already there at boot is ignored for that boot, so a panic in the DAL does not repeat.
+ namespace {
+ namespace daldry {
+-mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify;
++mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify, gPrepPlane, gUpdPlane;
+ bool gArmed, gDone;
+ int request() {
+ 	int v = -1;
+@@ -2340,7 +2342,7 @@ bool edidTimingV2(IODetailedTimingInformationV2 &t) {
+ 	t.dynamicRange = kIODynamicRangeSDR;
+ 	return true;
+ }
+-void modeSet(uint64_t ctrl, uint64_t dal) {
++void modeSet(uint64_t ctrl, uint64_t dal, bool plane) {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	IODetailedTimingInformationV2 t;
+ 	if (!edidTimingV2(t)) {
+@@ -2370,6 +2372,27 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	*reinterpret_cast<uint32_t *>(path + 0xd0) = 1;
+ 	*reinterpret_cast<uint32_t *>(path + 0xec) = 0;
+ 	path[0x719] = conn;
++	// 0101 (rmb-dal=f): the surface the panel shows now, from HUBP0 (DCSURF_PRIMARY_SURFACE_ADDRESS(_HIGH)
++	// seg2 0x60a/0x60b, DCSURF_SURFACE_PITCH 0x607 = pitch - 1 in pixels), as the path's surface:
++	// +0x740 offset from AmdAsicInfo::getFbLocationBase ([ctrl+0x7900] vt 0x178), +0x750 bytes per row,
++	// +0x754 bits per pixel (prepareDalDisplaySurfaceParameters skips the plane while it is 0, which is why
++	// the 0100 mode set programmed no surface), +0xc depth mode 1 as initializeDisplayPath left it.
++	uint64_t surf = 0, fbBase = 0;
++	uint32_t pitch = 0;
++	if (plane) {
++		uint64_t asic = q(ctrl, 0x7900);
++		fbBase = asic ? reinterpret_cast<uint64_t (*)(uint64_t)>(q(q(asic, 0), 0x178))(asic) : 0;
++		surf = (uint64_t)(mmioRead(Seg2 + 0x60b) & 0xffff) << 32 | mmioRead(Seg2 + 0x60a);
++		pitch = (mmioRead(Seg2 + 0x607) & 0x3fff) + 1;
++		if (fbBase && surf > fbBase) {
++			*reinterpret_cast<uint64_t *>(path + 0x740) = surf - fbBase;
++			*reinterpret_cast<uint32_t *>(path + 0x750) = pitch * 4;
++			*reinterpret_cast<uint16_t *>(path + 0x754) = 32;
++		}
++		LOG("daldry: surface: HUBP0 shows %llx, pitch %u px; AmdAsicInfo::getFbLocationBase %llx -> path offset %llx%s", surf, pitch,
++		    fbBase, *reinterpret_cast<uint64_t *>(path + 0x740),
++		    fbBase && surf > fbBase ? "" : " (NOT set: the address is not above the FB base)");
++	}
+ 	uint32_t ru = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, const void *, const void *)>(gUpdateTiming)(fb0, path, &t, nullptr);
+ 	LOG("daldry: display path: fb 0, 1 display on link 0 (connected %u), updateDisplayPathTiming = %x", conn, ru);
+ 	auto pw = reinterpret_cast<const uint32_t *>(path);
+@@ -2391,6 +2414,31 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	gTrail = false;
+ 	LOG("daldry: deepest stack below the dry run's frame during setDisplayMode: %u bytes", gSpMax);
+ 	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
++	if (plane && rs == 0 && *reinterpret_cast<uint16_t *>(path + 0x754)) {
++		// 0101: the flip path. AmdDalHelper::updateSurfaceInfo(plane, path) = DAL interface vt 0x180 with an
++		// AmdFalconUpdatePlane, built here by prepareDalDisplaySurfaceParameters as setDisplayMode builds its
++		// own (+0 fb, +1 valid, +8 MC address = getFbLocationBase + path offset, +0x18 format, +0x20 pitch in
++		// pixels, +0x24/+0x78 rectangles, +0x88 viewport). Same surface again: what a flip of the shown frame
++		// would program.
++		auto pl = static_cast<uint8_t *>(IOMalloc(0x200));
++		if (pl) {
++			bzero(pl, 0x200);
++			uint32_t rp = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gPrepPlane)(dal, path, pl);
++			auto pw2 = reinterpret_cast<const uint32_t *>(pl);
++			LOG("daldry: plane: prepareDalDisplaySurfaceParameters = %x, address %llx", rp, *reinterpret_cast<uint64_t *>(pl + 8));
++			for (uint32_t k = 0; k < 0xc8 / 4; k += 8)
++				LOG("daldry: plane +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, pw2[k], pw2[k + 1], pw2[k + 2], pw2[k + 3],
++				    pw2[k + 4], pw2[k + 5], pw2[k + 6], pw2[k + 7]);
++			uint32_t w1 = gRecN, c1 = gCmds, t1 = ms();
++			LOG("daldry: step updateSurfaceInfo from w%u at +%u ms", w1, t1);
++			gTrail = true;
++			trailNote(true);
++			uint32_t ru = rp ? 0xdead : reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gUpdPlane)(dal, pl, path);
++			gTrail = false;
++			LOG("daldry: step updateSurfaceInfo = %x after %u ms, writes w%u..w%u, %u DMUB commands", ru, ms() - t1, w1, gRecN, gCmds - c1);
++			IOFree(pl, 0x200);
++		}
++	}
+ 	IOFree(gamma, GammaBytes);
+ 	IOFree(path, 0x800);
+ }
+@@ -2412,11 +2460,15 @@ void run(int v) {
+ 		LOG("daldry: refused: the controller, the DAL helper or its powerUp is not where this kext expects them");
+ 		return;
+ 	}
+-	if ((v == 'm' || v == 's') && (!gSetupLinks || !gDetectAll || !gBootDisplay)) {
++	if ((v == 'm' || v == 's' || v == 'f') && (!gSetupLinks || !gDetectAll || !gBootDisplay)) {
+ 		LOG("daldry: refused: setupLinks / detectAllDisplays / establishBootDisplay not all found");
+ 		return;
+ 	}
+-	if (v == 's' && (!gInitPath || !gUpdateTiming || !gSetMode || !gOrgNotify)) {
++	if (v == 'f' && (!gPrepPlane || !gUpdPlane)) {
++		LOG("daldry: refused: prepareDalDisplaySurfaceParameters / updateSurfaceInfo missing");
++		return;
++	}
++	if ((v == 's' || v == 'f') && (!gInitPath || !gUpdateTiming || !gSetMode || !gOrgNotify)) {
+ 		LOG("daldry: refused: initializeDisplayPath / updateDisplayPathTiming / AmdDalHelper::setDisplayMode / notify route missing");
+ 		return;
+ 	}
+@@ -2443,11 +2495,11 @@ void run(int v) {
+ 	diskLogSync(2000);
+ 	gT0 = mach_absolute_time();
+ 	gThr = current_thread();
+-	gAuxEmu = (v == 'm' || v == 's') && !checkKernelArgument("-rmbdalnoaux");  // 0097
++	gAuxEmu = (v == 'm' || v == 's' || v == 'f') && !checkKernelArgument("-rmbdalnoaux");  // 0097
+ 	gOn = true;
+ 	auto r = reinterpret_cast<uint32_t (*)(uint64_t)>(gPowerUp)(dal);
+ 	uint32_t powerMs = ms();
+-	if ((v == 'm' || v == 's') && r == 0) {
++	if ((v == 'm' || v == 's' || v == 'f') && r == 0) {
+ 		// 0095 m: the rest of AmdRadeonController::powerUp up to the boot display, in Apple's order (minus
+ 		// cursors, HDCP, interrupts, message 6 and AGDC, which the boot already has or does not need):
+ 		// setupLinks (AmdLink::initializeLink each), detectAllDisplays (AmdLink::detectLink +
+@@ -2464,8 +2516,8 @@ void run(int v) {
+ 		step("detectAllDisplays", gDetectAll);
+ 		step("establishBootDisplay", gBootDisplay);
+ 	}
+-	if (v == 's' && r == 0)
+-		modeSet(ctrl, dal);
++	if ((v == 's' || v == 'f') && r == 0)
++		modeSet(ctrl, dal, v == 'f');
+ 	gOn = false;
+ 	LOG("daldry: AmdDalHelper::powerUp = %x after %u ms; DAL state %x [+0x2a0] %x; %u writes (%u change a register, %u not "
+ 	    "kept), %u reads (%u from the shadow, %u PHY reads not done), %u VBIOS tables, %u DMUB commands, %u PowerPlay IRI calls "
+@@ -2474,7 +2526,7 @@ void run(int v) {
+ 	    gPhyReads, gTables, gCmds, gIri, gIriOther, gShFull ? ", SHADOW FULL" : "");
+ 	LOG("daldry: powerUp took %u ms; %u AUX transactions answered RX_TIMEOUT; AUX0 %s: %u requests, %u sent to the panel", powerMs,
+ 	    gAux, gAuxEmu ? "served by the kext" : "not emulated", gAuxN, gAuxReal);
+-	if (v == 'm' || v == 's') {
++	if (v == 'm' || v == 's' || v == 'f') {
+ 		// What the DAL and AmdLink concluded, and whether there is an EFI start-up mode to set later.
+ 		uint32_t links = b(ctrl, 0x120);
+ 		for (uint32_t i = 0; i < links && i < 8; i++) {
+@@ -2498,17 +2550,17 @@ void run(int v) {
+ void watch(void *, wait_result_t) {
+ 	IOSleep(30000);  // after the desktop came up
+ 	int last = request();
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) or rmb-dal=s (+ mode set) runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600 && !gDone; t++) {
+ 		IOSleep(1000);
+ 		int v = request();
+ 		if (v == last)
+ 			continue;
+ 		last = v;
+-		if (v == 'p' || v == 'P' || v == 'm' || v == 's')
++		if (v == 'p' || v == 'P' || v == 'm' || v == 's' || v == 'f')
+ 			run(v);
+ 		else if (v >= 0)
+-			LOG("daldry: unknown request, nothing done (p, P, m or s)");
++			LOG("daldry: unknown request, nothing done (p, P, m, s or f)");
+ 	}
+ }
+ }  // namespace daldry
+@@ -2561,6 +2613,12 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gSetMode = patcher.solveSymbol(index, "__ZN27AMDRadeonX6000_AmdDalHelper14setDisplayModeEP16AmdFbDisplayPathP10AmdFbGamma", address, size);
+ 	patcher.clearError();
++	daldry::gPrepPlane = patcher.solveSymbol(index,
++	    "__ZN27AMDRadeonX6000_AmdDalHelper34prepareDalDisplaySurfaceParametersEPK16AmdFbDisplayPathP20AmdFalconUpdatePlane", address, size);
++	patcher.clearError();
++	daldry::gUpdPlane = patcher.solveSymbol(index,
++	    "__ZN27AMDRadeonX6000_AmdDalHelper17updateSurfaceInfoEPK20AmdFalconUpdatePlanePK16AmdFbDisplayPath", address, size);
++	patcher.clearError();
+ 	KernelPatcher::RouteRequest nreq {"__ZN34AMDRadeonX6000_AmdRadeonController6notifyE19_AmdControllerEventPv", daldry::wrapNotify, daldry::gOrgNotify};
+ 	if (!patcher.routeMultiple(index, &nreq, 1, address, size))
+ 		daldry::gOrgNotify = 0;
+@@ -2569,9 +2627,10 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gIntrOn = reinterpret_cast<boolean_t (*)()>(patcher.solveSymbol(KernelPatcher::KernelID, "_ml_get_interrupts_enabled"));
+ 	patcher.clearError();
+-	LOG("daldry: mode set (rmb-dal=s): initializeDisplayPath %s, updateDisplayPathTiming %s, setDisplayMode %s, notify %s",
++	LOG("daldry: mode set (rmb-dal=s/f): initializeDisplayPath %s, updateDisplayPathTiming %s, setDisplayMode %s, notify %s; "
++	    "plane (f): prepareDalDisplaySurfaceParameters %s, updateSurfaceInfo %s",
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+-	    daldry::gOrgNotify ? "routed" : "NOT routed");
++	    daldry::gOrgNotify ? "routed" : "NOT routed", daldry::gPrepPlane ? "found" : "MISSING", daldry::gUpdPlane ? "found" : "MISSING");
+ 	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
+ 	thread_t t;
+ 	if (kernel_thread_start(daldry::watch, nullptr, &t) == KERN_SUCCESS)
+-- 
+2.50.1 (Apple Git-155)
+

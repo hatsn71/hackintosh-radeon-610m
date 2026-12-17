@@ -1,0 +1,85 @@
+From 9a079f65ad71fb1c32dbe5b75578214f2a2e5e32 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 15:12:10 +0700
+Subject: [PATCH] hdmiout: TRANSMITTER_CONTROL INIT on PHY B first; L reloads a
+ hung DMCUB (0082)
+
+0081 on the V14 G4 AMN, rmb-hdmi=L then h 5 s later: the Linux DMCUB
+firmware took SET_PIXEL_CLOCK (same command as 0080's run) and hung in
+it: rptr stuck at 0x40 for over 20 s, DMCUB_CNTL 1900c6 -> 900c6 (bit 20
+clear: no longer waiting). The firmware is executing the command now,
+most likely waiting for PHY PLL B on a PHY nobody initialised.
+
+Linux sends TRANSMITTER_CONTROL INIT (action 7) to every link encoder's
+PHY when it loads (dcn10_link_encoder_hw_init: engine unknown, signal
+none, 4 lanes, the HPD source, the connector). Step 0 now sends it for
+UNIPHY B (HPD2, HDMI type A 0x0c) when the Linux firmware runs, and
+stops if it is not consumed.
+
+rmb-hdmi=L can run again once a command hung the firmware: it stops the
+DMCUB and has the PSP load the image again (rmb-hdmi=0 first if pipe 1
+was touched), so a hang no longer needs a reboot.
+
+Kext label 0082.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 18 +++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c10cc23..ac616ca 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4583,10 +4583,13 @@ void cwLog(const char *when) {
+ 	    r(D + 0x200), r(DmcubScratch0), r(D + 0x1f1));
+ }
+ void dmubLoad() {
+-	if (gLinuxDmub) {
++	if (gLinuxDmub && !gDmubStuck) {
+ 		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
+ 		return;
+ 	}
++	if (gDmubStuck)  // 0082: a command hung the firmware; stop it and have the PSP load it again
++		LOG("hdmiout: L: DMCUB stopped answering earlier; reloading the firmware");
++	gLinuxDmub = false;
+ 	if (gTouched) {
+ 		LOG("hdmiout: L refused: pipe 1 is set up; rmb-hdmi=0 first");
+ 		return;
+@@ -4785,6 +4788,19 @@ void enable(bool hdmi) {
+ 	gRate1 = r(Rate1), gDto1Phase = r(Rate1 + 1), gDto1Mod = r(Rate1 + 2), gDigFe = r(DigFe), gDigBe = r(DigBe);
+ 	uint32_t hT = t.hA + t.hB, vT = t.vA + t.vB;
+ 	do {
++		// 0. 0082: TRANSMITTER_CONTROL INIT (action 7) on UNIPHY B, as dcn10_link_encoder_hw_init sends it for every
++		// link encoder when Linux loads (engine unknown = digfe_sel 0, signal none = digmode 0, 4 lanes, HPD2,
++		// connector HDMI type A). 0081 skipped it: the Linux firmware then hung in SET_PIXEL_CLOCK (rptr stuck,
++		// DMCUB_CNTL 1900c6 -> 900c6), most likely waiting for PHY PLL B on a PHY nobody had initialised.
++		if (gLinuxDmub) {
++			uint32_t ic[16] = {0x3c000180, 1u | 7u << 8 | 0u << 16 | 4u << 24, 0, 2u | 0u << 8 | 0x0Cu << 16};
++			bool ok0 = cmd(rg, ic, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL INIT");
++			LOG("hdmiout: 0 PHY B INIT %s; DIG1 BE %x BE_EN %x", ok0 ? "done" : "NOT consumed", r(DigBe), r(DigBeEn));
++			if (!ok0)
++				break;
++		} else {
++			LOG("hdmiout: 0 no Linux DMCUB firmware (rmb-hdmi=L first): the GOP's ignores these commands");
++		}
+ 		// 1. OTG1's pixel clock on DP DTO1 (same modulo as the eDP's DTO0 = DPREFCLK), then the ODM1 and OTG1
+ 		// clocks (optc1_enable_optc_clock). The firmware moves OTG1 to PHY PLL B in SET_PIXEL_CLOCK.
+ 		uint32_t mod = r(Rate0 + 2) ? r(Rate0 + 2) : 600000000u;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 3cd366a..fde0a86 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0081, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0082, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,55 @@
+From dcd4a313cd92d56bd26a39420312ecbb4c24237c Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 09:21:54 +0700
+Subject: [PATCH] hdmiout: L takes the DMCUB boot options from NVRAM (0105)
+
+The 0104 run (2026-12-17 09:19): with the GOP's REGION4 contents the
+Linux firmware runs its PHY init as on Linux: 15 trace entries, the
+visible ones (3-6) at the same places as Linux's (235; 236 p0 0xa; 234
+p0 1 p1 4; 235), PHYs found. Then it stops answering: GPINT not acked,
+QUERY_FEATURE_CAPS not consumed, CNTL 900c6 (1900c6 while idle in
+0103), inbox / GPINT interrupts pending, no fault address, VBIOSSMC
+untouched; the remaining trace entries stay in its cache.
+
+Boot options are the next suspect (z10_disable, which 0080-0093 set;
+skip_phy_init_panel_sequence). NVRAM rmb-hdmi-bootopt="<hex>" now
+replaces SCRATCH14's 0x80 for L, so bits can be tried without a
+rebuild; the value used is logged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 4b47eb9..c3c1798 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5615,6 +5615,7 @@ uint8_t *cleanVbios(uint32_t &len) {
+ 	return out;
+ }
+ 
++int nvramHex(const char *key, uint32_t *out, int max);  // 0105, defined below
+ void dmubLoad() {
+ 	if (gLinuxDmub && !gDmubStuck) {
+ 		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
+@@ -5760,7 +5761,15 @@ void dmubLoad() {
+ 		w(D + 0x1d8, 0xA0000000u + 16);  // outbox 0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
+ 		w(D + 0x1d9, 0x10040 - 16);
+ 		// 4. dmub_dcn31_enable_dmub_boot_options as amdgpu set it on this laptop: enable_dpia (bit 7) only.
+-		w(D + 0x1f1, 1u << 7);
++		// 0105: NVRAM rmb-hdmi-bootopt="<hex>" replaces it, to try bits without a rebuild (dmub_cmd.h
++		// dmub_fw_boot_options: 3 skip_phy_access, 5 skip_phy_init_panel_sequence, 6 z10_disable, 7 enable_dpia,
++		// 11 power_optimization, 17 disable_clk_ds, 18 disable_timeout_recovery). 0104 with 0x80: the firmware
++		// ran its PHY init like Linux (15 trace entries) and then stopped answering (CNTL 900c6, GPINT not acked).
++		uint32_t bootOpt = 1u << 7, ov[1] = {};
++		if (nvramHex("rmb-hdmi-bootopt", ov, 1) == 1)
++			bootOpt = ov[0];
++		LOG("hdmiout: L: boot options (SCRATCH14) %x%s", bootOpt, bootOpt == (1u << 7) ? " (as amdgpu)" : " (from rmb-hdmi-bootopt)");
++		w(D + 0x1f1, bootOpt);
+ 		cwLog("before release");
+ 		LOG("hdmiout: L: windows set (VRAM zeroed %s, VBIOS %s)", z ? "ok" : "NOT ALL", rom ? "in CW3" : "missing");
+ 		// 5
+-- 
+2.50.1 (Apple Git-155)
+

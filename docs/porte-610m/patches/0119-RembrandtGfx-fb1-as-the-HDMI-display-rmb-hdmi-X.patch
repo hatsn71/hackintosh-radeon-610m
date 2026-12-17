@@ -1,0 +1,397 @@
+From 1650f54fe3dc488497fad28cc4acb1d05d8c6dd6 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 05:00:55 +0700
+Subject: [PATCH] RembrandtGfx: fb1 as the HDMI display (rmb-hdmi=X)
+
+After h, rmb-hdmi=X sets pipe 1 up as M does, then lets it stop following
+fb0: fb1 reports the connection enabled, one mode (the monitor's EDID
+preferred timing, the one h lit), the EDID through hasDDCConnect /
+getDDCBlock, and fb0's aperture (same width only for now); its 'dci '
+interrupt, now kept at registration, is fired so IOFramebuffer looks again.
+The accelerator's flips for fb1 ('amtr' on fb1, and the swap chain polled
+each tick) go to HUBP1 with fb1's own tiling. rmb-hdmi=0 takes fb1 offline
+(and fires 'dci ') before it tears pipe 1 down.
+---
+ src/RembrandtGfx/display.cpp | 180 +++++++++++++++++++++++++++++++----
+ src/RembrandtGfx/mmio.cpp    |   2 +-
+ src/RembrandtGfx/rmb.hpp     |   3 +-
+ 3 files changed, 164 insertions(+), 21 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 3ae1855..c3ce22a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4243,6 +4243,11 @@ void displayGopCensus(const char *when) {
+ // setAttribute('amtr', pipe+0x410) (be4a5ed) and polls getAttribute('amtr') for completion
+ // (be4a867): 'amtr' is accepted, logged and retired at the next timer tick; no HUBP write (0029).
+ // Every routed virtual logs its first call per framebuffer. No register is written anywhere here.
++// Patch 0119 (rmb-hdmi=X, after h): fb1 = the HDMI port as a display of its own. Set by hdmiout, read by gopfb.
++volatile bool gFb1Online;
++uint32_t gFb1W, gFb1H, gFb1MilliHz;
++uint8_t gFb1Edid[256];
++uint32_t gFb1EdidLen;
+ namespace gopfb {
+ 
+ struct Mode {
+@@ -4260,6 +4265,7 @@ bool gOn, gRouted;
+ // `-rmbgopnobl` = off, as before: no slider.
+ bool gBl;
+ constexpr IODisplayModeID ModeLit = 100, ModeOffline = 200;  // 100 = IOBootNDRV's kIOBootNDRVDisplayMode
++constexpr IODisplayModeID ModeHdmi = 300;  // 0119: fb1's one mode, the HDMI monitor's preferred timing
+ 
+ // Framebuffer index from its location ("0".."2"), cached: 'amtr' arrives on the accelerator's
+ // thread with its locks held, where a registry lookup (getLocation) is better avoided.
+@@ -4275,6 +4281,9 @@ int fbIndex(void *fb) {
+ 	return i;
+ }
+ 
++// 0119: fb1 while it is the HDMI display.
++bool fb1(void *fb) { return gFb1Online && fbIndex(fb) == 1; }
++
+ // First call of each routed virtual, per framebuffer 0..3: the boot log shows the real order.
+ void first(int what, const char *name, void *fb, uint64_t a = 0, uint64_t b = 0) {
+ 	static volatile uint32_t seen[40];
+@@ -4478,6 +4487,49 @@ void gopFlipProgram(uint64_t a) {
+ 		OSIncrementAtomic(&gFlipBad);
+ }
+ 
++// Patch 0119: fb1's flips (HDMI as a display of its own) go to HUBP1, tiling from fb1's own _AMD_PIPE_FLIP.
++volatile uint64_t gFlipPtr1, gFlipLast1;
++volatile SInt32 gFlip1Ok, gFlip1Bad;
++volatile uint32_t gTiling1Last = 0xffffffff, gAddrCfg1Last = 0xffffffff;
++void fb1FlipProgram(uint64_t a) {
++	constexpr uint32_t D = 0x34C0;
++	constexpr uint64_t Vram = 0x80000000ULL;
++	uint64_t need = static_cast<uint64_t>(gFb1W) * 4 * gFb1H, base = gMode.fbBaseMc;
++	gFlipLast1 = a;
++	if (!gFb1Online || !base || a < base || a + need > base + Vram || (a & 0xff)) {
++		OSIncrementAtomic(&gFlip1Bad);
++		return;
++	}
++	if (gFlipPtr1) {
++		auto f = reinterpret_cast<const volatile uint32_t *>(gFlipPtr1 - 8);
++		uint32_t pipes = f[0x30 / 4], ilv = f[0x34 / 4], frags = f[0x38 / 4], pkrs = f[0x3c / 4], sw = f[0x40 / 4];
++		auto lg = [](uint32_t v) { int n = -1; for (int i = 0; i < 7; i++) if (v == (1u << i)) n = i; return n; };
++		int lp = lg(pipes), lf = lg(frags), lk = lg(pkrs);
++		if (lp >= 0 && lf >= 0 && lk >= 0 && ilv <= 3 && sw <= 31) {
++			uint32_t addrCfg = static_cast<uint32_t>(lp) | (ilv << 6) | (static_cast<uint32_t>(lf) << 12) | (static_cast<uint32_t>(lk) << 16);
++			uint32_t tiling = (mmioRead(D + 0x5e7 + 0xdc) & ~(0x1fu | (1u << 9) | (1u << 11))) | sw;
++			if (addrCfg != gAddrCfg1Last || tiling != gTiling1Last) {
++				mmioWrite(D + 0x5e6 + 0xdc, addrCfg);
++				mmioWrite(D + 0x5e7 + 0xdc, tiling);
++				gAddrCfg1Last = addrCfg, gTiling1Last = tiling;
++			}
++		}
++	}
++	mmioWrite(0x3ba7, static_cast<uint32_t>(a >> 32) & 0xffff);
++	mmioWrite(0x3ba6, static_cast<uint32_t>(a));
++	OSIncrementAtomic(&gFlip1Ok);
++}
++// 0119: tell IOFramebuffer fb1's connection changed (its 'dci ' interrupt): it asks kConnectionEnable again.
++void fb1Connect() {
++	int n = 0;
++	for (auto &q : gIrq)
++		if (q.used && q.on && q.proc && q.type == 'dci ' && fbIndex(q.fb) == 1) {
++			q.proc(q.target, q.ref);
++			n++;
++		}
++	LOG("gopfb: fb1 %s: 'dci ' fired on %d registration(s)", gFb1Online ? "online (HDMI)" : "offline", n);
++}
++
+ // Patch 0058: 'vbl ' and 'fstr' fired from IOSleep(1000 / hz): IOSleep(16) at 60 Hz, a free-running
+ // ~61.7 Hz (CVDisplayLink median 16.22 ms) that drifts across the panel's real 60 Hz scan, so the
+ // compositor drew about 2 frames a second that were never shown and its pacing beat against the
+@@ -4571,6 +4623,11 @@ void tickThread(void *, wait_result_t) {
+ 				gopFlipProgram(a);
+ 			}
+ 		}
++		if (gFlipOn && gFlipPtr1 && gFb1Online) {  // 0119
++			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr1);
++			if (a && a != gFlipLast1)
++				fb1FlipProgram(a);
++		}
+ 		uint32_t pend[4];
+ 		for (int i = 0; i < 4; i++)
+ 			pend[i] = gTxnPending[i] && OSCompareAndSwap(1, 0, &gTxnPending[i]);
+@@ -4669,7 +4726,7 @@ IOReturn getDisplayModes(void *fb, IODisplayModeID *ids) {
+ 	first(1, "getDisplayModes", fb);
+ 	if (!ids)
+ 		return kIOReturnBadArgument;
+-	*ids = fbIndex(fb) == 0 ? ModeLit : ModeOffline;
++	*ids = fbIndex(fb) == 0 ? ModeLit : fb1(fb) ? ModeHdmi : ModeOffline;
+ 	return kIOReturnSuccess;
+ }
+ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info) {
+@@ -4679,6 +4736,14 @@ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayM
+ 	bzero(info, sizeof(*info));
+ 	if (mode == ModeOffline)
+ 		return kIOReturnSuccess;  // 0x0, flags 0
++	if (mode == ModeHdmi) {  // 0119
++		info->nominalWidth = gFb1W;
++		info->nominalHeight = gFb1H;
++		info->refreshRate = static_cast<uint32_t>((static_cast<uint64_t>(gFb1MilliHz) << 16) / 1000);
++		info->maxDepthIndex = 0;
++		info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
++		return kIOReturnSuccess;
++	}
+ 	if (mode != ModeLit)
+ 		return kIOReturnBadArgument;
+ 	info->nominalWidth = gMode.w;
+@@ -4699,7 +4764,8 @@ const char *getPixelFormats(void *fb) {
+ }
+ IOReturn getPixelInformation(void *fb, IODisplayModeID mode, IOIndex depth, IOPixelAperture ap, IOPixelInformation *pi) {
+ 	first(5, "getPixelInformation", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
+-	if (!pi || mode != ModeLit || depth != 0 || ap != kIOFBSystemAperture)
++	bool hdmi = mode == ModeHdmi && gFb1Online;  // 0119: fb1 shares fb0's rows (same width, checked by X)
++	if (!pi || (mode != ModeLit && !hdmi) || depth != 0 || ap != kIOFBSystemAperture)
+ 		return kIOReturnUnsupportedMode;
+ 	bzero(pi, sizeof(*pi));
+ 	pi->bytesPerRow = gMode.rowBytes;
+@@ -4711,12 +4777,19 @@ IOReturn getPixelInformation(void *fb, IODisplayModeID mode, IOIndex depth, IOPi
+ 	pi->componentMasks[0] = 0x00ff0000, pi->componentMasks[1] = 0x0000ff00, pi->componentMasks[2] = 0x000000ff;
+ 	strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+ 	pi->flags = 0;
+-	pi->activeWidth = gMode.w;
+-	pi->activeHeight = gMode.h;
++	pi->activeWidth = hdmi ? gFb1W : gMode.w;
++	pi->activeHeight = hdmi ? gFb1H : gMode.h;
+ 	return kIOReturnSuccess;
+ }
+ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth) {
+ 	first(6, "getCurrentDisplayMode", fb);
++	if (fb1(fb)) {  // 0119
++		if (mode)
++			*mode = ModeHdmi;
++		if (depth)
++			*depth = 0;
++		return kIOReturnSuccess;
++	}
+ 	if (fbIndex(fb) != 0)
+ 		return kIOReturnUnsupported;  // offline: initFB skips (IOFramebuffer.cpp:9694)
+ 	if (mode)
+@@ -4728,14 +4801,17 @@ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth)
+ IOReturn getStartupDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth) {
+ 	first(7, "getStartupDisplayMode", fb);
+ 	if (mode)
+-		*mode = fbIndex(fb) == 0 ? ModeLit : ModeOffline;
++		*mode = fbIndex(fb) == 0 ? ModeLit : fb1(fb) ? ModeHdmi : ModeOffline;
+ 	if (depth)
+ 		*depth = 0;
+ 	return kIOReturnSuccess;
+ }
+ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	first(8, "setDisplayMode", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
+-	return (mode == ModeLit && depth == 0) || mode == ModeOffline ? kIOReturnSuccess : kIOReturnUnsupportedMode;
++	if (fbIndex(fb) == 1)
++		LOG("gopfb: setDisplayMode(fb1, %d, %d)%s", static_cast<int>(mode), static_cast<int>(depth), gFb1Online ? " (HDMI online)" : "");
++	return (mode == ModeLit && depth == 0) || mode == ModeOffline || (mode == ModeHdmi && depth == 0) ? kIOReturnSuccess
++	                                                                                                   : kIOReturnUnsupportedMode;
+ }
+ IOReturn setStartupDisplayMode(void *fb, IODisplayModeID mode, IOIndex) {
+ 	first(9, "setStartupDisplayMode", fb, static_cast<uint32_t>(mode));
+@@ -4750,7 +4826,7 @@ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInf
+ 		t->flags = 0;
+ 		return kIOReturnSuccess;
+ 	}
+-	if (mode != ModeLit)
++	if (mode != ModeLit && mode != ModeHdmi)
+ 		return kIOReturnBadArgument;
+ 	t->appleTimingID = 0;  // IOBootNDRV: csTimingData 0, no detailed timing (IONDRVFramebuffer.cpp:2432-2441, 4582)
+ 	t->flags = 0;
+@@ -4767,13 +4843,13 @@ IOReturn setDetailedTimings(void *fb, OSArray *) {
+ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *flags) {
+ 	first(13, "connectFlags", fb, static_cast<uint32_t>(mode));
+ 	if (flags)
+-		*flags = mode == ModeLit ? kDisplayModeValidFlag | kDisplayModeSafeFlag : 0;
++		*flags = mode == ModeLit || (mode == ModeHdmi && gFb1Online) ? kDisplayModeValidFlag | kDisplayModeSafeFlag : 0;
+ 	return kIOReturnSuccess;
+ }
+ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+ 	first(14, "getApertureRange", fb, static_cast<uint32_t>(ap));
+-	if (ap != kIOFBSystemAperture || fbIndex(fb) != 0 || !gMode.ok)
+-		return nullptr;
++	if (ap != kIOFBSystemAperture || (fbIndex(fb) != 0 && !fb1(fb)) || !gMode.ok)
++		return nullptr;  // 0119: fb1 gets fb0's aperture (first picture until its own flips arrive)
+ 	// IOBootNDRV: the console's physical address inside one of the device's memory ranges.
+ 	auto dev = OSDynamicCast(IOService, static_cast<IOService *>(fb)->getProvider());
+ 	for (int up = 0; dev && up < 4; up++, dev = OSDynamicCast(IOService, dev->getProvider())) {
+@@ -4807,7 +4883,7 @@ IOReturn getAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ 		LOG("gopfb: getAttributeForConnection(fb%d, %d, '%c%c%c%c')", fbIndex(fb), static_cast<int>(conn), (sel >> 24) & 0xff,
+ 		    (sel >> 16) & 0xff, (sel >> 8) & 0xff, sel & 0xff);
+ 	}
+-	bool lit = fbIndex(fb) == 0;
++	bool lit = fbIndex(fb) == 0 || fb1(fb);  // 0119
+ 	switch (sel) {
+ 		case kConnectionEnable:
+ 		case kConnectionCheckEnable:
+@@ -4816,7 +4892,7 @@ IOReturn getAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ 			return kIOReturnSuccess;
+ 		case kConnectionFlags:
+ 			if (value)
+-				*value = lit ? kIOConnectionBuiltIn : 0;
++				*value = fbIndex(fb) == 0 ? kIOConnectionBuiltIn : 0;
+ 			return kIOReturnSuccess;
+ 		case AttrBklt:
+ 			// AppleIntelPanelA (under PNLF) reads {current, min, max} before it publishes "brightness".
+@@ -4840,11 +4916,16 @@ IOReturn setAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ }
+ bool hasDDCConnect(void *fb, IOIndex) {
+ 	first(17, "hasDDCConnect", fb);
+-	return false;
++	return fb1(fb) && gFb1EdidLen >= 128;  // 0119: the HDMI monitor's EDID
+ }
+-IOReturn getDDCBlock(void *fb, IOIndex, UInt32, IOSelect, IOOptionBits, UInt8 *, IOByteCount *) {
+-	first(18, "getDDCBlock", fb);
+-	return kIOReturnUnsupported;
++IOReturn getDDCBlock(void *fb, IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length) {
++	first(18, "getDDCBlock", fb, block);
++	if (!fb1(fb) || !data || !length || block < 1 || block * 128 > gFb1EdidLen)
++		return kIOReturnUnsupported;
++	IOByteCount n = *length < 128 ? *length : 128;
++	memcpy(data, gFb1Edid + (block - 1) * 128, n);
++	*length = n;
++	return kIOReturnSuccess;
+ }
+ // Patch 0051: AppleBacklightDisplay::probe (IOGraphics IOBacklightDisplay.cpp) takes the display only
+ // if a "backlight" service exists (PNLF), the connection is built in, and getAppleSense succeeds with
+@@ -5039,6 +5120,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=k   what amdgpu's DMUB window area (VRAM +7fad4800..+7fafe700) holds here (0107, read only)
+ //   sudo nvram rmb-hdmi=J   L, then h at once (0112)
+ //   sudo nvram rmb-hdmi=H   h's pipe 1 set-up, then L with h's four VBIOS commands preloaded before the start (0110)
++//   sudo nvram rmb-hdmi=X   after h: fb1 becomes the HDMI display (macOS extends the desktop onto it, 0119)
+ //   sudo nvram rmb-hdmi=M   after h: pipe 1 scans out the eDP's surface (HDMI mirrors the panel, 0117)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+@@ -6406,9 +6488,13 @@ static const uint16_t MirDpp[] = {
+ // gopfb's flip then writes the same surface into HUBP1 (gHdmiMirror). DPP0's colour path is bypassed on macOS
+ // (CM_CONTROL 1), so no LUT has to be copied; DPPCLK1's DTO already runs (DPPCLK_DTO_CTRL 0x1111).
+ void unmirror(const char *why) {
+-	if (!gHdmiMirror)
++	if (!gHdmiMirror && !gFb1Online)
+ 		return;
++	bool wasFb1 = gFb1Online;
++	gFb1Online = false;  // 0119: fb1 offline first (no more flips into HUBP1)
+ 	gHdmiMirror = false;
++	if (wasFb1)
++		gopfb::fb1Connect();
+ 	gMirrorWrites = true;
+ 	upd(0x3b8f, 1, 1);           // HUBP1 blank
+ 	w(0x9584, (r(0x9584) & ~0xfu) | 0xf);  // MPC_OUT1 from no MPCC
+@@ -6479,6 +6565,57 @@ void mirror() {
+ 	    r(DpgControl), r(OtgControl));
+ }
+ 
++// Patch 0119 (rmb-hdmi=X, after h): fb1 becomes the HDMI display. Pipe 1 is set up as for M (HUBP1/DPP1/MPCC1),
++// then it stops following fb0: fb1 reports the monitor online with one mode (its EDID's preferred timing, the
++// one h lit), its EDID through getDDCBlock and fb0's aperture (same width only, for now); its 'dci ' interrupt
++// makes IOFramebuffer look again, and the accelerator's flips for fb1 ('amtr') go to HUBP1.
++void extend() {
++	if (!gLit || !(r(OtgControl) & 1)) {
++		LOG("hdmiout: X refused: pipe 1 is not lit (rmb-hdmi=h first)");
++		return;
++	}
++	if (gFb1Online) {
++		LOG("hdmiout: X: fb1 is already the HDMI display");
++		return;
++	}
++	Timing t;
++	if (!edidTiming(t))
++		return;
++	const char *why = nullptr;
++	uint32_t len = 0;
++	if (ddc::readEdid(0, gFb1Edid, 128, why)) {
++		len = 128;
++		if (gFb1Edid[126] && ddc::readEdid(128, gFb1Edid + 128, 128, why))
++			len = 256;
++	}
++	if (!len) {
++		LOG("hdmiout: X refused: EDID not read (%s)", why ? why : "?");
++		return;
++	}
++	if (!gopfb::gMode.ok || t.hA * 4 != gopfb::gMode.rowBytes || t.vA > gopfb::gMode.h) {
++		LOG("hdmiout: X refused: %ux%u does not fit fb0's aperture (%u bytes per row, %u rows); only same-width monitors for now", t.hA,
++		    t.vA, gopfb::gMode.rowBytes, gopfb::gMode.h);
++		return;
++	}
++	if (!gHdmiMirror)
++		mirror();
++	if (!gHdmiMirror) {
++		LOG("hdmiout: X refused: pipe 1 not set up");
++		return;
++	}
++	gMirrorWrites = true;
++	upd(0x3c14, 1, 0);  // HUBP1 cursor off: fb1 has no hardware cursor (WindowServer draws it)
++	upd(0x431c, 1, 0);
++	gMirrorWrites = false;
++	uint64_t tot = static_cast<uint64_t>(t.hA + t.hB) * (t.vA + t.vB);
++	gFb1W = t.hA, gFb1H = t.vA, gFb1EdidLen = len;
++	gFb1MilliHz = tot ? static_cast<uint32_t>(static_cast<uint64_t>(t.pclk) * 1000000ULL / tot) : 60000;
++	gHdmiMirror = false;
++	gFb1Online = true;
++	LOG("hdmiout: X: fb1 = HDMI %ux%u %u.%03u Hz, EDID %u bytes", gFb1W, gFb1H, gFb1MilliHz / 1000, gFb1MilliHz % 1000, len);
++	gopfb::fb1Connect();
++}
++
+ void disable() {
+ 	unmirror("rmb-hdmi=0");
+ 	census("before disable");
+@@ -6698,6 +6835,7 @@ void poll() {
+ 			break;
+ 		case 'h': enable(true); break;
+ 		case 'M': mirror(); break;  // 0117: pipe 1 = pipe 0 (HDMI mirrors the eDP)
++		case 'X': extend(); break;  // 0119: fb1 = the HDMI display
+ 		case 'J':  // 0112: L, then h straight away (0111: with the GOP's REGION4 kept, commands sent right after the
+ 			// start run as on Linux, but seconds to minutes later every command traces 0x16 again)
+ 			dmubLoad();
+@@ -7003,6 +7141,10 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 			gFlipPtr = t[2] + 8;
+ 			gopFlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
+ 		}
++		if (gFlipOn && i == 1 && gFb1Online && gMode.fbBaseMc && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {  // 0119
++			gFlipPtr1 = t[2] + 8;
++			fb1FlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
++		}
+ 		if (i >= 0 && i < 4)
+ 			gTxnPending[i] = 1;  // retired by the next tick ('txni')
+ 		return kIOReturnSuccess;
+@@ -7039,8 +7181,8 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ 	}
+ 	LOG("gopfb: registerForInterruptType(fb%d, '%c%c%c%c')", fbIndex(fb), (type >> 24) & 0xff, (type >> 16) & 0xff,
+ 	    (type >> 8) & 0xff, type & 0xff);
+-	if (type != 'vbl ' && type != 'fstr' && type != 'txni')
+-		return kIOReturnUnsupported;  // 'dci ', 'dpir', 'hdci': no hot plug on an inherited mode
++	if (type != 'vbl ' && type != 'fstr' && type != 'txni' && type != 'dci ')
++		return kIOReturnUnsupported;  // 'dpir', 'hdci'; 0119: 'dci ' kept, fired when fb1 (HDMI) comes or goes
+ 	IOSimpleLockLock(gIrqLock);
+ 	for (auto &q : gIrq) {
+ 		if (q.used)
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 841bcdf..921583a 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -80,7 +80,7 @@ bool gGopFlipWrites;
+ static bool gopFlipMayWrite(uint32_t reg) {
+ 	return gGopFlipWrites && rmbStage() == 3 && rmbStage3Armed() &&
+ 	       (reg == 0x3aca || reg == 0x3acb || reg == 0x3aa6 || reg == 0x3aa7 ||  // + HUBP0 ADDR/TILING_CONFIG (0040)
+-	        (gHdmiMirror && (reg == 0x3ba6 || reg == 0x3ba7 || reg == 0x3b82 || reg == 0x3b83)));  // 0117: HUBP1, same flip
++	        ((gHdmiMirror || gFb1Online) && (reg == 0x3ba6 || reg == 0x3ba7 || reg == 0x3b82 || reg == 0x3b83)));  // 0117/0119: HUBP1
+ }
+ // Patch 0117 (rmb-hdmi=M): pipe 1 set up as a copy of pipe 0 (the eDP's), to scan out the same surface on the
+ // HDMI port: HUBP1/HUBPREQ1/HUBPRET1 (0x3b81-0x3c11), DPP_TOP1/CNVC_CFG1/DSCL1/CM1 (0x42f0-0x4445), MPCC1
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index ba51467..4d40bff 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -68,7 +68,8 @@ extern bool gHdmiOutWrites;
+ extern bool gDmubLoadWrites;
+ extern bool gDcnInitWrites;  // 0113
+ extern bool gMirrorWrites;  // 0117
+-extern volatile bool gHdmiMirror;  // 0117: pipe 1 scans out what pipe 0 shows
++extern volatile bool gHdmiMirror;
++extern volatile bool gFb1Online;  // 0119: fb1 is the HDMI display  // 0117: pipe 1 scans out what pipe 0 shows
+ // Patch 0080: LOAD_IP_FW through HWLibs' own PSP submit at run time (firmware.cpp). Returns the submit's
+ // result, or -1 no PSP seen yet, -2 per-entry staging buffers (not handled), -3 no staging buffer, -4 too big.
+ int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc);
+-- 
+2.50.1 (Apple Git-155)
+

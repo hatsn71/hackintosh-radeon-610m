@@ -1,0 +1,122 @@
+From 46ac406386c89fcc7930b4285201dfe5b699184d Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 06:03:46 +0700
+Subject: [PATCH] RembrandtGfx: answer AGDC 0x711 and 0x921 for fb1 (HDMI)
+
+0121-0123: with fb1 online (rmb-hdmi=X) WindowServer composites the second
+display but never sends a transaction for it; CoreDisplay::LoadCapabilities
+logs "capabilities with no devices" and DisplayPipe::Commit "No plane
+indices". IOPresentment builds each display's device and plane list from
+the AGDC: 0x711 (getFbExtendedCapability, type 0x10 scaler mandatory) and
+0x921 (getLinkConfig, the end point timing). Patches 0038/0039 answer them
+for fb 0 only; for fb 1 Apple's functions refuse (no DAL display path).
+
+While fb1 is online, answer 0x711 type 0x10 with the same no-scaler entry
+sized to fb1's mode, and 0x921 with the monitor's EDID timing as an
+IODetailedTimingInformationV2 laid out as buildV2 does (built in extend()).
+---
+ src/RembrandtGfx/display.cpp | 52 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 7e8d665..ac9efdc 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4248,6 +4248,9 @@ volatile bool gFb1Online;
+ uint32_t gFb1W, gFb1H, gFb1MilliHz;
+ uint8_t gFb1Edid[256];
+ uint32_t gFb1EdidLen;
++// Patch 0124: fb1's timing as an IODetailedTimingInformationV2 (gopfb::buildV2's layout), for AGDC 0x921.
++uint8_t gFb1V2[0xa0];
++volatile bool gFb1V2Ok;
+ namespace gopfb {
+ 
+ struct Mode {
+@@ -6652,6 +6655,22 @@ void extend() {
+ 	uint64_t tot = static_cast<uint64_t>(t.hA + t.hB) * (t.vA + t.vB);
+ 	gFb1W = t.hA, gFb1H = t.vA, gFb1EdidLen = len;
+ 	gFb1MilliHz = tot ? static_cast<uint32_t>(static_cast<uint64_t>(t.pclk) * 1000000ULL / tot) : 60000;
++	{  // 0124: the EDID timing for AGDC 0x921, laid out as gopfb::buildV2 does for fb0
++		uint8_t v2[sizeof(gFb1V2)] {};
++		auto p32 = [&v2](uint32_t o, uint32_t v) { *reinterpret_cast<uint32_t *>(v2 + o) = v; };
++		auto p64 = [&v2](uint32_t o, uint64_t v) { *reinterpret_cast<uint64_t *>(v2 + o) = v; };
++		uint64_t hz = static_cast<uint64_t>(t.pclk) * 1000;
++		p64(0x28, hz), p64(0x30, hz), p64(0x38, hz);
++		p32(0x40, t.hA), p32(0x44, t.hB), p32(0x48, t.hFp), p32(0x4c, t.hSw);
++		p32(0x50, t.vA), p32(0x54, t.vB), p32(0x58, t.vFp), p32(0x5c, t.vSw);
++		if (t.hPos)
++			p32(0x70, 1);
++		if (t.vPos)
++			p32(0x78, 1);
++		memcpy(gFb1V2, v2, sizeof(gFb1V2));
++		OSSynchronizeIO();
++		gFb1V2Ok = true;
++	}
+ 	// 0121: fb1's screen black before it is shown (it held whatever the VRAM had)
+ 	bool z = zeroVram(static_cast<uint32_t>(gopfb::Fb1Offset), t.hA * 4 * t.vA);
+ 	LOG("hdmiout: X: fb1 screen at VRAM +%llx cleared: %s", gopfb::Fb1Offset, z ? "yes" : "NO");
+@@ -7288,9 +7307,19 @@ IOReturn setInterruptState(void *fb, void *ref, UInt32 state) {
+ // every other fb and type goes to Apple's function (fb1/fb2 offline, no hardware cursor).
+ mach_vm_address_t gfbOrgAgdcExtCap;
+ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+-	static uint32_t calls;
++	static uint32_t calls, fb1Calls;
+ 	uint32_t c = ++calls;
+-	if (!req || size < 0x338 || !gMode.ok || req[0] != 0 || *reinterpret_cast<uint32_t *>(req + 4) != 0x10) {
++	// 0124: fb1 (HDMI, rmb-hdmi=X) too. Without it IOPresentment has no device for the second display:
++	// CoreDisplay::LoadCapabilities "capabilities with no devices", DisplayPipe::Commit "No plane indices",
++	// and WindowServer composites the display but never sends a transaction for it (0121-0123).
++	bool fb1 = req && size >= 0x338 && req[0] == 1 && gFb1Online && gFb1W && gFb1H;
++	if (fb1 && *reinterpret_cast<uint32_t *>(req + 4) != 0x10) {
++		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(agdc, req, size);
++		if (++fb1Calls <= 40)
++			LOG("gopfb: agdc 0x711 fb 1 type %x size %lx -> Apple's %x", *reinterpret_cast<uint32_t *>(req + 4), size, r);
++		return r;
++	}
++	if (!fb1 && (!req || size < 0x338 || !gMode.ok || req[0] != 0 || *reinterpret_cast<uint32_t *>(req + 4) != 0x10)) {
+ 		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(agdc, req, size);
+ 		if (c <= 40)
+ 			LOG("gopfb: agdc 0x711 fb %u type %x size %lx -> Apple's %x", req ? req[0] : 0xff, req ? *reinterpret_cast<uint32_t *>(req + 4) : 0,
+@@ -7299,7 +7328,7 @@ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+ 	}
+ 	auto put32 = [](uint8_t *p, uint32_t v) { *reinterpret_cast<uint32_t *>(p) = v; };
+ 	auto put64 = [](uint8_t *p, uint64_t v) { *reinterpret_cast<uint64_t *>(p) = v; };
+-	uint32_t w = gMode.w, h = gMode.h;
++	uint32_t w = fb1 ? gFb1W : gMode.w, h = fb1 ? gFb1H : gMode.h;
+ 	uint8_t *E = req + 0xc;
+ 	memset(E + 8, 0, 0x324);
+ 	put32(req + 8, 1);
+@@ -7310,8 +7339,8 @@ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+ 	put64(E + 0x1a4, 1);
+ 	put32(E + 0x1ac, h), put32(E + 0x1b0, w), put32(E + 0x1b4, h), put32(E + 0x1b8, w);
+ 	put64(E + 0x1bc, 0x0000000400050005ULL);
+-	if (c <= 40)
+-		LOG("gopfb: agdc 0x711 fb 0 type 10 size %lx -> scaler answered %ux%u", size, w, h);
++	if (fb1 ? ++fb1Calls <= 40 : c <= 40)
++		LOG("gopfb: agdc 0x711 fb %u type 10 size %lx -> scaler answered %ux%u", fb1 ? 1 : 0, size, w, h);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -7398,6 +7427,19 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ 		if (gV2Err)
+ 			LOG("gopfb: timing for AGDC 0x921 refused (check %d): Apple's getLinkConfig answers", gV2Err);
+ 	}
++	if (cfg && size == 0xb0 && *reinterpret_cast<uint32_t *>(cfg) == 1 && gFb1Online && gFb1V2Ok) {  // 0124: fb1 (HDMI)
++		static uint32_t fb1Calls;
++		memset(cfg, 0, 0xb0);
++		memcpy(cfg + 4, gFb1V2, sizeof(gFb1V2));
++		*reinterpret_cast<uint32_t *>(cfg + 0x00) = 1;
++		*reinterpret_cast<uint32_t *>(cfg + 0x04) = 0xFFFFFFFF;
++		*reinterpret_cast<uint64_t *>(cfg + 0x08) = 0x0a;
++		*reinterpret_cast<uint32_t *>(cfg + 0xac) = 0x80000000;
++		if (++fb1Calls <= 20)
++			LOG("gopfb: agdc 0x921 fb 1 -> timing answered %ux%u", *reinterpret_cast<uint32_t *>(gFb1V2 + 0x40),
++			    *reinterpret_cast<uint32_t *>(gFb1V2 + 0x50));
++		return kIOReturnSuccess;
++	}
+ 	if (gV2Err != 0 || !cfg || size != 0xb0 || *reinterpret_cast<uint32_t *>(cfg) != 0) {
+ 		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcLinkCfg)(agdc, cfg, size);
+ 		if (c <= 20)
+-- 
+2.50.1 (Apple Git-155)
+

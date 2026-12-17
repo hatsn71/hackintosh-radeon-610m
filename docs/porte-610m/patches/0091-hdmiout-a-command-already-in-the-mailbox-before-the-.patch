@@ -1,0 +1,96 @@
+From 71b06ee9edf73a885735e87fe44ca719fcd92a57 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 18:05:06 +0700
+Subject: [PATCH] hdmiout: a command already in the mailbox before the DMCUB
+ starts (0091)
+
+0090 on the V14 G4 AMN: with the mailbox at VRAM +12 MB it is no longer
+overwritten (slot [40] kept our 10010006 0 0 0), the firmware answers
+GPINT and consumes each command in 1 ms, but still writes one trace
+entry 0x16 with both params 0 per command and never the reply: neither
+QUERY_FEATURE_CAPS from L (slot [0] unchanged 21 s later) nor the 16-
+byte one sent with x (unchanged after 100 ms). As if it read empty
+(NULL) slots. Its trace writes do reach VRAM (entries 15/16 in the
+trace buffer).
+
+Test: before the release, put QUERY_FEATURE_CAPS (ret_status, 16-byte
+payload) in slot 0 and set INBOX1_WPTR to 0x40, so the command is in
+memory before the firmware ever reads the mailbox; after it is ready,
+wait for RPTR and log the slot (ret_status cleared and caps filled
+mean the firmware read it).
+
+Kext label 0091.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 33 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 076d8a1..f6298e0 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4811,6 +4811,23 @@ void dmubLoad() {
+ 		w(D + 0x1dd, 0x10000 - 0x2000);
+ 		w(D + 0x1d8, 0xA0000000u + 16);  // setup_outbox0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
+ 		w(D + 0x1d9, 0x10010 - 16);
++		// 3b. 0091: a QUERY_FEATURE_CAPS (ret_status, 16-byte payload as Linux now sends it) already in slot 0 with
++		// WPTR 0x40 before the release. 0090: with the mailbox clean (no longer overwritten) every command still gave one
++		// trace entry 0x16 with params 0 and no reply, as if the firmware read empty slots: if it reads this one, which
++		// is there before it ever touches the mailbox, its reply shows (ret_status cleared, caps filled).
++		{
++			volatile uint8_t *mb;
++			IOMemoryMap *mm = carveMapRw(Fw4, 64, &mb);
++			if (mm) {
++				auto sl = reinterpret_cast<volatile uint32_t *>(mb);
++				for (int i = 15; i >= 1; i--)
++					sl[i] = 0;
++				sl[0] = 0x10010006;
++				__asm__ volatile("mfence" ::: "memory");
++				OSSafeReleaseNULL(mm);
++				w(Inbox1Wptr, 0x40);
++			}
++		}
+ 		// 4. 0085: as dmub_dcn31_enable_dmub_boot_options with amdgpu_dm_dmub.c's params for DCN 3.1.6: enable_dpia
+ 		// (bit 7, disable_dpia is 0) and nothing else; skip_phy_init_panel_sequence (bit 5, 0080-0084) is not set by
+ 		// Linux here. z10_disable (bit 6) stays: dcn316 has debug.disable_z10 ("hw not support it") and the eDP lives.
+@@ -4841,6 +4858,22 @@ void dmubLoad() {
+ 		gLinuxDmub = true;
+ 		gDmubStuck = false;
+ 		gLinuxAt = mach_absolute_time();  // 0086
++		{  // 0091: the pre-release command
++			uint32_t t = 0;
++			while (r(Inbox1Rptr) != 0x40 && t < 200) {
++				IOSleep(1);
++				t++;
++			}
++			IOSleep(20);
++			volatile uint8_t *mb;
++			IOMemoryMap *mm = carveMapRw(Fw4, 64, &mb);
++			if (mm) {
++				auto sl = reinterpret_cast<volatile uint32_t *>(mb);
++				LOG("hdmiout: L: pre-release QUERY_FEATURE_CAPS: rptr %x after %u ms; slot %08x %08x %08x %08x %08x (ret_status %u)", r(Inbox1Rptr),
++				    t, sl[0], sl[1], sl[2], sl[3], sl[4], (sl[0] >> 16) & 1);
++				OSSafeReleaseNULL(mm);
++			}
++		}
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
+ 		fwDiag("L");          // 0085
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 44ae7e0..61af488 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0090, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0091, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

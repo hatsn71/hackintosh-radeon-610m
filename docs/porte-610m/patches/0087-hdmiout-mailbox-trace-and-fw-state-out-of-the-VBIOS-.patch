@@ -1,0 +1,89 @@
+From af716eff06ad5b103d8f6d95d10ff0063054eb13 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Wed, 16 Dec 2026 16:58:24 +0700
+Subject: [PATCH] hdmiout: mailbox, trace and fw state out of the
+ VBIOS-reserved 2 MB (0087)
+
+0086 on the V14 G4 AMN: L 905 s after boot, the firmware hung at once
+(GPINT not acked 13 ms after ready; INT_STATUS 840, only GPINT1
+enabled). Reloaded with L at 1082 s it answered GPINT for 150 s (the
+watchdog never fired), yet:
+- the trace buffer read all zero while OUTBOX0 WPTR said 15 entries
+  (in 0084 the same entries had data);
+- QUERY_FEATURE_CAPS's reply never appears (no run since 0080);
+- h's first command, TRANSMITTER_CONTROL INIT, was not consumed
+  (INT_STATUS 70: inbox 1 ready/done pending): the main loop had
+  stopped taking inbox commands while the GPINT interrupt still ran.
+No fault address, no MMHUB fault, OUTBOX1 empty.
+
+The firmware's writes to the 2 MB the VBIOS reserves at the top of VRAM
+(CW4-6 since 0080, the GOP's buffers) do not land, and a write that
+never completes would stop the main loop. Part of the same 2 MB reads
+ffffffff from the CPU (the GOP's DMCUB image): a protected range.
+
+CW4 (mailbox), CW5/REGION5 (trace, outbox 0) and CW6 (fw state) now
+sit in HWLibs' PSP staging buffer (the address the PSP load used, VRAM
++0fc00000 on this machine; at least 0x41300 bytes, free once the PSP
+has copied the image into the TMR): +0, +0x10000, +0x20100. CW3 (the
+VBIOS, read only) stays where the GOP put it. HWLibs only uses the
+staging buffer to load firmware (boot, S3 wake); L reloads after that.
+
+Kext label 0087.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 17 +++++++++++++++--
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 957bd87..98947cc 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4615,7 +4615,15 @@ void fwVersion(const char *when) {
+ //  6 wait (1 s) for SCRATCH0 dal_fw + mailbox_rdy, then QUERY_FEATURE_CAPS with ret_status set
+ // Stops at the first failure and says where. Afterwards h/d/p use the new inbox (ringMap finds it in CW4).
+ bool gLit, gTouched;  // gTouched: an enable wrote pipe-1 registers (rmb-hdmi=0 restores what it found)
+-constexpr uint32_t Fw3 = 0x7fe20000, Fw4 = 0x7fe40000, Fw5 = 0x7fe50000, Fw6 = 0x7fe60100;
++constexpr uint32_t Fw3 = 0x7fe20000;
++// 0087: the mailbox, trace buffer and firmware state move out of the 2 MB the VBIOS reserves at the top of VRAM. 0086,
++// with the firmware alive (GPINT answered for 150 s): the trace buffer there read all zero although OUTBOX0 WPTR said 15
++// entries, QUERY_FEATURE_CAPS's reply never appears (no run since 0080), and the firmware's main loop stopped taking
++// inbox commands while its GPINT interrupt still ran: its writes to that memory do not land (part of the same 2 MB
++// reads ffffffff from the CPU: a protected range). They now sit in HWLibs' PSP staging buffer (VRAM +0fc00000 on this
++// boot, at least 0x41300 bytes, free once the PSP has copied the image into the TMR): CW4 at +0, CW5 at +0x10000,
++// CW6 at +0x20100 (ends at +0x2af00). Set by dmubLoad from the staging address the PSP load used.
++uint32_t Fw4 = 0x7fe40000, Fw5 = 0x7fe50000, Fw6 = 0x7fe60100;
+ bool gLinuxDmub;
+ uint64_t gLinuxAt;  // 0086: mach_absolute_time of the last successful L
+ void setCw(uint32_t n, uint32_t base, uint64_t mc, uint32_t size) {
+@@ -4727,7 +4735,12 @@ void dmubLoad() {
+ 			LOG("hdmiout: L stopped: the PSP did not load the image; DMCUB left in reset (reboot to get the GOP's back)");
+ 			break;
+ 		}
+-		// 3
++		// 3. 0087: CW4-6 in the PSP staging buffer (see Fw4 above)
++		if (smc >= fbBase && smc - fbBase + 0x2af00 <= 0x80000000ULL && !((smc - fbBase) & 0xFF)) {
++			uint32_t sb = static_cast<uint32_t>(smc - fbBase);
++			Fw4 = sb, Fw5 = sb + 0x10000, Fw6 = sb + 0x20100;
++		}
++		LOG("hdmiout: L: mailbox VRAM +%x, trace +%x, fw state +%x%s", Fw4, Fw5, Fw6, Fw4 == 0x7fe40000 ? " (top 2 MB: staging buffer unusable)" : " (PSP staging buffer)");
+ 		bool z = zeroVram(Fw4, 0x10000) && zeroVram(Fw5, 0x10100) && zeroVram(Fw6, 0xae00);
+ 		setCw(3, 0x63000000, fbBase + Fw3, 0x20000);
+ 		setCw(4, 0x64000000, fbBase + Fw4, 0x10000);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 0a3d045..72f2926 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0086, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0087, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

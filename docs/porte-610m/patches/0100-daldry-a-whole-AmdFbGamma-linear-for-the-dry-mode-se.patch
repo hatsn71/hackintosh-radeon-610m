@@ -1,0 +1,86 @@
+From d4a687c55f32106a0d76bfd35a7e78bf22d8561a Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 05:12:50 +0700
+Subject: [PATCH] daldry: a whole AmdFbGamma, linear, for the dry mode set
+ (0100)
+
+The rmb-dal=s run with 0099 panicked instead of freezing: page fault in
+the DAL's gamma setup under AmdDalHelper::setDisplayMode, and GZAlloc
+reported an out-of-bounds read 25 bytes past a 16384-byte kalloc
+element: the zeroed 16 KB gamma buffer 0098 passed. The trail had got
+through about 270 writes of the mode set (DCHUBBUB watermarks) first.
+
+AmdFbGamma, as the faulting code reads it (Tahoe 26.7.3, 0xbfcf6d0):
+byte +0x01 != 0 means a linear ramp the DAL builds itself; otherwise
++0x10 shift, +0x14 entry count and three u32[0x1000] tables at +0x18,
++0x4018 and +0x8018, 0xc018 bytes in all. A zeroed buffer took the
+table path and read the green table past its end. The 00:21 freeze was
+most likely the same read without the guard.
+
+Now a 64 KB buffer with +0x01 = 1: a linear ramp, no table read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 17eab86..95f866f 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2282,7 +2282,7 @@ void dump() {
+ // AmdLink::isConnected), then AmdRadeonFramebuffer::updateDisplayPathTiming with the EDID's preferred
+ // timing (the EDID the DAL just read through AUX0) as an AmdDetailedTimingInformation, which is
+ // IOKit's IODetailedTimingInformationV2 (AmdLogger::logTiming: clock +0x28, h +0x40-0x4c, v +0x50-0x5c,
+-// sync polarity +0x70/+0x78, encoding/bpc/colorimetry/range +0x88-0x8e). Gamma: a zeroed buffer.
++// sync polarity +0x70/+0x78, encoding/bpc/colorimetry/range +0x88-0x8e). Gamma: linear (0100).
+ // AmdRadeonController::notify (setDisplayMode sends 8 before and 9 after: framebuffer events 'updi' /
+ // 'dpti', pipe interrupts, HDCP) is answered 0 for the dry thread and only logged.
+ static_assert(offsetof(IODetailedTimingInformationV2, pixelClock) == 0x28 && offsetof(IODetailedTimingInformationV2, horizontalActive) == 0x40 &&
+@@ -2290,6 +2290,12 @@ static_assert(offsetof(IODetailedTimingInformationV2, pixelClock) == 0x28 && off
+                   offsetof(IODetailedTimingInformationV2, numLinks) == 0x80 && offsetof(IODetailedTimingInformationV2, pixelEncoding) == 0x88,
+               "AmdDetailedTimingInformation layout");
+ constexpr uint32_t PathBytes = 0x7c8;
++// 0100: AmdFbGamma, read by the DAL's gamma setup under setDisplayMode (Tahoe 26.7.3, 0xbfcf6d0): byte +0x01
++// != 0 = a linear ramp it builds itself; else +0x10 shift, +0x14 entry count and three u32[0x1000] tables at
++// +0x18 / +0x4018 / +0x8018, 0xc018 bytes in all. 0098 passed a zeroed 16 KB buffer: the green table was
++// read past its end (kernel panic, GZAlloc out-of-bounds, 2026-12-17 00:38; the 00:21 freeze was most
++// likely the same read without the guard).
++constexpr uint32_t GammaBytes = 0x10000;
+ uint64_t wrapNotify(uint64_t ctrl, uint64_t ev, uint64_t data, uint64_t d, uint64_t e, uint64_t f) {
+ 	if (mine()) {
+ 		auto p = reinterpret_cast<const volatile uint32_t *>(data);
+@@ -2347,17 +2353,18 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	    t.verticalSyncConfig ? '+' : '-');
+ 	uint64_t link0 = q(ctrl, 0x128), fb0 = q(ctrl, 0xc0);
+ 	auto path = static_cast<uint8_t *>(IOMalloc(0x800));
+-	auto gamma = static_cast<uint8_t *>(IOMalloc(0x4000));
++	auto gamma = static_cast<uint8_t *>(IOMalloc(GammaBytes));
+ 	if (!path || !gamma || !link0) {
+ 		LOG("daldry: step setDisplayMode skipped: %s", link0 ? "out of memory" : "no link 0");
+ 		if (path)
+ 			IOFree(path, 0x800);
+ 		if (gamma)
+-			IOFree(gamma, 0x4000);
++			IOFree(gamma, GammaBytes);
+ 		return;
+ 	}
+ 	bzero(path, 0x800);
+-	bzero(gamma, 0x4000);
++	bzero(gamma, GammaBytes);
++	gamma[1] = 1;  // 0100: linear ramp, the tables are not read
+ 	reinterpret_cast<void (*)(uint64_t, uint8_t *)>(gInitPath)(0, path);
+ 	bool conn = reinterpret_cast<bool (*)(uint64_t)>(q(q(link0, 0), 0x188))(link0);  // AmdLink::isConnected
+ 	*reinterpret_cast<uint32_t *>(path + 0xd0) = 1;
+@@ -2384,7 +2391,7 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	gTrail = false;
+ 	LOG("daldry: deepest stack below the dry run's frame during setDisplayMode: %u bytes", gSpMax);
+ 	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
+-	IOFree(gamma, 0x4000);
++	IOFree(gamma, GammaBytes);
+ 	IOFree(path, 0x800);
+ }
+ void run(int v) {
+-- 
+2.50.1 (Apple Git-155)
+

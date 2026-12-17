@@ -1,0 +1,87 @@
+From 005fc00090a1dfb25d61c7b2ca0fda533679bc7d Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 09:08:18 +0700
+Subject: [PATCH] hdmiout: L keeps REGION4 off the protected top 2 MB, finds
+ ATY,bin_image itself (0103)
+
+The 0102 run (2026-12-17 09:06): the firmware reported ready (SCRATCH0
+3) but never acked GPINT, never consumed QUERY_FEATURE_CAPS, and its 15
+trace entries read zero. Same as 0090/0091, which also left REGION4 at
+the GOP's value (VRAM +7fe00000, inside the top 2 MB that read ffffffff
+from the CPU here, 0087); 0092/0093, which moved REGION4 into our own
+memory, got GPINT acked (06001900). The firmware uses REGION4 itself
+when it starts. Linux leaves REGION4 alone, but there that memory is
+reachable. REGION4 now points at our own zeroed 64 KB (VRAM +12.375 MB);
+inbox 1 stays in CW4 as on Linux.
+
+0102 also found no ATY,bin_image (the GPU nub mmio.cpp keeps from the
+PCI publish notifier was not set), so CW3 fell back to the GOP's copy.
+The VBIOS is now looked up on the AMD IOPCIDevice in the registry when
+the nub is not known.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 7d1fac1..e7767d6 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5547,6 +5547,26 @@ void fwTrace(const char *tag) {
+ uint8_t *cleanVbios(uint32_t &len) {
+ 	len = 0;
+ 	auto d = OSDynamicCast(OSData, gpuCopyProperty("ATY,bin_image"));
++	// 0103: the 0102 run found none: the PCI publish notifier that sets the GPU nub (mmio.cpp gGpuPci) did not give
++	// it. Look for the AMD display nub that carries the property in the registry instead.
++	if (!d) {
++		OSSafeReleaseNULL(d);
++		auto matching = IOService::serviceMatching("IOPCIDevice");
++		auto it = matching ? IOService::getMatchingServices(matching) : nullptr;
++		OSSafeReleaseNULL(matching);
++		while (auto svc = it ? OSDynamicCast(IOService, it->getNextObject()) : nullptr) {
++			auto vid = OSDynamicCast(OSData, svc->getProperty("vendor-id"));
++			if (!vid || vid->getLength() < 2 || *static_cast<const uint16_t *>(vid->getBytesNoCopy()) != 0x1002)
++				continue;
++			if (auto p = OSDynamicCast(OSData, svc->copyProperty("ATY,bin_image"))) {
++				d = p;
++				break;
++			} else {
++				OSSafeReleaseNULL(p);
++			}
++		}
++		OSSafeReleaseNULL(it);
++	}
+ 	auto rd16 = [](const uint8_t *b, uint32_t o) { return static_cast<uint32_t>(b[o] | b[o + 1] << 8); };
+ 	uint8_t *out = nullptr;
+ 	do {
+@@ -5665,8 +5685,8 @@ void dmubLoad() {
+ 		// 0102: everything as amdgpu leaves it (docs/porte-610m/linux-capture, A2), in the same 12 MB of the console
+ 		// reservation 0090 moved to: CW3 the clean VBIOS (0xae00), CW4 0x4000 = inbox 1 (DMCUB 0x64000000, 8 KB) +
+ 		// outbox 1 (0x64002000, 8 KB), CW5 + REGION5 the trace buffer (0x10040; outbox 0 = REGION5 + 0x10, 0x10030),
+-		// CW6 the firmware state (0xae00), CW7 0xf8 (ABM's config, zero until an ABM INIT_CONFIG). REGION4 keeps the
+-		// GOP's value, as on Linux. SCRATCH14 = 0x80 (enable_dpia only). Not copied: DMCUB_INTERRUPT_ENABLE 0x800
++		// CW6 the firmware state (0xae00), CW7 0xf8 (ABM's config, zero until an ABM INIT_CONFIG). REGION4: see 0103
++		// below. SCRATCH14 = 0x80 (enable_dpia only). Not copied: DMCUB_INTERRUPT_ENABLE 0x800
+ 		// (an outbox-1 interrupt Apple's IH handler would not know).
+ 		constexpr uint32_t Vb = 0xC00000, Cw7 = 0xC50000;
+ 		Fw4 = 0xC10000, Fw5 = 0xC20000, Fw6 = 0xC40000;
+@@ -5699,6 +5719,15 @@ void dmubLoad() {
+ 		w(D + 0x1a2, (0x10040 - 1) | 0x80000000u);
+ 		setCw(6, 0x66000000, fbBase + Fw6, 0xae00);
+ 		setCw(7, 0x67000000, fbBase + Cw7, 0xf8);
++		// 0103: REGION4 to our own zeroed 64 KB, as 0092 had it. Left at the GOP's value (VRAM +7fe00000, inside the
++		// top 2 MB that read ffffffff from the CPU here, 0087) the firmware stops answering right after it starts:
++		// GPINT not acked in 0090/0091 and 0102 (REGION4 untouched), acked (06001900) in 0092/0093 (REGION4 moved).
++		// Linux leaves it, but there that memory is reachable. Inbox 1 stays in CW4.
++		constexpr uint32_t R4 = 0xC60000;
++		z = z && zeroVram(R4, 0x10000);
++		w(D + 0x196, static_cast<uint32_t>(fbBase + R4));  // REGION4_OFFSET / _HIGH
++		w(D + 0x197, static_cast<uint32_t>((fbBase + R4) >> 32));
++		w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);
+ 		w(Inbox1Base, 0x64000000u);
+ 		w(Inbox1Size, 0x2000);
+ 		w(Inbox1Wptr, 0);
+-- 
+2.50.1 (Apple Git-155)
+

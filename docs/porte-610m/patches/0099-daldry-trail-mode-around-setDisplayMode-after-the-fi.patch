@@ -1,0 +1,167 @@
+From 68e33768002c8bb1b23b4630427f96b881808a61 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 00:25:04 +0700
+Subject: [PATCH] daldry: trail mode around setDisplayMode, after the first
+ rmb-dal=s froze (0099)
+
+The first rmb-dal=s (kext 0098, 2026-12-17 00:21) froze the machine:
+nothing after "calling AmdDalHelper::powerUp" reached the disk, no
+heartbeat, no panic report. The disk log is flushed every 0.5 s and the
+whole run (power-up ~300 ms, detection ~13 ms, then setDisplayMode)
+fits in that, so the log cannot say where it stopped.
+
+Now, with rmb-dal=s, the run stops after detection, writes the log out
+(diskLogSync) and waits 2 s before setDisplayMode: a freeze before that
+line is in the steps that used to finish. During setDisplayMode every
+write, the first read of each register and every AUX / DMUB / VBIOS /
+PowerPlay / notify event is logged at once and written out every 8
+lines (at once for events), only when the thread may sleep
+(preemption_enabled and ml_get_interrupts_enabled, both resolved from
+the kernel through Lilu). The deepest stack below the dry run's own
+frame is logged as well, against a stack overflow in the DAL's deep
+call chains.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 58 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 8b0fc92..17eab86 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -436,6 +436,25 @@ bool gIriHook;          // _PP_IRI_Call routed (kern_start.cpp)
+ thread_t gThr;          // the dry run's thread
+ volatile uint32_t gIri, gIriOther, gAux;
+ bool gAuxEmu;  // 0097: AUX0 served by the kext (rmb-dal=m)
++// 0099: trail mode for the mode set. The first rmb-dal=s froze the machine with nothing on disk after
++// "calling AmdDalHelper::powerUp" (the disk log is flushed every 0.5 s and the whole run fits in that).
++// While setDisplayMode runs, every write, the first read of each register and every AUX / DMUB / VBIOS /
++// PowerPlay / notify event is logged at once and written out (diskLogSync) every few lines, when the
++// thread may sleep (preemption and interrupts enabled), so the last line on disk names the last access.
++// The stack depth below the dry run's own frame is logged too.
++bool gTrail;
++bool (*gPreemptOn)();
++boolean_t (*gIntrOn)();
++uintptr_t gSp0;
++uint32_t gSpMax, gTrailLines;
++uint8_t gReadSeen[0x20000 / 8];
++void trailNote(bool force = false) {
++	uint32_t d = static_cast<uint32_t>(gSp0 - reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
++	if (d > gSpMax && d < 0x10000)
++		gSpMax = d;
++	if ((force || ++gTrailLines % 8 == 0) && gPreemptOn && gIntrOn && gPreemptOn() && gIntrOn())
++		diskLogSync(300);
++}
+ // Only the dry run's own thread is in the window. The first run (2026-12-16 23:02) also caught Apple's IH
+ // handler on another thread: its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range) was
+ // shadowed instead of written, the IH ring stopped being drained, every fence timed out and WindowServer
+@@ -581,6 +600,8 @@ void auxGo(uint32_t ctl) {
+ 		LOG("daldry: +%u ms AUX0 #%u %s %05x len %u%s%s -> %s status %x reply %02x%s", ms(), gAuxN, what, addr, len,
+ 		    payload ? " data" : "", p, real ? "PANEL" : "answered here", gAuxStatus, gAuxRx[0], b);
+ 	}
++	if (gTrail)
++		trailNote(true);
+ }
+ // AUX0 register access by the DAL in the window: true = handled (read: v set).
+ bool auxRead(uint32_t hw, uint32_t &v, uint32_t shadow) {
+@@ -616,7 +637,17 @@ void auxWrite(uint32_t hw, uint32_t val) {
+ 	}
+ }
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
++bool readInner(uint32_t dal, uint32_t hw, uint32_t &v);
+ bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
++	if (gTrail && hw < 0x20000 && !(gReadSeen[hw / 8] & (1u << (hw % 8)))) {
++		gReadSeen[hw / 8] = static_cast<uint8_t>(gReadSeen[hw / 8] | (1u << (hw % 8)));
++		LOG("daldry: s +%u ms first read %x (hw %x), stack %u (max %u)", ms(), dal, hw,
++		    static_cast<uint32_t>(gSp0 - reinterpret_cast<uintptr_t>(__builtin_frame_address(0))), gSpMax);
++		trailNote();
++	}
++	return readInner(dal, hw, v);
++}
++bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	OSIncrementAtomic(&gReads);
+ 	if (dal >= PgFirst && dal <= PgLast && isPgStatus(dal - Seg2)) {
+ 		uint32_t cfg;
+@@ -685,6 +716,10 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	uint32_t i = static_cast<uint32_t>(OSIncrementAtomic(&gRecN));
+ 	if (i < RecN && gRec)
+ 		gRec[i] = {ms(), kind, dal, hw, cur, val, out, callerOffFwd(ra)};
++	if (gTrail) {
++		LOG("daldry: s +%u ms w%u %s %x->%x: %x -> %x (%x)", ms(), i, kind == KDal ? "DAL" : "raw", dal, hw, cur, val, callerOffFwd(ra));
++		trailNote();
++	}
+ 	else
+ 		OSIncrementAtomic(&gRecLost);
+ 	if ((i + 1) % 1000 == 0)
+@@ -700,6 +735,8 @@ void cmds(uint32_t from, uint32_t to) {
+ 		gCmdLines++;
+ 		LOG("daldry: +%u ms DMUB inbox-1 WPTR %x -> %x, ring %s %llx", ms(), from, to, cw4 ? "VRAM" : "unknown (CW4 not written)", ring);
+ 	}
++	if (gTrail)
++		trailNote(true);
+ 	for (uint32_t s = from % 0x2000, n = 0; cw4 && s != to % 0x2000 && n < 64 && ring < 0x80000000ULL; s = (s + 64) % 0x2000, n++) {
+ 		uint64_t a = vramRead64(ring + s), b = vramRead64(ring + s + 8), c = vramRead64(ring + s + 16);
+ 		OSIncrementAtomic(&gCmds);
+@@ -2144,6 +2181,8 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ 		if (n <= 200)
+ 			LOG("daldry: +%u ms VBIOS table %u params %08x %08x %08x %08x (caller %x, #%u)", daldry::ms(), idx, p0, p1, p2,
+ 			    p ? *reinterpret_cast<const uint32_t *>(p + 12) : 0, callerOff(__builtin_return_address(0)), n);
++		if (daldry::gTrail)
++			daldry::trailNote(true);
+ 		return 1;
+ 	}
+ 	if (stage2Dropped("ATOM table", idx, p0))
+@@ -2256,6 +2295,8 @@ uint64_t wrapNotify(uint64_t ctrl, uint64_t ev, uint64_t data, uint64_t d, uint6
+ 		auto p = reinterpret_cast<const volatile uint32_t *>(data);
+ 		LOG("daldry: +%u ms AmdRadeonController::notify(%llu) not run: %x %x %x %x %x", ms(), ev, p ? p[0] : 0, p ? p[1] : 0,
+ 		    p ? p[2] : 0, p ? p[3] : 0, p ? p[4] : 0);
++		if (gTrail)
++			trailNote(true);
+ 		return 0;
+ 	}
+ 	return reinterpret_cast<Fn6>(gOrgNotify)(ctrl, ev, data, d, e, f);
+@@ -2328,9 +2369,20 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	for (uint32_t k = 0; k < 0x120 / 4; k += 8)
+ 		LOG("daldry: path +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, pw[k], pw[k + 1], pw[k + 2], pw[k + 3], pw[k + 4],
+ 		    pw[k + 5], pw[k + 6], pw[k + 7]);
++	LOG("daldry: setDisplayMode in 2 s, in trail mode (every access logged and written out; preemption check %s)",
++	    gPreemptOn && gIntrOn ? "resolved" : "MISSING: lines are written out only by the disk log's own timer");
++	diskLogSync(3000);
++	IOSleep(2000);
+ 	uint32_t w0 = gRecN, c0 = gCmds, t0 = ms();
+ 	LOG("daldry: step setDisplayMode from w%u at +%u ms", w0, t0);
++	gSp0 = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++	gSpMax = 0;
++	bzero(gReadSeen, sizeof(gReadSeen));
++	gTrail = true;
++	trailNote(true);
+ 	uint32_t rs = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gSetMode)(dal, path, gamma);
++	gTrail = false;
++	LOG("daldry: deepest stack below the dry run's frame during setDisplayMode: %u bytes", gSpMax);
+ 	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
+ 	IOFree(gamma, 0x4000);
+ 	IOFree(path, 0x800);
+@@ -2477,6 +2529,8 @@ bool dalDryIri(uint64_t handle, uint64_t in, uint64_t out) {
+ 	if (n <= 100)
+ 		LOG("daldry: +%u ms PowerPlay IRI function %u, input %u bytes: %x %x %x %x -> %s", ms(), fn, inSize, d0, d1, d2, d3,
+ 		    mine ? "answered 1 (not initialized), not run" : "other thread, passed");
++	if (mine && gTrail)
++		trailNote(true);
+ 	(void)handle, (void)out;
+ 	return mine;
+ }
+@@ -2504,6 +2558,10 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	if (!patcher.routeMultiple(index, &nreq, 1, address, size))
+ 		daldry::gOrgNotify = 0;
+ 	patcher.clearError();
++	daldry::gPreemptOn = reinterpret_cast<bool (*)()>(patcher.solveSymbol(KernelPatcher::KernelID, "_preemption_enabled"));  // 0099
++	patcher.clearError();
++	daldry::gIntrOn = reinterpret_cast<boolean_t (*)()>(patcher.solveSymbol(KernelPatcher::KernelID, "_ml_get_interrupts_enabled"));
++	patcher.clearError();
+ 	LOG("daldry: mode set (rmb-dal=s): initializeDisplayPath %s, updateDisplayPathTiming %s, setDisplayMode %s, notify %s",
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+ 	    daldry::gOrgNotify ? "routed" : "NOT routed");
+-- 
+2.50.1 (Apple Git-155)
+
