@@ -1,0 +1,113 @@
+From d452fca303d851cc0798e595bde337a194e9f815 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 06:11:06 +0700
+Subject: [PATCH] RembrandtGfx: HDMI hotplug without rmb-hdmi requests
+
+0124 made the HDMI monitor a second display, but only after rmb-hdmi=L, h
+and X by hand on every boot and plug. hdmiDiag's loop already reads HPD1
+every 500 ms: once the desktop runs (100 accelerator transactions on fb0),
+HPD1 high for 1.5 s runs L (first plug only), h and X; HPD1 low for 1 s runs
+0, which takes fb1 offline and turns pipe 1 and PHY B off. At most two tries
+per plug. A manual rmb-hdmi=0 with the monitor in holds it off until the next
+unplug, and rmb-hdmi-auto=0 turns the whole thing off. Requests keep working
+as before (the switch moved to handle()).
+---
+ src/RembrandtGfx/display.cpp | 68 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 62 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index ac9efdc..dfe1a23 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -6855,6 +6855,56 @@ int request() {
+ }
+ bool gOn;
+ int gLast = -2;
++void handle(int v);
++// Patch 0125: HDMI hotplug without rmb-hdmi requests (rmb-hdmi-auto=0 turns it off). HPD1 high for 1.5 s once the
++// desktop runs (100 accelerator transactions on fb0) -> L (first plug only), h, X; HPD1 low for 1 s -> 0 (fb1 goes
++// offline, pipe 1 and PHY B off). At most 2 tries per plug; a manual rmb-hdmi=0 with the monitor in holds it off
++// until the next unplug. Called every 500 ms from hdmiDiag's loop, after the requests.
++int gAutoMode = -1;
++uint32_t gAutoHi, gAutoLo, gAutoTries;
++bool gAutoHold;
++void autoStep() {
++	if (gAutoMode < 0) {
++		uint32_t a[1] = {1};
++		gAutoMode = nvramHex("rmb-hdmi-auto", a, 1) == 1 ? a[0] != 0 : 1;
++		LOG("hdmiout: auto hotplug %s", gAutoMode ? "on (plug in = L/h/X, unplug = 0; rmb-hdmi-auto=0 turns it off)" : "off (rmb-hdmi-auto=0)");
++	}
++	if (!gAutoMode)
++		return;
++	bool hpd = (r(Hpd1Status) >> 1) & 1;
++	if (hpd)
++		gAutoHi++, gAutoLo = 0;
++	else
++		gAutoLo++, gAutoHi = 0;
++	if (!hpd) {
++		if (gAutoLo == 2) {
++			gAutoHold = false, gAutoTries = 0;
++			if (gLit || gTouched) {
++				LOG("hdmiout: auto: HDMI unplugged -> off");
++				disable();
++			}
++		}
++		return;
++	}
++	if (gAutoHi < 3 || gAutoHold || gAutoTries >= 2 || gopfb::gTxnSeen < 100 || (gLit && gFb1Online))
++		return;
++	gAutoTries++;
++	LOG("hdmiout: auto: HDMI plugged in (try %u)%s", gAutoTries, gLinuxDmub ? "" : ", Linux DMCUB firmware first");
++	if (!gLinuxDmub || gDmubStuck) {
++		dmubLoad();
++		if (!gLinuxDmub || gDmubStuck) {
++			LOG("hdmiout: auto: DMCUB firmware not up, giving up until the next plug");
++			gAutoTries = 2;
++			return;
++		}
++	}
++	if (!gLit)
++		enable(true);
++	if (gLit && !gFb1Online)
++		extend();
++	if (!gFb1Online)
++		LOG("hdmiout: auto: HDMI not up as a display (%s)", gLit ? "X refused" : "h failed");
++}
+ void poll() {
+ 	if (!gOn)
+ 		return;
+@@ -6871,11 +6921,14 @@ void poll() {
+ 		fwVersion("at start");  // 0079
+ 		return;
+ 	}
+-	if (v == gLast)
+-		return;
+-	gLast = v;
+-	if (v < 0)
+-		return;
++	if (v != gLast) {
++		gLast = v;
++		if (v >= 0)
++			handle(v);
++	}
++	autoStep();  // 0125
++}
++void handle(int v) {
+ 	LOG("hdmiout: request '%c'", v >= 32 && v < 127 ? v : '?');
+ 	switch (v) {
+ 		case 'c': census("on request"); break;
+@@ -6931,7 +6984,10 @@ void poll() {
+ 				LOG("hdmiout: H: enable kept %u commands (want 4); firmware not reloaded; rmb-hdmi=0 undoes pipe 1", gNColl);
+ 			break;
+ 		case 'd': enable(false); break;
+-		case '0': disable(); break;
++		case '0':
++			disable();
++			gAutoHold = (r(Hpd1Status) >> 1) & 1;  // 0125: off by hand stays off until the monitor is unplugged
++			break;
+ 		default: LOG("hdmiout: unknown request, nothing done"); break;
+ 	}
+ }
+-- 
+2.50.1 (Apple Git-155)
+

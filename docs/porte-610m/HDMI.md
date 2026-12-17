@@ -38,6 +38,11 @@ DMCUB firmware, so the PHY (PHY B, DIG1) is driven by VBIOS-type commands to the
 
 ## Use
 
+Since patch 0125 nothing needs to be typed: once the desktop is up, plugging the monitor in brings it up as a
+second display (`L` on the first plug, then `h` and `X`), unplugging takes it away (`0`). `sudo nvram
+rmb-hdmi-auto=0` turns that off (takes effect at the next boot); the requests below still work, and a manual `0`
+with the monitor in keeps it off until it is unplugged.
+
 ```
 sudo nvram rmb-hdmi=L     # once per boot: Linux DMCUB firmware up (eDP stays on)
 # plug the HDMI monitor in (or have it plugged in), wait a second
