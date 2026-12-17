@@ -35,6 +35,7 @@ sudo nvram rmb-hdmi=L     # once per boot: Linux DMCUB firmware up (eDP stays on
 # plug the HDMI monitor in (or have it plugged in), wait a second
 sudo nvram rmb-hdmi=h     # pipe 1 + PHY B on: colour squares on the monitor
 sudo nvram rmb-hdmi=M     # after h: pipe 1 scans out the eDP's surface (HDMI mirrors the panel; patch 0117)
+sudo nvram rmb-hdmi=X     # after h: fb1 becomes the HDMI display, macOS extends the desktop (patch 0119, same-width monitors)
 sudo nvram rmb-hdmi=0     # off again (undoes M first); h works again afterwards
 ```
 
