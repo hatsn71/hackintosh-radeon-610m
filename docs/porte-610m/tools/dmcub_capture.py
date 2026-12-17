@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Read-only capture of the DCN 3.1.6 / DMCUB state of the Radeon 610M for the macOS port.
 
-  sudo python3 dmcub_capture.py LABEL [--mmio]
+  sudo python3 dmcub_capture.py LABEL [--mmio] [--full]
+
+--full also reads every DCN register listed in dcn316_regs_full.txt (next to this script) into regs_full.txt.
 
 Writes dmcub-capture/LABEL/ next to this script. Debugfs mode needs amdgpu loaded; --mmio needs it NOT bound
 (boot with modprobe.blacklist=amdgpu). Register numbers are absolute dword addresses (Linux
@@ -450,6 +452,17 @@ def main():
         vals[n] = v
         lines.append("%05x %-48s %s\n" % (a, n, "--------" if v is None else "%08x" % v))
     w("regs.txt", "".join(lines))
+    if "--full" in sys.argv:
+        lst = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dcn316_regs_full.txt")
+        full = []
+        for l in open(lst):
+            if not l.strip() or l.startswith("#"):
+                continue
+            a, n = l.split()
+            a = int(a, 16)
+            v = src.reg(a)
+            full.append("%05x %-56s %s\n" % (a, n, "--------" if v is None else "%08x" % v))
+        w("regs_full.txt", "".join(full))
     g = lambda n: vals.get(n) or 0
 
     # DMCUB windows: where the inbox, the outboxes, the trace and the fw state live
