@@ -39,7 +39,9 @@ file src/RembrandtGfx/RembrandtGfx | cut -c1-100
 # A kext with an undefined symbol the kernel does not export does not load, and the AMD framebuffer then runs
 # without our hooks and panics at boot (0080's first build, 2026-12-16: pspLoadIpFw left in an anonymous
 # namespace). ld -kext accepts undefined symbols, so check them against the known list here.
-NEWUNDEF=$(nm -u src/RembrandtGfx/RembrandtGfx | sort | comm -13 "$SETUP/kext-undefined.txt" -)
+# LC_ALL=C on both sides: the list is in C order, and comm in another locale (the GitHub runner's) took every
+# symbol for a new one.
+NEWUNDEF=$(nm -u src/RembrandtGfx/RembrandtGfx | LC_ALL=C sort | LC_ALL=C comm -13 <(LC_ALL=C sort "$SETUP/kext-undefined.txt") -)
 if [ -n "$NEWUNDEF" ]; then
   echo "build FAILED: undefined symbols not in $SETUP/kext-undefined.txt (the kext would not load):"
   echo "$NEWUNDEF"
