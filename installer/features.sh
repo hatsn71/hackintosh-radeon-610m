@@ -8,15 +8,24 @@
 #   bash features.sh restore                  config.plist from before the last change of this script
 #
 # Features (boot-arg, kext patch that has it):
-#   hwcursor   -rmbhwcursor   0071  hardware mouse cursor on the HUBP0/DPP0 cursor block (no recomposite per move)
+#   hwcursor   -rmbhwcursor   0071  hardware mouse cursor on the HUBP0/DPP0 cursor block (no recomposite per move;
+#                                   0094 fixes a slanted cursor while it grows)
 #   vcndiag    -rmbvcndiag    0071  VCN decode probes and register dumps (0061-0068), for debugging only
 #   wifilog    -rmbwifilog    0071  keep Wi-Fi chatter in /private/var/log/rmb-msgbuf.log (left out by default)
 #   hibernate  -rmbhibernate  -     inert on this kext (patch 0052 was never in the series); 'off hibernate' tidies it
 #   gopflip    -rmbgopflip    0038  GPU-composited display flips (on in a normal install)
 #   cppc       -rmbcppc-epp   -     MendocinoPowerManagement's CPPC/EPP user client (power-mendocino.sh cppc-on)
 #   hdmidiag   -rmbhdmidiag   0074  HDMI research: HPD/DIG/PHY log (0073) + the monitor's EDID over DDC2 (0074)
-#   hdmiout    -rmbhdmiout    0076  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|h|d|0 (census, DMUB ping,
-#                                   HDMI / DVI test pattern on pipe 1, off); includes hdmidiag's log
+#   hdmiout    -rmbhdmiout    0093  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|g|v|L|f|s|m|x|r|w|h|d|0 (census, DMUB ping,
+#                                   GOP ring + DIG0/DIG1 dump, DMCUB firmware, load Linux DMCUB, HDMI / DVI test pattern
+#                                   on pipe 1, off);
+#                                   includes hdmidiag's log
+#   daldry     -rmbdaldry     0095  Apple's Navi DAL powered up in a dry window on request: sudo nvram rmb-dal=p
+#                                   (0096: rmb-dal=m adds links, detection, boot display; 0097: m reads the
+#                                   panel's DPCD/EDID over AUX0, writes never sent; 0098: rmb-dal=s adds
+#                                   AmdDalHelper::setDisplayMode on the EDID timing; 0101: rmb-dal=f adds the
+#                                   plane and the flip path); reboot after it
+#   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
 # in ~/Radeon610M-kexts), --efi DISK, --yes.
@@ -37,7 +46,9 @@ feature_arg() {
     gopflip) echo "-rmbgopflip 38" ;;
     cppc) echo "-rmbcppc-epp 0" ;;
     hdmidiag) echo "-rmbhdmidiag 74" ;;
-    hdmiout) echo "-rmbhdmiout 76" ;;
+    hdmiout) echo "-rmbhdmiout 93" ;;
+    daldry) echo "-rmbdaldry 95" ;;
+    agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
 }
@@ -49,13 +60,13 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,22p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,30p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
@@ -97,7 +108,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done

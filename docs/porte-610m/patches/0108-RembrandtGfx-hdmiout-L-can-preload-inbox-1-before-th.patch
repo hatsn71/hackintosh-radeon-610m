@@ -1,0 +1,87 @@
+From e9bd350e4b9550a57bbdd2e0112054ce933acaae Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:27:04 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L can preload inbox 1 before the
+ firmware starts
+
+rmb-hdmi-preload="1": PANEL_CNTL QUERY_BACKLIGHT_INFO, QUERY_FEATURE_CAPS and
+VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2 are written into the ring before the
+release, and WPTR moves past them once the firmware is up; the slots and the
+trace are logged, then the usual commands follow. Tells stale ring reads
+(commands written after the start trace 0x16) from a firmware that refuses
+everything.
+---
+ src/RembrandtGfx/display.cpp | 43 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 6c3a360..d942799 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5692,6 +5692,8 @@ void dmubLoad() {
+ 	OSSafeReleaseNULL(vm);
+ 	census("before L");
+ 	cwLog("before");
++	bool preload = false;  // 0108
++	uint32_t preRing = 0;
+ 	gHdmiOutWrites = true;
+ 	gDmubLoadWrites = true;
+ 	do {
+@@ -5828,6 +5830,30 @@ void dmubLoad() {
+ 			bootOpt = ov[0];
+ 		LOG("hdmiout: L: boot options (SCRATCH14) %x%s", bootOpt, bootOpt == (1u << 7) ? " (as amdgpu)" : " (from rmb-hdmi-bootopt)");
+ 		w(D + 0x1f1, bootOpt);
++		// 0108: every command sent after the firmware started (0102-0107) leaves trace 0x16 and no reply, even a
++		// NULL one, while what we wrote before the release (VBIOS, REGION4 copy) is clearly read. NVRAM
++		// rmb-hdmi-preload="1" writes three commands into inbox 1 now, before the release, and only moves WPTR
++		// once the firmware is up: PANEL_CNTL QUERY_BACKLIGHT_INFO (reply in the slot on Linux), QUERY_FEATURE_CAPS
++		// (reply 00100002) and VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2 (trace 33/34 on Linux). If these run and the
++		// ones written later do not, the firmware (or its memory path) reads stale data for the ring.
++		{
++			uint32_t pv[1] = {};
++			if (nvramHex("rmb-hdmi-preload", pv, 1) == 1 && pv[0] == 1) {
++				preRing = inbox == 0x80000000u ? R4 : Fw4;
++				volatile uint8_t *pp;
++				IOMemoryMap *pm = carveMapRw(preRing, 0xc0, &pp);
++				if (pm) {
++					static const uint32_t pre[3][4] = {{0x2000014a, 0, 0, 0}, {0x0e000006, 0, 0, 0}, {0x04001a80, 0x00010102, 0, 0}};
++					for (uint32_t k = 0; k < 3; k++)
++						for (uint32_t i = 0; i < 16; i++)
++							*reinterpret_cast<volatile uint32_t *>(pp + k * 64 + i * 4) = i < 4 ? pre[k][i] : 0;
++					__asm__ volatile("mfence" ::: "memory");
++					preload = true;
++					OSSafeReleaseNULL(pm);
++				}
++				LOG("hdmiout: L: preload of 3 commands into inbox 1 (VRAM +%x): %s", preRing, preload ? "written" : "NOT mapped");
++			}
++		}
+ 		cwLog("before release");
+ 		LOG("hdmiout: L: windows set (VRAM zeroed %s, VBIOS %s)", z ? "ok" : "NOT ALL", rom ? "in CW3" : "missing");
+ 		// 5
+@@ -5866,6 +5892,23 @@ void dmubLoad() {
+ 		Ring rg;
+ 		if (ringMap(rg, true)) {
+ 			gHdmiOutWrites = true;
++			if (preload) {  // 0108: release the three commands written before the start
++				w(Inbox1Wptr, 0xc0);
++				uint32_t ms = 0;
++				while (r(Inbox1Rptr) != 0xc0 && ms < 500) {
++					IODelay(1000);
++					ms++;
++				}
++				LOG("hdmiout: L: preloaded commands %s after %u ms (rptr %x)", r(Inbox1Rptr) == 0xc0 ? "consumed" : "NOT consumed", ms,
++				    r(Inbox1Rptr));
++				IOSleep(100);
++				for (uint32_t k = 0; k < 3; k++) {
++					volatile uint32_t *sl = reinterpret_cast<volatile uint32_t *>(rg.p + k * 64);
++					LOG("hdmiout: L: preloaded slot [%x] %08x %08x %08x %08x %08x %08x %08x %08x", k * 64, sl[0], sl[1], sl[2], sl[3],
++					    sl[4], sl[5], sl[6], sl[7]);
++				}
++				fwTrace("L after preloaded");
++			}
+ 			// 0102: as amdgpu sends them (linux-capture B1 inbox): QUERY_FEATURE_CAPS = type 6, no flag, payload 14
+ 			// bytes, the firmware writes the caps back into the slot; then a query that changes nothing,
+ 			// VBIOS TRANSMITTER_QUERY_DP_ALT (type 0x80, sub 26, payload 4: PHY 2, 01, 01), which on Linux leaves trace
+-- 
+2.50.1 (Apple Git-155)
+

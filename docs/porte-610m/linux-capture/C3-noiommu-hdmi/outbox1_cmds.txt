@@ -1,0 +1,1 @@
+# slot type sub ret/multi/reg payload | first 32 payload bytes   (* = not yet consumed: rptr..wptr)

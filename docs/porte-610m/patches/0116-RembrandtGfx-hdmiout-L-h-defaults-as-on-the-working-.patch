@@ -1,0 +1,52 @@
+From a3cf926812e2f44f00fce2f8ebd532e01637f9ce Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:19:25 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L/h defaults as on the working run
+
+With 0115's CLFLUSH the Linux DMCUB firmware runs the HDMI commands and the
+port shows DPG1's colour squares. Make that set-up the default: step L stops
+nothing of its own (the PSP's LOAD_IP_FW replaces the GOP's DMCUB, as with
+amdgpu; rmb-hdmi-rst overrides), REGION4 stays the GOP's (rmb-hdmi-r4=0
+moves it to the copy), and h sends no TRANSMITTER INIT (rmb-hdmi-noinit=0
+sends it).
+---
+ src/RembrandtGfx/display.cpp | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 9c8ab72..2d5949c 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5725,7 +5725,7 @@ void dmubLoad() {
+ 		// 1
+ 		uint32_t rstSkip[1] = {};  // 0111: NVRAM rmb-hdmi-rst="<mask>" (dmub.cpp dmubResetForLoad)
+ 		if (nvramHex("rmb-hdmi-rst", rstSkip, 1) != 1)
+-			rstSkip[0] = 0;
++			rstSkip[0] = 7;  // 0116: default as amdgpu: the PSP's LOAD_IP_FW replaces the GOP's DMCUB, no stop of ours
+ 		dmubResetForLoad(rstSkip[0] & 7);
+ 		cwLog("after stop");
+ 		// 2
+@@ -5841,7 +5841,8 @@ void dmubLoad() {
+ 		// 0111: NVRAM rmb-hdmi-r4="1" leaves REGION4 as the GOP left it (VRAM +7fe00000), as amdgpu does (its trace,
+ 		// linux-capture C5, never writes REGION4). 0102 tried that with the VBIOS missing at the same time.
+ 		uint32_t r4keep[1] = {};
+-		if (nvramHex("rmb-hdmi-r4", r4keep, 1) == 1 && r4keep[0] == 1) {
++		// 0116: kept by default (what made the firmware find its PHYs and run commands); rmb-hdmi-r4="0" moves it.
++		if (!(nvramHex("rmb-hdmi-r4", r4keep, 1) == 1 && r4keep[0] == 0)) {
+ 			LOG("hdmiout: L: REGION4 left as the GOP set it (offset %x_%08x, top %x; rmb-hdmi-r4)", r(D + 0x197), r(D + 0x196), r(D + 0x1a1));
+ 		} else {
+ 			w(D + 0x196, static_cast<uint32_t>(fbBase + R4));  // REGION4_OFFSET / _HIGH
+@@ -6201,8 +6202,8 @@ void enable(bool hdmi) {
+ 		// link encoder when Linux loads (engine unknown = digfe_sel 0, signal none = digmode 0, 4 lanes, HPD2,
+ 		// connector HDMI type A). 0081 skipped it: the Linux firmware then hung in SET_PIXEL_CLOCK (rptr stuck,
+ 		// DMCUB_CNTL 1900c6 -> 900c6), most likely waiting for PHY PLL B on a PHY nobody had initialised.
+-		uint32_t noInit[1] = {};  // 0112: NVRAM rmb-hdmi-noinit="1": no INIT; Linux's DMUB trace (C3) never shows one
+-		bool skipInit = nvramHex("rmb-hdmi-noinit", noInit, 1) == 1 && noInit[0] == 1;
++		uint32_t noInit[1] = {};  // 0112: no INIT; Linux's DMUB trace (C3) never shows one. 0116: the default; rmb-hdmi-noinit="0" sends it
++		bool skipInit = !(nvramHex("rmb-hdmi-noinit", noInit, 1) == 1 && noInit[0] == 0);
+ 		if (skipInit)
+ 			LOG("hdmiout: 0 TRANSMITTER INIT left out (rmb-hdmi-noinit)");
+ 		if ((gLinuxDmub || gCollect) && !skipInit) {
+-- 
+2.50.1 (Apple Git-155)
+

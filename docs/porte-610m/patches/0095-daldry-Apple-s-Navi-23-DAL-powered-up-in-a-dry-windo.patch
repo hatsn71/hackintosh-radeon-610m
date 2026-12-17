@@ -1,0 +1,541 @@
+From 5e38c01cf73cf7065e918c686acfd252b0076fd8 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:23:58 +0700
+Subject: [PATCH] daldry: Apple's Navi 23 DAL powered up in a dry window, on
+ request (0095)
+
+Apple's DAL (DCN 3.0.2) has never run on the 610M: since 0023 stage 3
+drops every DAL write, raw AmdRegisterAccess write and VBIOS command
+table, and gopfb serves the GOP's mode instead. Before trying the DAL
+for real (HDMI, mode changes), see what it would program.
+
+-rmbdaldry (with -rmbgopfb) arms a thread; sudo nvram rmb-dal=p then
+calls AmdDalHelper::powerUp once ([ctrl+0x7938] vt 0x118 on Tahoe 26.7.3,
+the DAL part of AmdRadeonController::powerUp without PowerPlay,
+BiosParser, link setup or a mode set). A value present at boot is
+ignored for that boot, so a panic in the DAL does not repeat.
+
+During the call nothing more reaches the hardware than in any stage-3
+boot (the same drops stay in front of every write). Added for the window:
+- a shadow of what the DAL wrote, keyed by the DCN 3.1.6 register, so
+  read-modify-writes and read-backs see its own values; DCN 3.0.2 PG
+  status mirrors its PG_CONFIG; inbox-1 RPTR = its WPTR;
+- every DAL write and raw display write recorded (DAL register,
+  DCN 3.1.6 register, value now, value written, value after the field
+  remap, caller) and printed after the call, then the end state: every
+  register the DAL left different from the hardware;
+- VBIOS command tables and DMUB inbox-1 commands (from the ring the DAL
+  pointed CW4 at) logged as they come;
+- no CPU read of the PHY block at all (the GOP's eDP is on PHY A, and
+  phyvalid.hpp is the 3.1.2 table).
+
+PowerPlay: the DAL holds HWLibs' IRI from controller start (DAL init
+data +0x68 = AmdPowerPlayHelper::getIri, whose Call is _PP_IRI_Call, set
+by _PP_IRI_Obtain), and stage 3 has a live IRI. With -rmbdaldry the kext
+routes _PP_IRI_Call: in the window the dry thread's calls are logged
+(function, input) and answered 1, as PPLib answers when it is not
+initialized; other threads' calls pass. rmb-dal=p refuses only if that
+hook is missing and an IRI exists (rmb-dal=P runs anyway).
+
+Only the dry run's own thread is in the window, and IH / GC registers
+never are. The first run caught Apple's IH handler on another thread:
+its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range)
+was shadowed instead of written, the IH ring stopped being drained,
+fences timed out and WindowServer reset the display every ~100 s until
+its watchdog killed it. The Navi SMU mailbox response is no longer
+shadowed (the DAL waited 2.85 s on it).
+
+Also refuses when the controller or DAL helper is not where expected,
+or when the DAL is already up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 350 ++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  19 ++
+ src/RembrandtGfx/rmb.hpp        |   4 +
+ 3 files changed, 373 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index deb1a19..94a1b2d 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -404,11 +404,168 @@ constexpr uint32_t DmcubInbox1Wptr = Seg2 + 0x1d6, DmcubInbox1Rptr = Seg2 + 0x1d
+ bool inboxHeld();
+ extern uint32_t gDalWptr;
+ 
++uint32_t remap(uint32_t reg, bool write);
++inline uint32_t remapFwd(uint32_t r) { return remap(r, true); }
++
++// Patch 0095 (-rmbdaldry, request rmb-dal): DAL dry run. Apple's Navi 23 DAL (DCN 3.0.2) has never run
++// on the 610M: since 0023 stage 3 drops every DAL write, raw AmdRegisterAccess write and VBIOS command
++// table, and gopfb serves the GOP's mode instead. The dry run calls AmdDalHelper::powerUp (the DAL
++// part of AmdRadeonController::powerUp, [ctrl+0x7938] vt 0x118, without PowerPlay, BiosParser or a
++// mode set) once, on request, and records what the DAL would program. Nothing more reaches the
++// hardware than in every stage-3 boot: the same drops stay in front of every write. Added for the
++// window only:
++// - a shadow of what the DAL wrote, keyed by the remapped register, so its read-modify-writes and
++//   read-backs see its own values (DCN 3.0.2 PG status mirrors its PG_CONFIG, inbox-1 RPTR = its WPTR);
++// - every DAL write / raw display write: DAL register, DCN 3.1.6 register, value now, value written,
++//   value after the 3.0.2 -> 3.1.x field remap; kept in memory and printed after the call;
++// - VBIOS command tables (index + params) and DMUB inbox-1 commands (from the ring the DAL pointed
++//   CW4 at), logged as they come;
++// - no CPU read of the whole PHY block (seg2 0x2928-0x2d8e): the GOP's eDP runs on PHY A, and the
++//   3.1.2 table of defined PHY registers (phyvalid.hpp) was never checked against 3.1.6.
++namespace daldry {
++constexpr uint32_t ShN = 8192, RecN = 16384;
++struct Ent {
++	uint32_t key, val;  // key = hw register + 1, 0 = empty
++};
++struct Rec {
++	uint32_t ms, kind, dal, hw, cur, val, out, caller;
++};
++enum : uint32_t { KDal, KRaw };
++volatile bool gOn;
++bool gIriHook;          // _PP_IRI_Call routed (kern_start.cpp)
++thread_t gThr;          // the dry run's thread
++volatile uint32_t gIri, gIriOther;
++// Only the dry run's own thread is in the window. The first run (2026-12-16 23:02) also caught Apple's IH
++// handler on another thread: its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range) was
++// shadowed instead of written, the IH ring stopped being drained, every fence timed out and WindowServer
++// reset the display every ~100 s until its watchdog killed it.
++bool mine() { return gOn && current_thread() == gThr; }
++uint64_t gT0;
++Ent *gSh;
++Rec *gRec;
++IOSimpleLock *gLock;
++volatile uint32_t gRecN, gRecLost, gShFull, gReads, gHits, gPhyReads, gWrites, gChanges, gTables, gCmds, gCmdLines;
++bool gHaveWptr;
++uint32_t gWptr;
++uint32_t callerOffFwd(void *ra);
++uint32_t ms() {
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - gT0, &ns);
++	return static_cast<uint32_t>(ns / 1000000);
++}
++bool inPhy(uint32_t hw) { return hw >= Seg2 + 0x2928 && hw <= Seg2 + 0x2d8e; }
++bool get(uint32_t hw, uint32_t &v) {
++	if (!gSh)
++		return false;
++	bool found = false;
++	IOSimpleLockLock(gLock);
++	for (uint32_t i = (hw * 2654435761u) >> 19, n = 0; n < ShN; i = (i + 1) % ShN, n++) {
++		if (!gSh[i].key)
++			break;
++		if (gSh[i].key == hw + 1) {
++			v = gSh[i].val;
++			found = true;
++			break;
++		}
++	}
++	IOSimpleLockUnlock(gLock);
++	return found;
++}
++void put(uint32_t hw, uint32_t v) {
++	if (!gSh)
++		return;
++	IOSimpleLockLock(gLock);
++	uint32_t n = 0;
++	for (uint32_t i = (hw * 2654435761u) >> 19; n < ShN; i = (i + 1) % ShN, n++)
++		if (!gSh[i].key || gSh[i].key == hw + 1) {
++			gSh[i] = {hw + 1, v};
++			break;
++		}
++	if (n == ShN)
++		gShFull++;
++	IOSimpleLockUnlock(gLock);
++}
++// A read in the window: true with v = what the DAL is shown instead of the hardware.
++bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
++	OSIncrementAtomic(&gReads);
++	if (dal >= PgFirst && dal <= PgLast && isPgStatus(dal - Seg2)) {
++		uint32_t cfg;
++		if (get(remapFwd(dal - 1), cfg)) {
++			v = (cfg & (1u << 8)) ? (2u << 30 | 2u << 28) : 0;
++			OSIncrementAtomic(&gHits);
++			return true;
++		}
++	}
++	if (hw == DalSmcResp)  // Navi SMU mailbox: no PMFW behind it; wrapRead answers "failed" as in every boot
++		return false;
++	if (hw == DmcubInbox1Rptr && gHaveWptr) {
++		v = gWptr;  // the firmware "took" every command at once: no wait-for-idle timeouts
++		OSIncrementAtomic(&gHits);
++		return true;
++	}
++	if (get(hw, v)) {
++		OSIncrementAtomic(&gHits);
++		return true;
++	}
++	if (inPhy(hw)) {
++		if (OSIncrementAtomic(&gPhyReads) < 40)
++			LOG("daldry: PHY read %x (hw %x) not done, 0 returned", dal, hw);
++		v = 0;
++		return true;
++	}
++	return false;
++}
++void cmds(uint32_t from, uint32_t to);
++// A write in the window: shadowed and recorded, never written.
++void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
++	uint32_t cur = inPhy(hw) ? 0xdeadu : mmioRead(hw), out = val;
++	if (auto k = fieldKind(hw); k != Fields::None)
++		out = fieldsToHw(k, hw, val, cur);
++	if (hw == DmcubInbox1Wptr)
++		cmds(gHaveWptr ? gWptr : mmioRead(DmcubInbox1Wptr), val);
++	put(hw, val);
++	if (hw == DmcubInbox1Wptr)
++		gWptr = val, gHaveWptr = true;
++	OSIncrementAtomic(&gWrites);
++	if (cur != out)
++		OSIncrementAtomic(&gChanges);
++	uint32_t i = static_cast<uint32_t>(OSIncrementAtomic(&gRecN));
++	if (i < RecN && gRec)
++		gRec[i] = {ms(), kind, dal, hw, cur, val, out, callerOffFwd(ra)};
++	else
++		OSIncrementAtomic(&gRecLost);
++	if ((i + 1) % 1000 == 0)
++		LOG("daldry: +%u ms, %u writes so far (last %x -> hw %x = %x)", ms(), i + 1, dal, hw, val);
++}
++// DMUB inbox-1 commands between the DAL's old and new WPTR, from the ring the DAL set CW4 to.
++void cmds(uint32_t from, uint32_t to) {
++	uint32_t lo = 0, hi = 0;
++	uint64_t fbBase = (uint64_t)(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
++	bool cw4 = get(DmcubCw4OffLo, lo) && get(DmcubCw4OffHi, hi);
++	uint64_t ring = cw4 ? ((uint64_t)hi << 32 | lo) - fbBase : 0;
++	if (gCmdLines < 400) {
++		gCmdLines++;
++		LOG("daldry: +%u ms DMUB inbox-1 WPTR %x -> %x, ring %s %llx", ms(), from, to, cw4 ? "VRAM" : "unknown (CW4 not written)", ring);
++	}
++	for (uint32_t s = from % 0x2000, n = 0; cw4 && s != to % 0x2000 && n < 64 && ring < 0x80000000ULL; s = (s + 64) % 0x2000, n++) {
++		uint64_t a = vramRead64(ring + s), b = vramRead64(ring + s + 8), c = vramRead64(ring + s + 16);
++		OSIncrementAtomic(&gCmds);
++		if (gCmdLines++ < 400)
++			LOG("daldry:   cmd [%x] type %llx sub %llx: %016llx %016llx %016llx", s, a & 0xFF, (a >> 8) & 0xFF, a, b, c);
++	}
++}
++}  // namespace daldry
++
+ mach_vm_address_t orgRead, orgWrite;
+ thread_t gDalThread;
+ 
+ uint64_t wrapRead(uint64_t helper, uint64_t reg, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	uint32_t r = reg & 0xFFFFFFFF;
++	if (daldry::mine()) {  // 0095
++		uint32_t v;
++		if (daldry::read(r, remap(r, false), v))
++			return v;
++	}
+ 	if (r >= PgFirst && r <= PgLast) {
+ 		uint32_t off = r - Seg2;
+ 		if (isPgStatus(off))
+@@ -1583,6 +1740,10 @@ bool stage2Dropped(const char *what, uint32_t a, uint32_t b) {
+ 
+ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint64_t e, uint64_t f) {
+ 	uint32_t r = reg & 0xFFFFFFFF;
++	if (daldry::mine()) {  // 0095: recorded, never written
++		daldry::write(daldry::KDal, r, remap(r, true), val & 0xFFFFFFFF, __builtin_return_address(0));
++		return 0;
++	}
+ 	if (stage2Dropped("DAL write", r, val & 0xFFFFFFFF))
+ 		return 0;
+ 	eoi0Note(r | 0x40000000, val & 0xFFFFFFFF);  // bit 30 = DAL write
+@@ -1692,6 +1853,7 @@ constexpr mach_vm_address_t FbTextBase = 0xbfe6000;
+ mach_vm_address_t gFbText, orgHwRead, orgValRead, orgRawWrite;
+ 
+ uint32_t callerOff(void *ra) { return static_cast<uint32_t>(reinterpret_cast<mach_vm_address_t>(ra) - gFbText + FbTextBase); }
++uint32_t daldry::callerOffFwd(void *ra) { return callerOff(ra); }  // 0095
+ 
+ // AmdRadeonControllerNavi2::setupBootWatermarks copies DCHUBBUB watermark set A to B/C/D with raw
+ // DCN 3.0.2 offsets (on 3.1.2 they hit other watermarks and DCHUBBUB_TEST_DEBUG_INDEX/DATA): remap.
+@@ -1738,6 +1900,7 @@ void rawPhyCheck(bool before, bool rd, uint32_t r, uint32_t val, uint32_t caller
+ 	gPhyAlive = alive;
+ }
+ 
++static bool irqPassReg(uint32_t r);  // 0095: IH / GC registers never enter the dry window
+ template <mach_vm_address_t &Org>
+ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
+ 	uint32_t r = reg & 0xFFFFFFFF;
+@@ -1746,6 +1909,11 @@ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
+ 	uint32_t caller = callerOff(__builtin_return_address(0));
+ 	if (isNaviRawCaller(caller))
+ 		reg = r = remap(r, false);
++	if (daldry::mine() && !irqPassReg(r)) {  // 0095
++		uint32_t v;
++		if (daldry::read(r, r, v))
++			return v;
++	}
+ 	if (rawBlocked(true, r, caller))
+ 		return 0;
+ 	rawPhyCheck(true, true, r, 0, caller);
+@@ -1771,6 +1939,12 @@ static bool irqPassReg(uint32_t r) {
+ 
+ uint64_t wrapRawWrite(uint64_t self, uint64_t reg, uint64_t val) {
+ 	uint32_t r = reg & 0xFFFFFFFF;
++	if (daldry::mine() && !irqPassReg(r) && (isDisplayReg(r) || (r >= 0x9000 && r < 0xA000))) {  // 0095: recorded, never written
++		uint32_t caller = callerOff(__builtin_return_address(0));
++		uint32_t hw = isNaviRawCaller(caller) ? remap(r, true) : r;
++		daldry::write(daldry::KRaw, r, hw, val & 0xFFFFFFFF, __builtin_return_address(0));
++		return 0;
++	}
+ 	if (uint32_t mode = gIrqWriteMode; mode && rmbStage() == 3) {
+ 		bool pass = mode == 1 && irqPassReg(r);
+ 		uint32_t n = pass ? ++gIrqWritePassed : ++gIrqWriteDropped;
+@@ -1812,6 +1986,13 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ 	auto p = reinterpret_cast<const uint8_t *>(params);
+ 	uint32_t p0 = p ? *reinterpret_cast<const uint32_t *>(p) : 0, p1 = p ? *reinterpret_cast<const uint32_t *>(p + 4) : 0,
+ 			 p2 = p ? *reinterpret_cast<const uint32_t *>(p + 8) : 0;
++	if (daldry::mine()) {  // 0095: logged, never run, reported as done
++		uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&daldry::gTables)) + 1;
++		if (n <= 200)
++			LOG("daldry: +%u ms VBIOS table %u params %08x %08x %08x %08x (caller %x, #%u)", daldry::ms(), idx, p0, p1, p2,
++			    p ? *reinterpret_cast<const uint32_t *>(p + 12) : 0, callerOff(__builtin_return_address(0)), n);
++		return 1;
++	}
+ 	if (stage2Dropped("ATOM table", idx, p0))
+ 		return 1;  // reported as done, like the skipped INIT below
+ 	if (!gKeepTxInit && idx == Dig1TransmitterControl && p && p[1] == TxActionInit) {
+@@ -1828,6 +2009,173 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ 
+ }  // namespace
+ 
++// Patch 0095: the dry run itself (see namespace daldry above for what the window changes).
++//   boot-arg -rmbdaldry arms it (with -rmbgopfb); then, once per boot:
++//   sudo nvram rmb-dal=p   call AmdDalHelper::powerUp in the dry window, then print what it wrote
++//   sudo nvram rmb-dal=P   the same even if PowerPlay has an IRI (the DAL's clock requests could then
++//                          reach the SMU through HWLibs, which these hooks do not see)
++// A value already there at boot is ignored for that boot, so a panic in the DAL does not repeat.
++namespace {
++namespace daldry {
++mach_vm_address_t gPowerUp;
++bool gArmed, gDone;
++int request() {
++	int v = -1;
++	auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
++	auto p = opts ? opts->copyProperty("rmb-dal") : nullptr;
++	if (auto d = OSDynamicCast(OSData, p))
++		v = d->getLength() ? *static_cast<const uint8_t *>(d->getBytesNoCopy()) : 0;
++	else if (auto str = OSDynamicCast(OSString, p))
++		v = static_cast<uint8_t>(str->getChar(0));
++	OSSafeReleaseNULL(p);
++	OSSafeReleaseNULL(opts);
++	return v;
++}
++void dump() {
++	uint32_t n = gRecN < RecN ? gRecN : RecN;
++	LOG("daldry: %u writes in order (w#, ms, DAL|raw, DAL reg -> DCN 3.1.6 reg: now -> written [-> after field remap], caller)", n);
++	for (uint32_t i = 0; i < n; i++) {
++		auto &e = gRec[i];
++		auto m = find(e.dal);
++		char after[24] = "";
++		if (e.out != e.val)
++			snprintf(after, sizeof(after), " -> %x", e.out);
++		LOG("daldry: w%u +%u %s %x->%x%s%s: %x -> %x%s%s (%x)", i, e.ms, e.kind == KDal ? "DAL" : "raw", e.dal, e.hw, m ? " " : "",
++		    m ? m->name : "", e.cur, e.val, after, e.cur == e.out ? " same" : "", e.caller);
++		if ((i + 1) % 40 == 0)
++			diskLogSync(1000);
++	}
++	// The end state: every register the DAL left different from the hardware now, in register order.
++	uint32_t *d = static_cast<uint32_t *>(IOMalloc(ShN * sizeof(uint32_t)));
++	uint32_t nd = 0, regs = 0;
++	for (uint32_t i = 0; d && i < ShN; i++) {
++		if (!gSh[i].key)
++			continue;
++		regs++;
++		uint32_t hw = gSh[i].key - 1;
++		if (inPhy(hw) || mmioRead(hw) != gSh[i].val)
++			d[nd++] = i;
++	}
++	for (uint32_t i = 1; i < nd; i++)  // insertion sort by register
++		for (uint32_t j = i; j > 0 && gSh[d[j - 1]].key > gSh[d[j]].key; j--) {
++			uint32_t t = d[j];
++			d[j] = d[j - 1];
++			d[j - 1] = t;
++		}
++	LOG("daldry: end state: %u registers written, %u differ from the hardware now (PHY block not read)", regs, nd);
++	for (uint32_t i = 0; i < nd; i++) {
++		uint32_t hw = gSh[d[i]].key - 1;
++		LOG("daldry: end %x: now %x, DAL %x", hw, inPhy(hw) ? 0xdeadu : mmioRead(hw), gSh[d[i]].val);
++		if ((i + 1) % 40 == 0)
++			diskLogSync(1000);
++	}
++	if (d)
++		IOFree(d, ShN * sizeof(uint32_t));
++	LOG("daldry: done");
++	diskLogSync(2000);
++}
++void run(int v) {
++	gDone = true;
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto b = [](uint64_t p, uint32_t o) { return p ? uint32_t(*reinterpret_cast<volatile uint8_t *>(p + o)) : 0xffu; };
++	uint64_t ctrl = rmbCtrl4a(), dal = q(ctrl, 0x7938), pp = q(ctrl, 0x7928), iface = q(dal, 0x48), slot = q(q(dal, 0), 0x118);
++	uint64_t iri = q(pp, 0x118);
++	// Offsets from the Tahoe 26.7.3 AMDRadeonX6000Framebuffer: AmdRadeonControllerNavi23::
++	// createControllerCoreServices stores AmdPowerPlayHelper at +0x7928 and AmdDalHelper at +0x7938;
++	// AmdDalHelper::powerUp (vt 0x118) calls its DAL interface [+0x48] and sets [+0x2cc] |= 3 on success;
++	// AmdPowerPlayHelper::getIri returns [+0x118], isReady reads [+0x28fa].
++	LOG("daldry: request '%c': controller %s, AmdDalHelper %s (vt 0x118 %s AmdDalHelper::powerUp, DAL interface %s, state %x), "
++	    "PowerPlay %s (IRI %s, ready byte %x; _PP_IRI_Call %s)",
++	    v, ctrl ? "found" : "NOT seen", dal ? "found" : "NULL", slot && slot == gPowerUp ? "is" : "is NOT", iface ? "set" : "NULL",
++	    b(dal, 0x2cc), pp ? "found" : "NULL", iri ? "SET" : "NULL", b(pp, 0x28fa), gIriHook ? "hooked" : "not hooked");
++	if (!ctrl || !dal || !iface || !gPowerUp || slot != gPowerUp) {
++		LOG("daldry: refused: the controller, the DAL helper or its powerUp is not where this kext expects them");
++		return;
++	}
++	if (b(dal, 0x2cc) & 3) {
++		LOG("daldry: refused: the DAL is already powered up");
++		return;
++	}
++	if (iri && !gIriHook && v != 'P') {
++		LOG("daldry: refused: PowerPlay has an IRI and _PP_IRI_Call is not hooked, so the DAL's clock requests could reach the "
++		    "SMU (rmb-dal=P runs anyway)");
++		return;
++	}
++	gLock = IOSimpleLockAlloc();
++	gSh = static_cast<Ent *>(IOMalloc(ShN * sizeof(Ent)));
++	gRec = static_cast<Rec *>(IOMalloc(RecN * sizeof(Rec)));
++	if (!gLock || !gSh || !gRec) {
++		LOG("daldry: refused: out of memory");
++		return;
++	}
++	bzero(gSh, ShN * sizeof(Ent));
++	bzero(gRec, RecN * sizeof(Rec));
++	LOG("daldry: calling AmdDalHelper::powerUp in a dry window (writes, VBIOS tables and DMUB commands recorded, none reach "
++	    "the hardware; if the log stops after this line, the DAL panicked or hung)");
++	diskLogSync(2000);
++	gT0 = mach_absolute_time();
++	gThr = current_thread();
++	gOn = true;
++	auto r = reinterpret_cast<uint32_t (*)(uint64_t)>(gPowerUp)(dal);
++	gOn = false;
++	LOG("daldry: AmdDalHelper::powerUp = %x after %u ms; DAL state %x [+0x2a0] %x; %u writes (%u change a register, %u not "
++	    "kept), %u reads (%u from the shadow, %u PHY reads not done), %u VBIOS tables, %u DMUB commands, %u PowerPlay IRI calls "
++	    "answered (%u from other threads passed)%s",
++	    r, ms(), b(dal, 0x2cc), *reinterpret_cast<volatile uint32_t *>(dal + 0x2a0), gWrites, gChanges, gRecLost, gReads, gHits,
++	    gPhyReads, gTables, gCmds, gIri, gIriOther, gShFull ? ", SHADOW FULL" : "");
++	diskLogSync(2000);
++	dump();
++}
++void watch(void *, wait_result_t) {
++	IOSleep(30000);  // after the desktop came up
++	int last = request();
++	LOG("daldry: armed: sudo nvram rmb-dal=p runs the DAL dry run once%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	for (uint32_t t = 0; t < 4 * 3600 && !gDone; t++) {
++		IOSleep(1000);
++		int v = request();
++		if (v == last)
++			continue;
++		last = v;
++		if (v == 'p' || v == 'P')
++			run(v);
++		else if (v >= 0)
++			LOG("daldry: unknown request, nothing done (p or P)");
++	}
++}
++}  // namespace daldry
++}  // namespace
++
++void dalDryIriHooked(bool ok) { daldry::gIriHook = ok; }
++
++bool dalDryIri(uint64_t handle, uint64_t in, uint64_t out) {
++	using namespace daldry;
++	if (!gOn)
++		return false;
++	auto i = reinterpret_cast<const volatile uint32_t *>(in);
++	uint32_t fn = i ? i[1] : 0, inSize = i ? i[3] : 0;
++	auto data = i ? *reinterpret_cast<const volatile uint32_t *const volatile *>(in + 0x10) : nullptr;
++	uint32_t d0 = data && inSize >= 4 ? data[0] : 0, d1 = data && inSize >= 8 ? data[1] : 0, d2 = data && inSize >= 12 ? data[2] : 0,
++	         d3 = data && inSize >= 16 ? data[3] : 0;
++	bool mine = current_thread() == gThr;
++	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(mine ? &gIri : &gIriOther)) + 1;
++	if (n <= 100)
++		LOG("daldry: +%u ms PowerPlay IRI function %u, input %u bytes: %x %x %x %x -> %s", ms(), fn, inSize, d0, d1, d2, d3,
++		    mine ? "answered 1 (not initialized), not run" : "other thread, passed");
++	(void)handle, (void)out;
++	return mine;
++}
++
++void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	if (!checkKernelArgument("-rmbdaldry"))
++		return;
++	daldry::gPowerUp = patcher.solveSymbol(index, "__ZN27AMDRadeonX6000_AmdDalHelper7powerUpEv", address, size);
++	patcher.clearError();
++	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
++	thread_t t;
++	if (kernel_thread_start(daldry::watch, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++}
++
+ void edpAllowPowerOff(const char *why) {
+ 	if (gKeepEdpOffAlways || gKeepEdpOff)
+ 		return;
+@@ -5956,6 +6304,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	thread_t t;
+ 	if (gRouted && kernel_thread_start(tickThread, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
++	if (gRouted)
++		dalDryArm(patcher, index, address, size);  // patch 0095
+ }
+ 
+ // stage4aOpen, before the first open: read the inherited mode (with the 1 s refresh measurement).
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 8e0eb00..1789ca0 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -227,6 +227,7 @@ static void accelState4a(uint64_t ctrl, const char *what, const char *when) {
+ 	    idx >= 16 ? "index out of range, not read" : rq(acc, 0x1a78 + 8 * idx) ? "set" : "NULL");
+ }
+ static uint64_t gCtrl4a;
++uint64_t rmbCtrl4a() { return gCtrl4a; }  // patch 0095
+ // Patch 0037. Measured at the boot of 26/11 19:30 (0035): WindowServer composites in software
+ // (CA::OGL::SWContext) because CoreDisplay finds no display pipes: IOPresentmentGetMap gets no entry,
+ // since the GPU wrangler lists the GPU with agdc 0 ("Unable to get AGDC information 0x10000003").
+@@ -1570,6 +1571,16 @@ static uint64_t wrap_gc_10_3_1_initialize_utcl2_bypass_groups(uint64_t a, uint64
+ 	return r;
+ }
+ 
++// Patch 0095 (-rmbdaldry): HWLibs' PowerPlay IRI dispatcher, _PP_IRI_Call(handle, in, out) (in: +4 function,
++// +0xc input size, +0x10 input; the DAL gets it as a function pointer from _PP_IRI_Obtain through
++// AmdPowerPlayHelper::getIri at controller start). During the DAL dry run the dry thread's calls are logged
++// and answered 1, as PPLib answers when it is not initialized, so no clock request reaches the SMU.
++static mach_vm_address_t orgPpIriCall;
++static uint64_t wrapPpIriCall(uint64_t handle, uint64_t in, uint64_t out, uint64_t d, uint64_t e, uint64_t f) {
++	if (dalDryIri(handle, in, out))
++		return 1;
++	return reinterpret_cast<Fn6>(orgPpIriCall)(handle, in, out, d, e, f);
++}
+ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	bool s2 = rmbStage() == 2, s3 = rmbStage() == 3;
+ 	KernelPatcher::RouteRequest requests[] {
+@@ -1678,6 +1689,14 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 		LOG("stage 3: %u of 9 stage-3 hooks installed (3 measurement, 6 fixes: asd load, asd unload, cam, golden, gart clean, utcl2 harvest)", routed);
+ 		LOG("stage 3: ttl_hw_init runs only if the preflight passes; wake POST hooks not installed");
+ 	}
++	if (checkKernelArgument("-rmbdaldry")) {  // patch 0095
++		KernelPatcher::RouteRequest iri {"_PP_IRI_Call", wrapPpIriCall, orgPpIriCall};
++		bool ok = patcher.routeMultiple(index, &iri, 1, address, size);
++		patcher.clearError();
++		dalDryIriHooked(ok);
++		LOG("daldry: PowerPlay IRI %s", ok ? "hooked (_PP_IRI_Call): the dry run answers the DAL's calls itself"
++		                                   : "NOT hooked: rmb-dal=p refuses while PowerPlay has an IRI");
++	}
+ 	LOG("HWLibs hooks installed");
+ }
+ 
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 1113f60..a65dbbe 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -154,6 +154,10 @@ void quiesceIh(const char *why);
+ void displayGopCensus(const char *when);
+ // Patch 0028 (-rmbgopfb): the stubs serve the firmware-lit mode (routes, VBL/transaction timer).
+ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);  // 0095
++uint64_t rmbCtrl4a();  // 0095: the controller enableController saw (kern_start.cpp)
++bool dalDryIri(uint64_t handle, uint64_t in, uint64_t out);  // 0095: true = PowerPlay IRI call blocked (dry run)
++void dalDryIriHooked(bool ok);  // 0095
+ bool displayGopFbOn();
+ // Patch 0051: rmbstage=3 -rmbfbstubs -rmbgopfb without -rmbgopnobl: panel brightness through gopfb.
+ bool displayGopFbBacklight();
+-- 
+2.50.1 (Apple Git-155)
+

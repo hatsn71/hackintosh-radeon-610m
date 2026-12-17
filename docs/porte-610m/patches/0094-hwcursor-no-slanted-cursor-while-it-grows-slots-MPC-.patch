@@ -1,0 +1,238 @@
+From feebfb860db386902178acfa71ff5367c038e6f1 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:07:47 +0700
+Subject: [PATCH] hwcursor: no slanted cursor while it grows; slots + MPC
+ cursor lock (0094)
+
+"Shake to locate" sends a new, larger cursor image every frame. 0071
+rewrote the single image in VRAM in place while HUBP0 was fetching it and
+wrote CURSOR_SURFACE_ADDRESS, SIZE and CONTROL (pitch) one at a time, so a
+frame could show the new rows read with the old pitch (a slanted cursor)
+or half the old and half the new image; a move could also land in the
+middle of a frame.
+
+- 4 image slots at VRAM +15 MB .. +16 MB (the rest of the 16 MB console
+  reservation); a new image goes to the slot after the live one.
+- Every cursor register write, image and position, sits inside the MPC
+  cursor lock CUR_VUPDATE_LOCK_SET0 (OPP0, DCN seg 3 + 0x513), so HUBP0
+  and DPP0 take the whole set at one VUPDATE, as Linux dcn10_cursor_lock
+  around set_cursor_attributes / set_cursor_position. The stage-3 write
+  filter lets that one register through.
+- CURSOR_WIDTH = pitch and lines per chunk from the pitch: the layout
+  Linux requires (dm_check_cursor_fb: width == pitch); the image is zero
+  past its width.
+- A refused image turns the hardware cursor off. IOFramebuffer then draws
+  in software and stops calling setCursorState, and the old image stayed
+  on screen.
+- Every new image size is logged (first 64) with the registers read back.
+- -rmbhwcurnolock leaves the lock out; -rmbhwcur64 keeps images wider
+  than 64 px in software.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 109 ++++++++++++++++++++++++-----------
+ src/RembrandtGfx/mmio.cpp    |   3 +-
+ 2 files changed, 78 insertions(+), 34 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index a5bdbf9..deb1a19 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5426,15 +5426,34 @@ void hdmiDiag(void *, wait_result_t) {
+ // positions go to CURSOR_HOT_SPOT (8 bits), so the cursor can leave the screen on the top/left.
+ // Inverting pixels are not supported: convertCursorImage fails for them and IOFramebuffer draws that
+ // cursor in software, as before.
+-constexpr uint32_t CurMax = 256, CurBytes = CurMax * CurMax * 4;
++// Patch 0094: a cursor drawn slanted while it grows ("shake to locate" sends a new, larger image every
++// frame). 0071 rewrote the one image in place while the HUBP was fetching it and wrote ADDRESS, SIZE and
++// CONTROL (pitch) one by one, so a frame could show the new rows read with the old pitch or a half-old,
++// half-new image, and a move could land half a frame early. Now: 4 image slots (+15 MB .. +16 MB, the
++// rest of the console reservation), the next image goes to the slot after the live one; every cursor
++// register write (image and position) sits inside the MPC cursor lock (CUR_VUPDATE_LOCK_SET0, OPP0), so
++// HUBP0/DPP0 take the whole set at one VUPDATE, as Linux dcn10_cursor_lock does around
++// set_cursor_attributes/_position. CURSOR_WIDTH = pitch and lines per chunk from the pitch, the layout
++// Linux requires (dm_check_cursor_fb: width == pitch). A refused image now also turns the hardware cursor
++// off: IOFramebuffer stops calling setCursorState then and draws in software, and the old image stayed
++// on screen. -rmbhwcurnolock leaves the lock out, -rmbhwcur64 keeps images wider than 64 px in software.
++constexpr uint32_t CurMax = 256, CurBytes = CurMax * CurMax * 4, CurSlots = 4;
+ constexpr uint64_t CurVramOff = 0xF00000;
+-bool gHwCursor, gCurReady, gCurImage;
++static_assert(CurVramOff + CurSlots * CurBytes <= NdrvReserve, "cursor slots past the console reservation");
++constexpr uint32_t CurLockReg = 0x9000 + 0x513;  // CUR_VUPDATE_LOCK_SET0 (DCN seg 3), bit 0
++bool gHwCursor, gCurReady, gCurImage, gCurLock, gCur64;
+ mach_vm_address_t gConvertCursor;
+ IOMemoryMap *gCurMap;
+ uint8_t *gCurCpu, *gCurStage;
+ uint64_t gCurMc;
+-uint32_t gCurCtl;  // CURSOR_CONTROL without CURSOR_ENABLE
++uint32_t gCurCtl;   // CURSOR_CONTROL without CURSOR_ENABLE
++uint32_t gCurSlot;  // slot of the image the cursor registers point at
++uint32_t gCurLastSize, gCurSizeLogs;
+ volatile uint32_t gCurImages, gCurFails, gCurMoves;
++void curLock(bool on) {
++	if (gCurLock)
++		mmioWrite(CurLockReg, on ? 1u : 0u);
++}
+ using FnConvertCursor = bool (*)(void *, void *, IOHardwareCursorDescriptor *, IOHardwareCursorInfo *);
+ 
+ bool hwCursorPrepare() {
+@@ -5446,7 +5465,7 @@ bool hwCursorPrepare() {
+ 	if (!gCurStage)
+ 		gCurStage = static_cast<uint8_t *>(IOMalloc(CurBytes));
+ 	if (!gCurMap) {
+-		auto md = IOMemoryDescriptor::withPhysicalAddress(gMode.consolePhys + CurVramOff, CurBytes, kIODirectionInOut);
++		auto md = IOMemoryDescriptor::withPhysicalAddress(gMode.consolePhys + CurVramOff, CurSlots * CurBytes, kIODirectionInOut);
+ 		if (md) {
+ 			gCurMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+ 			md->release();
+@@ -5459,10 +5478,11 @@ bool hwCursorPrepare() {
+ 	}
+ 	gCurCpu = reinterpret_cast<uint8_t *>(gCurMap->getVirtualAddress());
+ 	gCurMc = gMode.fbBaseMc + CurVramOff;
+-	bzero(gCurCpu, CurBytes);
++	bzero(gCurCpu, CurSlots * CurBytes);
+ 	gCurReady = true;
+-	LOG("hwcursor: image buffer VRAM +%llx (MC %llx, phys %llx), up to %ux%u ARGB", CurVramOff, gCurMc, gMode.consolePhys + CurVramOff,
+-	    CurMax, CurMax);
++	LOG("hwcursor: image buffer VRAM +%llx (MC %llx, phys %llx), %u slots of up to %ux%u ARGB; cursor lock %s (CUR_VUPDATE_LOCK_SET0 %x)%s",
++	    CurVramOff, gCurMc, gMode.consolePhys + CurVramOff, CurSlots, CurMax, CurMax, gCurLock ? "on" : "off (-rmbhwcurnolock)",
++	    mmioRead(CurLockReg), gCur64 ? "; wider than 64 px in software (-rmbhwcur64)" : "");
+ 	return true;
+ }
+ 
+@@ -5479,38 +5499,60 @@ IOReturn setCursorImage(void *fb, void *image) {
+ 	info.majorVersion = kHardwareCursorInfoMajorVersion;
+ 	info.minorVersion = kHardwareCursorInfoMinorVersion;
+ 	info.hardwareCursorData = gCurStage;
+-	if (!reinterpret_cast<FnConvertCursor>(gConvertCursor)(fb, image, &desc, &info)) {
+-		if (image && OSIncrementAtomic(&gCurFails) < 8)
+-			LOG("hwcursor: image %p not convertible (inverting pixels or too large): IOFramebuffer draws it in software", image);
++	constexpr uint32_t D = 0x34C0;
++	auto refuse = [&](const char *why) {
++		if (gCurImage) {  // 0094: IOFramebuffer draws this one in software and no longer moves ours: hide it
++			curLock(true);
++			mmioWrite(D + 0x678, gCurCtl);
++			mmioWrite(D + 0xcf1, 3u << 4);
++			curLock(false);
++		}
++		if (OSIncrementAtomic(&gCurFails) < 8)
++			LOG("hwcursor: image %p %s: IOFramebuffer draws it in software", image, why);
+ 		return kIOReturnUnsupported;
+-	}
++	};
++	if (!reinterpret_cast<FnConvertCursor>(gConvertCursor)(fb, image, &desc, &info))
++		return refuse("not convertible (inverting pixels or too large)");
+ 	uint32_t w = info.cursorWidth, h = info.cursorHeight;
+ 	if (!w || !h || w > CurMax || h > CurMax)
+-		return kIOReturnUnsupported;
++		return refuse("has a bad size");
++	if (gCur64 && w > 64)
++		return refuse("is wider than 64 px (-rmbhwcur64)");
+ 	uint32_t pitch = w <= 64 ? 64 : w <= 128 ? 128 : 256, pitchCode = pitch == 64 ? 0 : pitch == 128 ? 1 : 2;
+-	// hubp2_get_lines_per_chunk for ARGB: <=32 px: 16 lines (4), <=64: 8 (3), <=128: 4 (2), else 2 (1).
+-	uint32_t lpc = w <= 32 ? 4 : w <= 64 ? 3 : w <= 128 ? 2 : 1;
++	// hubp2_get_lines_per_chunk for ARGB at width == pitch: 64: 8 lines (3), 128: 4 (2), 256: 2 (1).
++	uint32_t lpc = pitch == 64 ? 3 : pitch == 128 ? 2 : 1;
++	// 0094: into the next slot, never the one the HUBP may be fetching; full pitch rows, zero past w.
++	uint32_t slot = (gCurSlot + 1) % CurSlots;
++	uint8_t *dst = gCurCpu + slot * CurBytes;
+ 	for (uint32_t y = 0; y < h; y++) {
+-		memcpy(gCurCpu + y * pitch * 4, gCurStage + y * w * 4, w * 4);
++		memcpy(dst + y * pitch * 4, gCurStage + y * w * 4, w * 4);
+ 		if (pitch > w)
+-			bzero(gCurCpu + (y * pitch + w) * 4, (pitch - w) * 4);
++			bzero(dst + (y * pitch + w) * 4, (pitch - w) * 4);
+ 	}
+ 	asm volatile("sfence" ::: "memory");  // write-combined VRAM: the image is out before the HUBP reads it
+-	constexpr uint32_t D = 0x34C0;
++	uint64_t mc = gCurMc + slot * CurBytes;
+ 	gCurCtl = (3u << 8) | (pitchCode << 16) | (lpc << 24);  // CURSOR_MODE 3, CURSOR_PITCH, CURSOR_LINES_PER_CHUNK
++	curLock(true);
+ 	bool on = mmioRead(D + 0x678) & 1;
+-	mmioWrite(D + 0x67a, static_cast<uint32_t>(gCurMc >> 32) & 0xffff);  // CURSOR_SURFACE_ADDRESS_HIGH
+-	mmioWrite(D + 0x679, static_cast<uint32_t>(gCurMc));                 // CURSOR_SURFACE_ADDRESS
+-	mmioWrite(D + 0x67b, (w << 16) | h);                                  // CURSOR_SIZE: WIDTH 24:16, HEIGHT 8:0
+-	mmioWrite(D + 0x65c, 3u << 8);                                        // HUBPREQ0_CURSOR_SETTINGS: CHUNK_HDL_ADJUST 3
+-	mmioWrite(D + 0x678, gCurCtl | (on ? 1u : 0u));                        // CURSOR_CONTROL
+-	mmioWrite(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));                      // CNVC_CUR0_CURSOR0_CONTROL: CUR0_MODE 3
++	mmioWrite(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);  // CURSOR_SURFACE_ADDRESS_HIGH
++	mmioWrite(D + 0x679, static_cast<uint32_t>(mc));                 // CURSOR_SURFACE_ADDRESS
++	mmioWrite(D + 0x67b, (pitch << 16) | h);                          // CURSOR_SIZE: WIDTH 24:16 (= pitch), HEIGHT 8:0
++	mmioWrite(D + 0x65c, 3u << 8);                                    // HUBPREQ0_CURSOR_SETTINGS: CHUNK_HDL_ADJUST 3
++	mmioWrite(D + 0x678, gCurCtl | (on ? 1u : 0u));                    // CURSOR_CONTROL
++	mmioWrite(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));                  // CNVC_CUR0_CURSOR0_CONTROL: CUR0_MODE 3
++	curLock(false);
++	gCurSlot = slot;
+ 	gCurImage = true;
+ 	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurImages)) + 1;
+-	if (n <= 4 || n % 500 == 0)  // read back: a dropped write or a powered-down cursor memory shows here
+-		LOG("hwcursor: image #%u %ux%u (pitch %u), hot spot %u,%u; CONTROL %x SIZE %x ADDR %x_%x MEM_PWR ctrl %x status %x, DPP %x", n, w,
+-		    h, pitch, info.cursorHotSpotX, info.cursorHotSpotY, mmioRead(D + 0x678), mmioRead(D + 0x67b), mmioRead(D + 0x67a),
+-		    mmioRead(D + 0x679), mmioRead(D + 0x680), mmioRead(D + 0x681), mmioRead(D + 0xcf1));
++	uint32_t size = (w << 16) | h;
++	bool sizeLog = size != gCurLastSize && gCurSizeLogs < 64;  // 0094: every new size, so a zoom shows in the log
++	if (sizeLog)
++		gCurLastSize = size, gCurSizeLogs++;
++	if (n <= 4 || n % 500 == 0 || sizeLog)  // read back: a dropped write or a powered-down cursor memory shows here
++		LOG("hwcursor: image #%u %ux%u (pitch %u) slot %u, hot spot %u,%u; CONTROL %x SIZE %x ADDR %x_%x MEM_PWR ctrl %x status %x, DPP %x, "
++		    "lock %x",
++		    n, w, h, pitch, slot, info.cursorHotSpotX, info.cursorHotSpotY, mmioRead(D + 0x678), mmioRead(D + 0x67b), mmioRead(D + 0x67a),
++		    mmioRead(D + 0x679), mmioRead(D + 0x680), mmioRead(D + 0x681), mmioRead(D + 0xcf1), mmioRead(CurLockReg));
+ 	return kIOReturnSuccess;
+ }
+ IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
+@@ -5518,23 +5560,22 @@ IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 	if (!gHwCursor || !gCurReady || !gCurImage || fbIndex(fb) != 0)
+ 		return kIOReturnUnsupported;
+ 	constexpr uint32_t D = 0x34C0;
+-	if (!visible) {
+-		mmioWrite(D + 0x678, gCurCtl);
+-		mmioWrite(D + 0xcf1, 3u << 4);
+-		return kIOReturnSuccess;
+-	}
+ 	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
+-	if (hx > 255 || hy > 255 || x >= static_cast<SInt32>(gMode.w) || y >= static_cast<SInt32>(gMode.h)) {  // all off screen
++	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(gMode.w) || y >= static_cast<SInt32>(gMode.h)) {  // hidden / all off screen
++		curLock(true);
+ 		mmioWrite(D + 0x678, gCurCtl);
+ 		mmioWrite(D + 0xcf1, 3u << 4);
++		curLock(false);
+ 		return kIOReturnSuccess;
+ 	}
+ 	uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
++	curLock(true);  // 0094: position, hot spot, offset and enable at one VUPDATE
+ 	mmioWrite(D + 0x67c, (px << 16) | py);  // CURSOR_POSITION: X 29:16, Y 13:0
+ 	mmioWrite(D + 0x67d, (hx << 16) | hy);  // CURSOR_HOT_SPOT: X 23:16, Y 7:0
+ 	mmioWrite(D + 0x67f, hx & 0x1fff);      // CURSOR_DST_OFFSET: X, as hubp2_cursor_set_position (-src_x_offset when left of 0)
+ 	mmioWrite(D + 0x678, gCurCtl | 1);
+ 	mmioWrite(D + 0xcf1, (3u << 4) | 1);
++	curLock(false);
+ 	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurMoves)) + 1;
+ 	if (n <= 3)
+ 		LOG("hwcursor: move #%u to %d,%d (position %u,%u hot spot %u,%u)", n, x, y, px, py, hx, hy);
+@@ -5889,6 +5930,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
++	gCurLock = !checkKernelArgument("-rmbhwcurnolock");                           // patch 0094
++	gCur64 = checkKernelArgument("-rmbhwcur64");
+ 	hdmiout::gOn = checkKernelArgument("-rmbhdmiout");  // patch 0075: pipe-1 HDMI bring-up on request (rmb-hdmi)
+ 	if (checkKernelArgument("-rmbhdmidiag") || hdmiout::gOn) {  // patch 0073: HDMI bring-up research (0074: + EDID over DDC2)
+ 		gHdmiDdcWrites = true;
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 132987c..ae72b8e 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -115,7 +115,8 @@ static bool dmubLoadMayWrite(uint32_t reg) {
+ static bool hwCursorMayWrite(uint32_t reg) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	return gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+-	       (reg == D + 0x65c || (reg >= D + 0x678 && reg <= D + 0x67f) || (reg >= D + 0xcf1 && reg <= D + 0xcf3));
++	       (reg == D + 0x65c || (reg >= D + 0x678 && reg <= D + 0x67f) || (reg >= D + 0xcf1 && reg <= D + 0xcf3) ||
++	        reg == 0x9000 + 0x513);  // 0094: CUR_VUPDATE_LOCK_SET0 (MPC cursor lock, OPP0)
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-- 
+2.50.1 (Apple Git-155)
+

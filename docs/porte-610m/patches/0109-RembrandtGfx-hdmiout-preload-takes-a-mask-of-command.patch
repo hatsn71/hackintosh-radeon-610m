@@ -1,0 +1,90 @@
+From ebfcfce68d86239b897a4241e75ce2bc769f1561 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:39:20 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout preload takes a mask of commands
+
+rmb-hdmi-preload is now a mask: bit 0 PANEL_CNTL QUERY_BACKLIGHT_INFO, bit 1
+QUERY_FEATURE_CAPS, bit 2 VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2, bit 3 NULL
+("1" keeps meaning the first three). A GPINT version query after them shows
+whether the firmware is still alive. 0108's three preloaded commands were all
+consumed and then the firmware hung.
+---
+ src/RembrandtGfx/display.cpp | 35 +++++++++++++++++++++++------------
+ 1 file changed, 23 insertions(+), 12 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index d942799..9f7fc39 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5693,7 +5693,7 @@ void dmubLoad() {
+ 	census("before L");
+ 	cwLog("before");
+ 	bool preload = false;  // 0108
+-	uint32_t preRing = 0;
++	uint32_t preRing = 0, preCount = 0;
+ 	gHdmiOutWrites = true;
+ 	gDmubLoadWrites = true;
+ 	do {
+@@ -5838,20 +5838,29 @@ void dmubLoad() {
+ 		// ones written later do not, the firmware (or its memory path) reads stale data for the ring.
+ 		{
+ 			uint32_t pv[1] = {};
+-			if (nvramHex("rmb-hdmi-preload", pv, 1) == 1 && pv[0] == 1) {
++			// 0109: the value is a mask of which to preload, in this order: bit 0 PANEL_CNTL QUERY_BACKLIGHT_INFO,
++			// bit 1 QUERY_FEATURE_CAPS, bit 2 VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2, bit 3 NULL (type 0). 0108's "1" ran
++			// the first three: all consumed, then the firmware hung (GPINT not acked).
++			if (nvramHex("rmb-hdmi-preload", pv, 1) == 1 && (pv[0] & 0xF)) {
+ 				preRing = inbox == 0x80000000u ? R4 : Fw4;
++				uint32_t mask = pv[0] == 1 ? 7 : pv[0] & 0xF;
+ 				volatile uint8_t *pp;
+-				IOMemoryMap *pm = carveMapRw(preRing, 0xc0, &pp);
++				IOMemoryMap *pm = carveMapRw(preRing, 0x100, &pp);
+ 				if (pm) {
+-					static const uint32_t pre[3][4] = {{0x2000014a, 0, 0, 0}, {0x0e000006, 0, 0, 0}, {0x04001a80, 0x00010102, 0, 0}};
+-					for (uint32_t k = 0; k < 3; k++)
++					static const uint32_t pre[4][4] = {{0x2000014a, 0, 0, 0}, {0x0e000006, 0, 0, 0}, {0x04001a80, 0x00010102, 0, 0}, {0, 0, 0, 0}};
++					for (uint32_t k = 0; k < 4; k++) {
++						if (!(mask & (1u << k)))
++							continue;
+ 						for (uint32_t i = 0; i < 16; i++)
+-							*reinterpret_cast<volatile uint32_t *>(pp + k * 64 + i * 4) = i < 4 ? pre[k][i] : 0;
++							*reinterpret_cast<volatile uint32_t *>(pp + preCount * 64 + i * 4) = i < 4 ? pre[k][i] : 0;
++						preCount++;
++					}
+ 					__asm__ volatile("mfence" ::: "memory");
+-					preload = true;
++					preload = preCount > 0;
+ 					OSSafeReleaseNULL(pm);
+ 				}
+-				LOG("hdmiout: L: preload of 3 commands into inbox 1 (VRAM +%x): %s", preRing, preload ? "written" : "NOT mapped");
++				LOG("hdmiout: L: preload of %u command(s) (mask %x) into inbox 1 (VRAM +%x): %s", preCount, mask, preRing,
++				    preload ? "written" : "NOT mapped");
+ 			}
+ 		}
+ 		cwLog("before release");
+@@ -5893,16 +5902,18 @@ void dmubLoad() {
+ 		if (ringMap(rg, true)) {
+ 			gHdmiOutWrites = true;
+ 			if (preload) {  // 0108: release the three commands written before the start
+-				w(Inbox1Wptr, 0xc0);
++				uint32_t end = preCount * 64;
++				w(Inbox1Wptr, end);
+ 				uint32_t ms = 0;
+-				while (r(Inbox1Rptr) != 0xc0 && ms < 500) {
++				while (r(Inbox1Rptr) != end && ms < 500) {
+ 					IODelay(1000);
+ 					ms++;
+ 				}
+-				LOG("hdmiout: L: preloaded commands %s after %u ms (rptr %x)", r(Inbox1Rptr) == 0xc0 ? "consumed" : "NOT consumed", ms,
++				LOG("hdmiout: L: preloaded commands %s after %u ms (rptr %x)", r(Inbox1Rptr) == end ? "consumed" : "NOT consumed", ms,
+ 				    r(Inbox1Rptr));
+ 				IOSleep(100);
+-				for (uint32_t k = 0; k < 3; k++) {
++				fwVersionGpint("L after preloaded");  // 0109: alive after them?
++				for (uint32_t k = 0; k < preCount; k++) {
+ 					volatile uint32_t *sl = reinterpret_cast<volatile uint32_t *>(rg.p + k * 64);
+ 					LOG("hdmiout: L: preloaded slot [%x] %08x %08x %08x %08x %08x %08x %08x %08x", k * 64, sl[0], sl[1], sl[2], sl[3],
+ 					    sl[4], sl[5], sl[6], sl[7]);
+-- 
+2.50.1 (Apple Git-155)
+

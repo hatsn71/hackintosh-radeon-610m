@@ -1,0 +1,72 @@
+From 672a0898412ec44cf506fb6e21af05a6473c948e Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:54:59 +0700
+Subject: [PATCH] hdmiout: let ping write INBOX1_WPTR; check that WPTR landed
+ (0077)
+
+0076 on the V14 G4 AMN (rmb-hdmi=p): inbox 1 found in region 4 (DMCUB
+0x80000000, region size 0x10000, offset MC f47fe00000 = VRAM +7fe00000,
+phys 43fe00000) and mapped, QUERY_FEATURE_CAPS written at [3c0], but the
+stage-3 filter dropped the INBOX1_WPTR write ("dropped write 3696 = 400"):
+ping() never set gHdmiOutWrites (enable/disable do). The firmware never
+saw the command, and the 500 ms wait marked DMUB as stuck for the boot.
+
+ping() now opens the filter for its two commands. cmd() reads WPTR back
+after writing it and, if it did not land, reports that instead of waiting
+and blocking DMUB for the rest of the boot.
+
+Kext label 0077.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 6 ++++++
+ src/RembrandtGfx/kern_start.cpp | 2 +-
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 0eedee3..b9906e3 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4321,6 +4321,10 @@ bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
+ 	__asm__ volatile("mfence" ::: "memory");
+ 	uint32_t nw = (wp + 64) % rg.size;
+ 	w(Inbox1Wptr, nw);
++	if (r(Inbox1Wptr) != nw) {  // 0077: the write filter or the block refused WPTR; the firmware never saw the command
++		LOG("hdmiout: %s not sent: INBOX1_WPTR reads %x after writing %x (write not let through)", what, r(Inbox1Wptr), nw);
++		return false;
++	}
+ 	uint32_t ms = 0;
+ 	while (r(Inbox1Rptr) != nw && ms < 500) {
+ 		IODelay(1000);
+@@ -4358,6 +4362,7 @@ void ping() {
+ 	Ring rg;
+ 	if (!ringMap(rg, true))
+ 		return;
++	gHdmiOutWrites = true;  // 0077: INBOX1_WPTR must pass the stage-3 filter (0075/0076 dropped it)
+ 	uint32_t c[16] = {0x0c000006}, rep[16] = {};  // DMUB_CMD__QUERY_FEATURE_CAPS, 12 payload bytes
+ 	if (cmd(rg, c, rep, "QUERY_FEATURE_CAPS"))
+ 		LOG("hdmiout: feature caps reply %08x %08x %08x %08x (psr %u, fams %u)", rep[0], rep[1], rep[2], rep[3], rep[1] & 0xFF,
+@@ -4366,6 +4371,7 @@ void ping() {
+ 	if (cmd(rg, q, qr, "VBIOS QUERY_DP_ALT phy 2"))
+ 		LOG("hdmiout: QUERY_DP_ALT reply %08x %08x: is_usb %u dp_alt_disable %u dp4 %u", qr[0], qr[1], (qr[1] >> 8) & 0xFF,
+ 		    (qr[1] >> 16) & 0xFF, qr[1] >> 24);
++	gHdmiOutWrites = false;
+ 	ringUnmap(rg);
+ }
+ 
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index ca97f3e..e3d4580 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0076, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0077, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

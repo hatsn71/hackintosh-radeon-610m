@@ -1,0 +1,99 @@
+From 987ab5693b13ad2e776204675b6a53e76a84875b Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:13:38 +0700
+Subject: [PATCH] hdmiout: dump the DMUB firmware state window on request
+ (0093)
+
+0092 on the V14 G4 AMN: inbox 1 through REGION4 changed nothing. The
+firmware runs and answers GPINT, consumes QUERY_FEATURE_CAPS in 1 ms,
+writes one trace entry 0x16 (params 0) and no reply.
+
+rmb-hdmi=w logs every non-zero dword of the firmware state window (CW6,
+fw_region_size 0xae00, at VRAM +12 MB + 0x20100; Linux keeps a debug
+view of it at +0x300, DMUB_DEBUG_FW_STATE_OFFSET, struct not public),
+up to 160, as offset:value. Read only.
+
+Kext label 0093.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 35 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 72821e4..a5bdbf9 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4218,6 +4218,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=m   mailbox slots as they are now (0089, read only)
+ //   sudo nvram rmb-hdmi=x   send the DMUB command in rmb-hdmi-cmd="<hex dwords>" (0089)
+ //   sudo nvram rmb-hdmi=r   read registers rmb-hdmi-reg="<dword reg> [count]" (0089, read only)
++//   sudo nvram rmb-hdmi=w   the firmware state window, non-zero dwords (0093, read only)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+ //   sudo nvram rmb-hdmi=0   turn pipe 1 and PHY B off again
+@@ -5255,6 +5256,39 @@ void inject() {
+ 	    sl[7], r(DmcubScratch0));
+ 	ringUnmap(rg);
+ }
++// Patch 0093 (rmb-hdmi=w): the firmware state window (CW6, fw_region_size 0xae00, at Fw6). Linux keeps a debug view
++// of it at +0x300 (DMUB_DEBUG_FW_STATE_OFFSET; struct dmub_fw_state is not public). Logs every non-zero dword (up to
++// 160), as offset: value, 8 per line, so whatever the firmware records about the commands it rejects shows. Read only.
++void fwStateDump() {
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(Fw6, 0xae00, &p);
++	if (!m) {
++		LOG("hdmiout: w: fw state not mapped");
++		return;
++	}
++	char line[200];
++	int o = 0, inLine = 0;
++	uint32_t shown = 0, nz = 0;
++	for (uint32_t off = 0; off < 0xae00; off += 4) {
++		uint32_t v = *reinterpret_cast<volatile uint32_t *>(p + off);
++		if (!v)
++			continue;
++		nz++;
++		if (shown >= 160)
++			continue;
++		shown++;
++		o += snprintf(line + o, sizeof(line) - static_cast<size_t>(o), " %x:%x", off, v);
++		if (++inLine == 8) {
++			LOG("hdmiout: w%s", line);
++			o = inLine = 0;
++		}
++	}
++	if (inLine)
++		LOG("hdmiout: w%s", line);
++	LOG("hdmiout: w: fw state VRAM +%x: %u non-zero dwords in 0xae00 bytes (%u shown); debug view at +0x300", Fw6, nz, shown);
++	OSSafeReleaseNULL(m);
++}
++
+ void regRead() {
+ 	uint32_t a[2] = {};
+ 	int n = nvramHex("rmb-hdmi-reg", a, 2);
+@@ -5317,6 +5351,7 @@ void poll() {
+ 		case 'm': mailboxDump(); break;  // 0089
+ 		case 'x': inject(); break;       // 0089
+ 		case 'r': regRead(); break;      // 0089
++		case 'w': fwStateDump(); break;  // 0093
+ 		case 'f':  // 0083: clocks, OTG1 rate, fw version; 0084: + the firmware's trace buffer
+ 			clkLog("f");
+ 			otgRate("f");
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index ebf2c40..8e0eb00 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0092, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0093, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

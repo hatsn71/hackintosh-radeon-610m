@@ -1,0 +1,117 @@
+From 231eae450bf2c634aa5df1c8b307bd42491a99da Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:50:35 +0700
+Subject: [PATCH] hdmiout: DMUB inbox/outbox 1 through REGION4, as the GOP has
+ it (0092)
+
+0091 on the V14 G4 AMN: QUERY_FEATURE_CAPS placed in slot 0 with
+INBOX1_WPTR 0x40 before the release. Six reloads out of six: the
+firmware consumed it at once (rptr 0x40 within 0 ms), never wrote the
+reply (ret_status still 1, caps 0), and stopped answering GPINT right
+after. In 0090, commands written after the start read as empty (one
+0x16 trace entry, params 0) and the firmware lived.
+
+So the firmware sees inbox 1 as it was when it first read it and cannot
+write a reply back: inbox 1 sits in cache window CW4 (REGION3), while
+its trace, which does reach VRAM, goes through REGION5, a plain data
+region. The GOP keeps its own inbox 1 in REGION4 (0x80000000).
+
+Inbox 1 now at DMCUB 0x80000000 and outbox 1 at 0x80002000, through
+REGION4 (offset = MC of VRAM +12 MB, top 0xffff, enabled); the memory is
+the same as 0090's, CW4 still maps it too. ringMap finds inbox 1 in
+region 4 (0076). 0091's pre-release test is dropped.
+
+Kext label 0092.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 46 ++++++++-------------------------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 12 insertions(+), 36 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f6298e0..72821e4 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4803,31 +4803,23 @@ void dmubLoad() {
+ 		w(D + 0x199, static_cast<uint32_t>((fbBase + Fw5) >> 32));
+ 		w(D + 0x1a2, (0x10010 - 1) | 0x80000000u);
+ 		setCw(6, 0x66000000, fbBase + Fw6, 0xae00);
+-		w(Inbox1Base, 0x64000000);  // dmub_dcn31_setup_mailbox
++		// 0092: inbox 1 and outbox 1 through REGION4 (DMCUB 0x80000000, a plain data region like REGION5 that carries the
++		// trace), not through cache window CW4 as Linux has it. 0091: a QUERY_FEATURE_CAPS put in slot 0 before the
++		// release was consumed at once (rptr 0x40), its reply never written, and the firmware hung right after, six
++		// times out of six; commands written after the start (0090) read as empty (trace 0x16, params 0) and the firmware
++		// lived. Through CW4 the firmware sees the mailbox as it was when it first cached it and cannot write it back;
++		// the GOP keeps its own inbox 1 in REGION4. Same memory (VRAM +12 MB); CW4 stays mapped to it as well.
++		w(D + 0x196, static_cast<uint32_t>(fbBase + Fw4));  // REGION4_OFFSET / _HIGH
++		w(D + 0x197, static_cast<uint32_t>((fbBase + Fw4) >> 32));
++		w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);        // REGION4_TOP_ADDRESS (size - 1), ENABLE
++		w(Inbox1Base, 0x80000000u);
+ 		w(Inbox1Size, 0x2000);
+ 		w(Inbox1Wptr, 0);
+ 		w(Inbox1Rptr, 0);
+-		w(D + 0x1dc, 0x64002000);  // setup_out1_mailbox
++		w(D + 0x1dc, 0x80002000u);  // outbox 1 after it
+ 		w(D + 0x1dd, 0x10000 - 0x2000);
+ 		w(D + 0x1d8, 0xA0000000u + 16);  // setup_outbox0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
+ 		w(D + 0x1d9, 0x10010 - 16);
+-		// 3b. 0091: a QUERY_FEATURE_CAPS (ret_status, 16-byte payload as Linux now sends it) already in slot 0 with
+-		// WPTR 0x40 before the release. 0090: with the mailbox clean (no longer overwritten) every command still gave one
+-		// trace entry 0x16 with params 0 and no reply, as if the firmware read empty slots: if it reads this one, which
+-		// is there before it ever touches the mailbox, its reply shows (ret_status cleared, caps filled).
+-		{
+-			volatile uint8_t *mb;
+-			IOMemoryMap *mm = carveMapRw(Fw4, 64, &mb);
+-			if (mm) {
+-				auto sl = reinterpret_cast<volatile uint32_t *>(mb);
+-				for (int i = 15; i >= 1; i--)
+-					sl[i] = 0;
+-				sl[0] = 0x10010006;
+-				__asm__ volatile("mfence" ::: "memory");
+-				OSSafeReleaseNULL(mm);
+-				w(Inbox1Wptr, 0x40);
+-			}
+-		}
+ 		// 4. 0085: as dmub_dcn31_enable_dmub_boot_options with amdgpu_dm_dmub.c's params for DCN 3.1.6: enable_dpia
+ 		// (bit 7, disable_dpia is 0) and nothing else; skip_phy_init_panel_sequence (bit 5, 0080-0084) is not set by
+ 		// Linux here. z10_disable (bit 6) stays: dcn316 has debug.disable_z10 ("hw not support it") and the eDP lives.
+@@ -4858,22 +4850,6 @@ void dmubLoad() {
+ 		gLinuxDmub = true;
+ 		gDmubStuck = false;
+ 		gLinuxAt = mach_absolute_time();  // 0086
+-		{  // 0091: the pre-release command
+-			uint32_t t = 0;
+-			while (r(Inbox1Rptr) != 0x40 && t < 200) {
+-				IOSleep(1);
+-				t++;
+-			}
+-			IOSleep(20);
+-			volatile uint8_t *mb;
+-			IOMemoryMap *mm = carveMapRw(Fw4, 64, &mb);
+-			if (mm) {
+-				auto sl = reinterpret_cast<volatile uint32_t *>(mb);
+-				LOG("hdmiout: L: pre-release QUERY_FEATURE_CAPS: rptr %x after %u ms; slot %08x %08x %08x %08x %08x (ret_status %u)", r(Inbox1Rptr),
+-				    t, sl[0], sl[1], sl[2], sl[3], sl[4], (sl[0] >> 16) & 1);
+-				OSSafeReleaseNULL(mm);
+-			}
+-		}
+ 		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
+ 		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
+ 		fwDiag("L");          // 0085
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 61af488..ebf2c40 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1376,7 +1376,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0091, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0092, built " __DATE__ " " __TIME__ "; forced RLC accept %s; asd %s; cam check %s; gart clean %s; utcl2 harvest %s; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbacceptrlc") ? "ON (-rmbacceptrlc)" : "off",
+ 	    checkKernelArgument("-rmbsendasd") ? "sent (-rmbsendasd)" : "not sent",
+ 	    checkKernelArgument("-rmbcamcheck") ? "Apple's (-rmbcamcheck)" : "skipped",
+-- 
+2.50.1 (Apple Git-155)
+

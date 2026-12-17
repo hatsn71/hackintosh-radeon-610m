@@ -6,6 +6,7 @@
 # The kext is built from the tree with every patch. The stage is picked at boot with rmbstage=1, 2 or 3.
 set -eu
 P=$(cd "$1" && pwd)
+SETUP=$(cd "$(dirname "$0")" && pwd)
 W=~/fzdrv/src
 mkdir -p "$W" ~/fzdrv/out
 cd "$W"
@@ -35,6 +36,18 @@ if ! make -C src/RembrandtGfx LD=ld FWSRC="$W/fw-host" > "$W/build.log" 2>&1; th
   echo "build FAILED"; tail -30 "$W/build.log"; exit 1
 fi
 file src/RembrandtGfx/RembrandtGfx | cut -c1-100
+# A kext with an undefined symbol the kernel does not export does not load, and the AMD framebuffer then runs
+# without our hooks and panics at boot (0080's first build, 2026-12-16: pspLoadIpFw left in an anonymous
+# namespace). ld -kext accepts undefined symbols, so check them against the known list here.
+# LC_ALL=C on both sides: the list is in C order, and comm in another locale (the GitHub runner's) took every
+# symbol for a new one.
+NEWUNDEF=$(nm -u src/RembrandtGfx/RembrandtGfx | LC_ALL=C sort | LC_ALL=C comm -13 <(LC_ALL=C sort "$SETUP/kext-undefined.txt") -)
+if [ -n "$NEWUNDEF" ]; then
+  echo "build FAILED: undefined symbols not in $SETUP/kext-undefined.txt (the kext would not load):"
+  echo "$NEWUNDEF"
+  echo "Define them in the kext, or, if the kernel / Lilu really exports them, add them to that file."
+  exit 1
+fi
 rm -rf ~/fzdrv/out/RembrandtGfx.kext
 cp -R src/RembrandtGfx/RembrandtGfx.kext ~/fzdrv/out/
 shasum -a 256 ~/fzdrv/out/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx | cut -c1-64 | tee ~/fzdrv/out/RembrandtGfx.sha256

@@ -1,0 +1,137 @@
+From 13bda9a72277d35feb7e6ed7cc449e242dab4f7f Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 04:52:48 +0700
+Subject: [PATCH] RembrandtGfx: the hardware cursor on the HDMI mirror too
+
+0117's mirror showed the desktop without the cursor: the hardware cursor is
+programmed on pipe 0 only. While mirroring, every cursor register write goes
+to pipe 1 as well (HUBP cursor block and HUBPREQ CURSOR_SETTINGS at +0xdc,
+CNVC_CUR at +0x16b), under both cursor locks (CUR_VUPDATE_LOCK_SET0/SET1),
+and M copies the cursor pipe 0 has at that moment.
+---
+ src/RembrandtGfx/display.cpp | 48 ++++++++++++++++++++++++------------
+ src/RembrandtGfx/mmio.cpp    |  8 +++---
+ 2 files changed, 37 insertions(+), 19 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 520673f..3ae1855 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -6463,6 +6463,12 @@ void mirror() {
+ 	uint32_t c = (r(0x3ab3) & ~(0xf0u | 1u | (1u << 26) | (1u << 31))) | (1u << 4);
+ 	w(0x3b8f, c | (1u << 31));  // + UNDERFLOW_CLEAR
+ 	w(0x3b8f, c);
++	// 0117b: the cursor as pipe 0 has it now (later changes go to both through curW)
++	for (uint32_t a = 0x3b38; a <= 0x3b3f; a++)
++		w(a + 0xdc, r(a));
++	w(0x3bf8, r(0x3b1c));
++	for (uint32_t a = 0x41b1; a <= 0x41b3; a++)
++		w(a + 0x16b, r(a));
+ 	gHdmiMirror = true;
+ 	gMirrorWrites = false;
+ 	IOSleep(100);
+@@ -6802,8 +6808,18 @@ uint32_t gCurSlot;  // slot of the image the cursor registers point at
+ uint32_t gCurLastSize, gCurSizeLogs;
+ volatile uint32_t gCurImages, gCurFails, gCurMoves;
+ void curLock(bool on) {
+-	if (gCurLock)
++	if (gCurLock) {
+ 		mmioWrite(CurLockReg, on ? 1u : 0u);
++		if (gHdmiMirror)
++			mmioWrite(CurLockReg + 5, on ? 1u : 0u);  // 0117b: CUR_VUPDATE_LOCK_SET1 (0x9518)
++	}
++}
++// Patch 0117b: a cursor register write on pipe 0, repeated on pipe 1 while the HDMI port mirrors the eDP
++// (HUBP cursor block and HUBPREQ CURSOR_SETTINGS at +0xdc, CNVC_CUR at +0x16b). Same position: same mode.
++void curW(uint32_t reg, uint32_t v) {
++	mmioWrite(reg, v);
++	if (gHdmiMirror)
++		mmioWrite(reg + (reg >= 0x4185 ? 0x16b : 0xdc), v);
+ }
+ using FnConvertCursor = bool (*)(void *, void *, IOHardwareCursorDescriptor *, IOHardwareCursorInfo *);
+ 
+@@ -6854,8 +6870,8 @@ IOReturn setCursorImage(void *fb, void *image) {
+ 	auto refuse = [&](const char *why) {
+ 		if (gCurImage) {  // 0094: IOFramebuffer draws this one in software and no longer moves ours: hide it
+ 			curLock(true);
+-			mmioWrite(D + 0x678, gCurCtl);
+-			mmioWrite(D + 0xcf1, 3u << 4);
++			curW(D + 0x678, gCurCtl);
++			curW(D + 0xcf1, 3u << 4);
+ 			curLock(false);
+ 		}
+ 		if (OSIncrementAtomic(&gCurFails) < 8)
+@@ -6885,12 +6901,12 @@ IOReturn setCursorImage(void *fb, void *image) {
+ 	gCurCtl = (3u << 8) | (pitchCode << 16) | (lpc << 24);  // CURSOR_MODE 3, CURSOR_PITCH, CURSOR_LINES_PER_CHUNK
+ 	curLock(true);
+ 	bool on = mmioRead(D + 0x678) & 1;
+-	mmioWrite(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);  // CURSOR_SURFACE_ADDRESS_HIGH
+-	mmioWrite(D + 0x679, static_cast<uint32_t>(mc));                 // CURSOR_SURFACE_ADDRESS
+-	mmioWrite(D + 0x67b, (pitch << 16) | h);                          // CURSOR_SIZE: WIDTH 24:16 (= pitch), HEIGHT 8:0
+-	mmioWrite(D + 0x65c, 3u << 8);                                    // HUBPREQ0_CURSOR_SETTINGS: CHUNK_HDL_ADJUST 3
+-	mmioWrite(D + 0x678, gCurCtl | (on ? 1u : 0u));                    // CURSOR_CONTROL
+-	mmioWrite(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));                  // CNVC_CUR0_CURSOR0_CONTROL: CUR0_MODE 3
++	curW(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);  // CURSOR_SURFACE_ADDRESS_HIGH
++	curW(D + 0x679, static_cast<uint32_t>(mc));                 // CURSOR_SURFACE_ADDRESS
++	curW(D + 0x67b, (pitch << 16) | h);                          // CURSOR_SIZE: WIDTH 24:16 (= pitch), HEIGHT 8:0
++	curW(D + 0x65c, 3u << 8);                                    // HUBPREQ0_CURSOR_SETTINGS: CHUNK_HDL_ADJUST 3
++	curW(D + 0x678, gCurCtl | (on ? 1u : 0u));                    // CURSOR_CONTROL
++	curW(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));                  // CNVC_CUR0_CURSOR0_CONTROL: CUR0_MODE 3
+ 	curLock(false);
+ 	gCurSlot = slot;
+ 	gCurImage = true;
+@@ -6914,18 +6930,18 @@ IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
+ 	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(gMode.w) || y >= static_cast<SInt32>(gMode.h)) {  // hidden / all off screen
+ 		curLock(true);
+-		mmioWrite(D + 0x678, gCurCtl);
+-		mmioWrite(D + 0xcf1, 3u << 4);
++		curW(D + 0x678, gCurCtl);
++		curW(D + 0xcf1, 3u << 4);
+ 		curLock(false);
+ 		return kIOReturnSuccess;
+ 	}
+ 	uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
+ 	curLock(true);  // 0094: position, hot spot, offset and enable at one VUPDATE
+-	mmioWrite(D + 0x67c, (px << 16) | py);  // CURSOR_POSITION: X 29:16, Y 13:0
+-	mmioWrite(D + 0x67d, (hx << 16) | hy);  // CURSOR_HOT_SPOT: X 23:16, Y 7:0
+-	mmioWrite(D + 0x67f, hx & 0x1fff);      // CURSOR_DST_OFFSET: X, as hubp2_cursor_set_position (-src_x_offset when left of 0)
+-	mmioWrite(D + 0x678, gCurCtl | 1);
+-	mmioWrite(D + 0xcf1, (3u << 4) | 1);
++	curW(D + 0x67c, (px << 16) | py);  // CURSOR_POSITION: X 29:16, Y 13:0
++	curW(D + 0x67d, (hx << 16) | hy);  // CURSOR_HOT_SPOT: X 23:16, Y 7:0
++	curW(D + 0x67f, hx & 0x1fff);      // CURSOR_DST_OFFSET: X, as hubp2_cursor_set_position (-src_x_offset when left of 0)
++	curW(D + 0x678, gCurCtl | 1);
++	curW(D + 0xcf1, (3u << 4) | 1);
+ 	curLock(false);
+ 	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurMoves)) + 1;
+ 	if (n <= 3)
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 4abb943..841bcdf 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -89,8 +89,8 @@ bool gMirrorWrites;
+ volatile bool gHdmiMirror;
+ static bool mirrorMayWrite(uint32_t reg) {
+ 	return gMirrorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+-	       ((reg >= 0x3b81 && reg <= 0x3c11) || (reg >= 0x42f0 && reg <= 0x4445) || (reg >= 0x9020 && reg <= 0x902d) || reg == 0x9584 ||
+-	        reg == 0x398d || reg == 0x4d6e);
++	       ((reg >= 0x3b81 && reg <= 0x3c1b) || (reg >= 0x42f0 && reg <= 0x4445) || (reg >= 0x9020 && reg <= 0x902d) || reg == 0x9584 ||
++	        reg == 0x398d || reg == 0x4d6e);  // 0117b: + HUBP1's cursor block (0x3c14-0x3c1b)
+ }
+ 
+ // Patch 0071 (-rmbhwcursor): the HUBP0 cursor block (CURSOR0_0_CURSOR_CONTROL..DST_OFFSET 0x678-0x67f,
+@@ -138,7 +138,9 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	return (gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
+ 	           (reg == D + 0x65c || (reg >= D + 0x678 && reg <= D + 0x67f) || (reg >= D + 0xcf1 && reg <= D + 0xcf3) ||
+-	            reg == 0x9000 + 0x513)) ||  // 0094: CUR_VUPDATE_LOCK_SET0 (MPC cursor lock, OPP0)
++	            reg == 0x9000 + 0x513 ||  // 0094: CUR_VUPDATE_LOCK_SET0 (MPC cursor lock, OPP0)
++	            (gHdmiMirror && (reg == D + 0x65c + 0xdc || (reg >= D + 0x678 + 0xdc && reg <= D + 0x67f + 0xdc) ||
++	                             (reg >= D + 0xcf1 + 0x16b && reg <= D + 0xcf3 + 0x16b) || reg == 0x9000 + 0x518)))) ||  // 0117b: pipe 1
+ 	       (rmbStage() == 3 && dalDryAuxMayWrite(reg));  // 0097: the DAL dry run's own AUX0 transaction (display.cpp)
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+
