@@ -3,7 +3,8 @@
 
   sudo python3 dmcub_capture.py LABEL [--mmio] [--full]
 
---full also reads every DCN register listed in dcn316_regs_full.txt (next to this script) into regs_full.txt.
+--full also reads every DCN register listed in dcn316_regs_full.txt (next to this script) into regs_full.txt,
+with a header (counts, per-block table) and a note on every ffffffff / unreadable / shared-dword line.
 
 Writes dmcub-capture/LABEL/ next to this script. Debugfs mode needs amdgpu loaded; --mmio needs it NOT bound
 (boot with modprobe.blacklist=amdgpu). Register numbers are absolute dword addresses (Linux
@@ -430,6 +431,110 @@ def hexdump(b, base=0):
         out.append("%08x: %s\n" % (base + i, " ".join("%02x" % c for c in b[i:i + 16])))
     return "".join(out)
 
+# Why these registers read ffffffff (checked 2026-12-17 against dcn_3_1_6_sh_mask.h and the Linux DC sources).
+ALL_ONES = [
+    (r"CRC_SIG_.*_MASK$|^DWB_CRC_MASK_", "CRC mask, reset default (every bit of the pixel compared)"),
+    (r"^DCHUBBUB_ARB_SAT_LEVEL$", "reset default; dcn31_hubbub.c leaves it unprogrammed (write commented out), "
+                                  "so the arbiter rate limit is effectively off"),
+    (r"_DP_MSO_CNTL1$", "MSO secondary-packet enables, reset default; ignored since DP_MSO_CNTL.NUM_OF_SSTLINK=0 "
+                        "(MSO off); Linux never writes it"),
+    (r"_DP_DPHY_CRC_RESULT$", "no PHY CRC running (DP_DPHY_CRC_EN=0): not a real CRC, ignore"),
+]
+# HD-audio alias registers (HDA 0x2030 WALCLKA, 0x2084+ SDnLPIBA): ffffffff in the GPU BAR with the HDA fn in D3cold
+# and in D0 alike. Test 2026-12-17 (snd_hda_intel unbound, 04:00.1 BAR0 read): in the HDA's own BAR the aliases work
+# (0x2030 tracks the running wall clock at 0x30), so it is only the GPU BAR that does not decode them. The AZ*_1
+# window in the GPU BAR is no live copy of the HDA (CORB pointers 000e000e there, 0 in the GPU BAR). GCAP 01004001
+# = HDA 1.0, 4 output / 0 input streams: AZSTREAM4..7 do not exist. Linux DC never uses AZCONTROLLER/AZSTREAM.
+HDA_OSS = 4
+ALIAS = re.compile(r"^AZ.*_ALIAS$")
+
+def full_dump(src, mmio):
+    """regs_full.txt: 'addr name value [note]'. value '--------' = not readable. Notes explain every ffffffff."""
+    gpu = gpu_pci()
+    bar5 = os.path.getsize(gpu + "/resource5") // 4 if gpu else None   # dwords reachable by direct MMIO
+    audio = None
+    if gpu:   # the GPU's own HD audio function: same slot, ATI vendor, class 0x0403 (not the Ryzen HDA on .6)
+        for d in sorted(glob.glob(gpu[:-1] + "*")):
+            try:
+                if open(d + "/vendor").read().strip() == "0x1002" and open(d + "/class").read().startswith("0x0403"):
+                    audio = "%s %s" % (os.path.basename(d), open(d + "/power_state").read().strip())
+                    break
+            except OSError:
+                pass
+    lst = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dcn316_regs_full.txt")
+    cache, first, rows = {}, {}, []
+    for l in open(lst):
+        if not l.strip() or l.startswith("#"):
+            continue
+        a, n = l.split()
+        a = int(a, 16)
+        notes = []
+        if bar5 is not None and a >= bar5:
+            # Past BAR5. Debugfs would answer through the PCIE index/data path, which is not this register: drop it.
+            v = None
+            notes.append("outside-BAR5" + (": HD audio controller, PCI %s; real copy at its BAR0+%04x" % (
+                audio, (a - 0x4c0000) * 4) if audio and n.startswith("AZCONTROLLER0") else ""))
+        else:
+            if a not in cache:
+                cache[a] = src.reg(a)
+            v = cache[a]
+            if v == 0xFFFFFFFF and ALIAS.match(n):
+                notes.append("unmapped-alias")    # target filled in below
+            elif v == 0xFFFFFFFF:
+                why = next((t for p, t in ALL_ONES if re.search(p, n)), "meaning not checked")
+                notes.append("all-ones-real: " + why)
+            elif v is None:
+                notes.append("read-error")
+        if a in first:
+            notes.append("same-dword-as " + first[a])
+        else:
+            first[a] = n
+        rows.append((a, n, v, notes))
+
+    # point each unmapped alias at the register it mirrors (AZCONTROLLER1 has no plain WALL_CLOCK_COUNTER: use 0's)
+    byname = {n: (a, v) for a, n, v, notes in rows}
+    for a, n, v, notes in rows:
+        if "unmapped-alias" in notes:
+            t = n[:-len("_ALIAS")]
+            t = t if t in byname else t.replace("AZCONTROLLER1", "AZCONTROLLER0")
+            ta, tv = byname.get(t, (None, None))
+            notes[notes.index("unmapped-alias")] = "unmapped-alias of %s" % (
+                "%s @%05x = %s" % (t, ta, "--------" if tv is None else "%08x" % tv) if ta is not None else "?") + \
+                " (address not decoded in the GPU BAR; works in the HDA's own BAR; audio only, ignore)" + \
+                (" [stream does not exist: GCAP has %d output streams]" % HDA_OSS
+                 if re.match(r"AZSTREAM(\d)_", n) and int(re.match(r"AZSTREAM(\d)_", n).group(1)) >= HDA_OSS else "")
+
+    kind = lambda r: ("unreadable" if r[2] is None else "zero" if r[2] == 0 else
+                      "unmapped" if any(x.startswith("unmapped-alias") for x in r[3]) else
+                      "all-ones" if r[2] == 0xFFFFFFFF else "nonzero")
+    uniq = [r for r in rows if r[1] == first[r[0]]]
+    cols = ("zero", "all-ones", "unmapped", "unreadable")
+    blocks = {}
+    for r in uniq:
+        b = blocks.setdefault(r[1].split("_")[0], dict.fromkeys(("dwords",) + cols, 0))
+        b["dwords"] += 1
+        if kind(r) in b:
+            b[kind(r)] += 1
+    cnt = lambda k: sum(1 for r in uniq if kind(r) == k)
+    hdr = ["# regs_full.txt  mode %s  BAR5 %s dwords  audio fn %s\n" % ("mmio" if mmio else "debugfs",
+           "%#x" % bar5 if bar5 else "?", audio or "-"),
+           "# %d names, %d distinct dwords: %d nonzero, %d zero, %d all-ones (real value), %d unmapped alias, "
+           "%d not readable\n" % ((len(rows), len(uniq)) + tuple(cnt(k) for k in ("nonzero",) + cols)),
+           "# notes: all-ones-real = ffffffff read straight from MMIO (checked against BAR5 on 2026-12-17), not a failure\n",
+           "#        outside-BAR5  = beyond the GPU MMIO BAR, shown as --------; the AZ* ones are the HDA controller\n",
+           "#                        (BASE_IDX 3), unreachable through BAR5 in any power state. Same registers sit in\n",
+           "#                        the HDA fn's BAR0 at (addr-0x4c0000)*4 (verified with snd_hda_intel unbound;\n",
+           "#                        values in az_hda_test.txt). Audio only, not needed for display\n",
+           "#        unmapped-alias = HDA alias address the GPU BAR does not decode (reads ffffffff); points at the\n",
+           "#                        register it mirrors\n",
+           "#        same-dword-as = several fields/registers share this dword; read once\n",
+           "# per block (distinct dwords): block dwords zero all-ones unmapped unreadable\n"]
+    hdr += ["#   %-14s %5d %5d %5d %5d %5d\n" % ((k, b["dwords"]) + tuple(b[c] for c in cols))
+            for k, b in sorted(blocks.items())]
+    body = ["%05x %-56s %s%s\n" % (a, n, "--------" if v is None else "%08x" % v,
+            "  # " + "; ".join(notes) if notes else "") for a, n, v, notes in rows]
+    return "".join(hdr + body)
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -453,16 +558,7 @@ def main():
         lines.append("%05x %-48s %s\n" % (a, n, "--------" if v is None else "%08x" % v))
     w("regs.txt", "".join(lines))
     if "--full" in sys.argv:
-        lst = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dcn316_regs_full.txt")
-        full = []
-        for l in open(lst):
-            if not l.strip() or l.startswith("#"):
-                continue
-            a, n = l.split()
-            a = int(a, 16)
-            v = src.reg(a)
-            full.append("%05x %-56s %s\n" % (a, n, "--------" if v is None else "%08x" % v))
-        w("regs_full.txt", "".join(full))
+        w("regs_full.txt", full_dump(src, mmio))
     g = lambda n: vals.get(n) or 0
 
     # DMCUB windows: where the inbox, the outboxes, the trace and the fw state live
