@@ -59,8 +59,42 @@ up for work on an interrupt.
 - `0x60015878`: handler with the 33/34 traces; sub-types 0, 1, 0xb handled, anything else logs category 2,
   code 0x23, p1 0x12.
 
+## Decoder pitfalls (fixed in `lin.py` / `funcs4.py`)
+
+- Capstone 6 decodes many `MOVI.N` (op0 `0xC`, bit 7 clear) as other things (`break.n`, ...): re-decode every
+  2-byte instruction (`fixmovi.py`, built into `lin.py` and `funcs4.py`). Without it trace codes are missed.
+- Capstone does not know the **cache instructions** (op0 `2`, r `7`: t = 4 `DHWB`, 5 `DHWBI`, 6 `DHI`, 7 `DII`,
+  ...) and stops at them, so function bodies were cut short. `funcs4.py` decodes them as 3-byte ops: 34 `DHWBI`,
+  8 `DHI`, 3 `DHWB`. **The DMCUB has a data cache**, maintained in software.
+- `0x60008ca4(addr, size)` = `dcache_writeback_invalidate`, 64-byte lines.
+
+## Register access
+
+Through a pointer table at `0x600047c0` (literal `0x60007dd0`): each entry is a DCN register at DMCUB address
+**`0x5ffc0000 + reg * 4`** (reg = the absolute dword index of `dcn_3_1_6_offset.h`). Inbox 1: `+0x40` SIZE
+(`0x3695`), `+0x44` WPTR, `+0x48` RPTR, `+0x4c` BASE (`0x3694`); `+0xb8` the DMCUB timer (trace ticks). The main
+init (`0x60032fbc`, trace codes 1 and 17) reads INBOX1_BASE/SIZE into the ring struct.
+
+## Inbox
+
+- Interrupt `0x6002102c` -> `0x6000967c`: reads INBOX1_WPTR, stores it in the ring struct (trace control block
+  `*(0x60007dbc) + 0xc`: base, rptr, wptr, end), trace(13, `0x8b`, wptr).
+- **Processor `0x600096c0`**: for each 64-byte command at `base + rptr` (up to 10 when multi_cmd_pending):
+  `DHI` (invalidate, no writeback) on the command's line, read it, trace(.., `0x8c`, type, rptr); if
+  `state + 4` is non-zero only VBIOS sub-type `0x19` is handled and everything else is dropped silently; else
+  types `< 0x81` go through a jump table at `0x60001010`, and a type without a handler (or `>= 0x81`) gives
+  **`trace(0, 0x16, type, sub_type)`**; then `0x60009648` advances RPTR by `0x40` and writes INBOX1_RPTR.
+- **So `0x16` = "no handler for this command type", p0 = type, p1 = sub-type.** On macOS every `0x16` had p0 0
+  and p1 0: the firmware read **type 0 (all zeros)** where the kext had written the command. It invalidates the
+  line first, so this is what memory holds from the DMCUB's side, not a stale line of its own.
+- Fits all runs: data in memory before the firmware starts (VBIOS in CW3, the REGION4 copy, preloaded
+  commands) is read correctly; commands written after it started read as zeros; the firmware's own writes
+  (replies, trace, fw state) mostly do not show up for the CPU. Linux's windows sit at VRAM +`0x7fad4800`..
+  (top of the carve-out), the kext's at +`0xc00000`..; the GOP's REGION4 at +`0x7fe00000` works.
+
 ## Open
 
-- Where code `0x16` (category 0 or 2) is logged: no `MOVI a11, 0x16` before a trace call. Possibly a non-zero
-  format mode (`state + 0x174`) or a different writer.
-- The inbox handler (the code between the interrupt and `0x6001595c`), to see what makes it skip a command.
+- Why the DMCUB and the CPU do not see the same memory at VRAM +`0xc10000` after the firmware starts (address
+  translation, a buffer in the memory path, or CPU-side caching of the carve-out). Test: inbox/windows near the
+  top of the carve-out (below the TMR at +`0x7f400000`), or a delay between writing a command and moving WPTR.
+
