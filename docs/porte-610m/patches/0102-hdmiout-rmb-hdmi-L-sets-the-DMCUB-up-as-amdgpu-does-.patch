@@ -1,0 +1,219 @@
+From b003a6c779d8042b56a9e740dc4d3ae082a1ebd4 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 09:01:45 +0700
+Subject: [PATCH] hdmiout: rmb-hdmi=L sets the DMCUB up as amdgpu does, clean
+ VBIOS in CW3 (0102)
+
+The Linux capture of 2026-12-17 (docs/porte-610m/linux-capture) shows
+what amdgpu leaves in the DMCUB after loading dcn_3_1_6_dmcub.bin
+through the PSP, and that 0080-0093 differed in several places:
+
+- CW3: amdgpu's is byte for byte the VBIOS fetched from VFCT (0xae00
+  bytes); L kept the GOP's CW3 copy, which differs in 31000 of those
+  bytes. On Linux each VBIOS command leaves trace 33/34 (p0 = sub type)
+  and code 0x16 never appears; here every command left 0x16.
+  The clean image is rebuilt from ATY,bin_image by undoing what
+  installer/radeon610m.py rom changed (PCIR 73ff -> 1506, appended PSP
+  directory / vram_info tables and their master data table slots, size,
+  checksum); checked offline: identical to the Linux capture.
+- Windows: CW4 0x4000 with inbox 1 at DMCUB 0x64000000 and outbox 1 at
+  0x64002000 (0092 had moved inbox 1 to REGION4); CW5 + REGION5 0x10040,
+  outbox 0 at REGION5 + 0x10, 0x10030; CW6 0xae00; CW7 0xf8 (ABM
+  config); REGION4 keeps the GOP's value. All in the 12 MB of the console
+  reservation as since 0090.
+- SCRATCH14 (boot options) 0x80 (enable_dpia), not 0xc0.
+- After the firmware is ready: QUERY_FEATURE_CAPS as amdgpu sends it
+  (type 6, no ret_status, payload 14) and VBIOS TRANSMITTER_QUERY_DP_ALT
+  for PHY 2 (changes nothing; Linux: trace 33/34 with p0 26), then the
+  trace buffer is logged.
+
+Not copied yet: DMCUB_INTERRUPT_ENABLE 0x800 (an outbox-1 interrupt
+Apple's IH handler would not know) and amdgpu's init commands that act
+on the hardware (power gating, ABM, IDLE_OPT). The embedded firmware is
+still 0x06001900 (amdgpu loaded 0x06001800).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 144 ++++++++++++++++++++++++++++-------
+ 1 file changed, 115 insertions(+), 29 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index a685d0a..7d1fac1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5535,6 +5535,66 @@ void fwTrace(const char *tag) {
+ 	OSSafeReleaseNULL(m);
+ }
+ 
++// Patch 0102: the VBIOS the Linux firmware gets in CW3. The Linux capture of 2026-12-17 (docs/porte-610m/linux-capture):
++// amdgpu's CW3 is byte for byte the VBIOS it fetched from VFCT (0xae00 bytes); the GOP's CW3 copy, which 0080-0093
++// handed to the Linux firmware, differs in 31000 of those bytes (the GOP changes it at run time). Every VBIOS
++// command then left trace code 0x16 here, while on Linux each one leaves 33/34 (start/end, p0 = sub type) and 0x16
++// never appears. ATY,bin_image is that VFCT image as installer/radeon610m.py rom changed it: PCIR device 1506 ->
++// 73ff, the PSP directory and vram_info tables appended with their master data table slots (0x16, 0x3c) pointing at
++// them, size (byte 2, PCIR +0x10) and checksum (byte 0x21) updated. Undone here: the original length is the first
++// appended table's offset rounded down to 512, the slots that point past it go back to 0, size, ID and checksum back.
++// Checked offline against the Linux capture: identical.
++uint8_t *cleanVbios(uint32_t &len) {
++	len = 0;
++	auto d = OSDynamicCast(OSData, gpuCopyProperty("ATY,bin_image"));
++	auto rd16 = [](const uint8_t *b, uint32_t o) { return static_cast<uint32_t>(b[o] | b[o + 1] << 8); };
++	uint8_t *out = nullptr;
++	do {
++		if (!d || d->getLength() < 0x400 || d->getLength() > 0x20000)
++			break;
++		auto a = static_cast<const uint8_t *>(d->getBytesNoCopy());
++		uint32_t n = d->getLength(), romhdr = rd16(a, 0x48), pcir = rd16(a, 0x18);
++		if (a[0] != 0x55 || a[1] != 0xAA || romhdr + 0x22 > n || pcir + 0x18 > n || memcmp(a + romhdr + 4, "ATOM", 4) ||
++		    memcmp(a + pcir, "PCIR", 4))
++			break;
++		uint32_t mdt = rd16(a, romhdr + 0x20), orig = n;
++		if (mdt + 0x40 > n)
++			break;
++		static const uint32_t slots[] = {0x16, 0x3c};
++		for (uint32_t slot : slots) {
++			uint32_t o = rd16(a, mdt + slot);
++			if (o && (o & ~0x1FFu) < orig)
++				orig = o & ~0x1FFu;
++		}
++		if (orig < 0x400 || orig > n)
++			break;
++		out = static_cast<uint8_t *>(IOMalloc(orig));
++		if (!out)
++			break;
++		memcpy(out, a, orig);
++		for (uint32_t slot : slots)
++			if (rd16(out, mdt + slot) >= orig)
++				out[mdt + slot] = out[mdt + slot + 1] = 0;
++		out[2] = static_cast<uint8_t>(orig / 512);
++		out[pcir + 0x10] = static_cast<uint8_t>(orig / 512), out[pcir + 0x11] = 0;
++		if (rd16(out, pcir + 6) == 0x73ff)
++			out[pcir + 6] = 0x06, out[pcir + 7] = 0x15;
++		out[0x21] = 0;
++		uint8_t sum = 0;
++		for (uint32_t i = 0; i < orig; i++)
++			sum = static_cast<uint8_t>(sum + out[i]);
++		out[0x21] = static_cast<uint8_t>(-sum);
++		len = orig;
++	} while (false);
++	LOG("hdmiout: L: clean VBIOS from ATY,bin_image (%x bytes): %s", d ? d->getLength() : 0,
++	    out ? "rebuilt" : "NOT usable (no ATY,bin_image or not the installer's layout)");
++	if (out)
++		LOG("hdmiout: L: VBIOS %x bytes, header %02x %02x %02x, PCIR device %04x, checksum byte %02x", len, out[0], out[1], out[2],
++		    rd16(out, rd16(out, 0x18) + 6), out[0x21]);
++	OSSafeReleaseNULL(d);
++	return out;
++}
++
+ void dmubLoad() {
+ 	if (gLinuxDmub && !gDmubStuck) {
+ 		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
+@@ -5602,38 +5662,55 @@ void dmubLoad() {
+ 		// and slot [80] other foreign data: HWLibs writes that buffer (register lists, np_fw save), so the firmware read
+ 		// garbage (trace 0x16, no effect, random hangs) and its replies were overwritten. The VBIOS-reserved 2 MB
+ 		// (0080-0086) is likely shared the same way (with the SMU / the GOP's leftovers). Pure memory, MC = FB base + off.
+-		Fw4 = 0xC00000, Fw5 = 0xC10000, Fw6 = 0xC20100;
++		// 0102: everything as amdgpu leaves it (docs/porte-610m/linux-capture, A2), in the same 12 MB of the console
++		// reservation 0090 moved to: CW3 the clean VBIOS (0xae00), CW4 0x4000 = inbox 1 (DMCUB 0x64000000, 8 KB) +
++		// outbox 1 (0x64002000, 8 KB), CW5 + REGION5 the trace buffer (0x10040; outbox 0 = REGION5 + 0x10, 0x10030),
++		// CW6 the firmware state (0xae00), CW7 0xf8 (ABM's config, zero until an ABM INIT_CONFIG). REGION4 keeps the
++		// GOP's value, as on Linux. SCRATCH14 = 0x80 (enable_dpia only). Not copied: DMCUB_INTERRUPT_ENABLE 0x800
++		// (an outbox-1 interrupt Apple's IH handler would not know).
++		constexpr uint32_t Vb = 0xC00000, Cw7 = 0xC50000;
++		Fw4 = 0xC10000, Fw5 = 0xC20000, Fw6 = 0xC40000;
+ 		(void)smc;
+-		LOG("hdmiout: L: mailbox VRAM +%x, trace +%x, fw state +%x (console reservation, 12 MB)", Fw4, Fw5, Fw6);
+-		bool z = zeroVram(Fw4, 0x10000) && zeroVram(Fw5, 0x10100) && zeroVram(Fw6, 0xae00);
+-		setCw(3, 0x63000000, fbBase + Fw3, 0x20000);
+-		setCw(4, 0x64000000, fbBase + Fw4, 0x10000);
+-		setCw(5, 0x65000000, fbBase + Fw5, 0x10010);
+-		w(D + 0x198, static_cast<uint32_t>(fbBase + Fw5));  // REGION5 = trace buffer, outbox 0
++		uint32_t vbLen = 0;
++		uint8_t *vbImg = cleanVbios(vbLen);
++		bool z = zeroVram(Vb, 0x10000) && zeroVram(Fw4, 0x4000) && zeroVram(Fw5, 0x10100) && zeroVram(Fw6, 0xb000) && zeroVram(Cw7, 0x100);
++		bool vbOk = false;
++		if (vbImg) {
++			volatile uint8_t *vp;
++			IOMemoryMap *vmap = carveMapRw(Vb, vbLen, &vp);
++			if (vmap) {
++				for (uint32_t i = 0; i < vbLen; i++)
++					vp[i] = vbImg[i];
++				vbOk = vp[0] == 0x55 && vp[1] == 0xAA;
++				OSSafeReleaseNULL(vmap);
++			}
++			IOFree(vbImg, vbLen);
++		}
++		LOG("hdmiout: L: VBIOS at VRAM +%x (%x bytes) %s; mailbox +%x, trace +%x, fw state +%x, CW7 +%x", Vb, vbLen,
++		    vbOk ? "written" : "NOT written: CW3 falls back to the GOP's copy", Fw4, Fw5, Fw6, Cw7);
++		if (vbOk)
++			setCw(3, 0x63000000, fbBase + Vb, vbLen);
++		else
++			setCw(3, 0x63000000, fbBase + Fw3, 0x20000);
++		setCw(4, 0x64000000, fbBase + Fw4, 0x4000);
++		setCw(5, 0x65000000, fbBase + Fw5, 0x10040);
++		w(D + 0x198, static_cast<uint32_t>(fbBase + Fw5));  // REGION5 = trace buffer
+ 		w(D + 0x199, static_cast<uint32_t>((fbBase + Fw5) >> 32));
+-		w(D + 0x1a2, (0x10010 - 1) | 0x80000000u);
++		w(D + 0x1a2, (0x10040 - 1) | 0x80000000u);
+ 		setCw(6, 0x66000000, fbBase + Fw6, 0xae00);
+-		// 0092: inbox 1 and outbox 1 through REGION4 (DMCUB 0x80000000, a plain data region like REGION5 that carries the
+-		// trace), not through cache window CW4 as Linux has it. 0091: a QUERY_FEATURE_CAPS put in slot 0 before the
+-		// release was consumed at once (rptr 0x40), its reply never written, and the firmware hung right after, six
+-		// times out of six; commands written after the start (0090) read as empty (trace 0x16, params 0) and the firmware
+-		// lived. Through CW4 the firmware sees the mailbox as it was when it first cached it and cannot write it back;
+-		// the GOP keeps its own inbox 1 in REGION4. Same memory (VRAM +12 MB); CW4 stays mapped to it as well.
+-		w(D + 0x196, static_cast<uint32_t>(fbBase + Fw4));  // REGION4_OFFSET / _HIGH
+-		w(D + 0x197, static_cast<uint32_t>((fbBase + Fw4) >> 32));
+-		w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);        // REGION4_TOP_ADDRESS (size - 1), ENABLE
+-		w(Inbox1Base, 0x80000000u);
++		setCw(7, 0x67000000, fbBase + Cw7, 0xf8);
++		w(Inbox1Base, 0x64000000u);
+ 		w(Inbox1Size, 0x2000);
+ 		w(Inbox1Wptr, 0);
+ 		w(Inbox1Rptr, 0);
+-		w(D + 0x1dc, 0x80002000u);  // outbox 1 after it
+-		w(D + 0x1dd, 0x10000 - 0x2000);
+-		w(D + 0x1d8, 0xA0000000u + 16);  // setup_outbox0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
+-		w(D + 0x1d9, 0x10010 - 16);
+-		// 4. 0085: as dmub_dcn31_enable_dmub_boot_options with amdgpu_dm_dmub.c's params for DCN 3.1.6: enable_dpia
+-		// (bit 7, disable_dpia is 0) and nothing else; skip_phy_init_panel_sequence (bit 5, 0080-0084) is not set by
+-		// Linux here. z10_disable (bit 6) stays: dcn316 has debug.disable_z10 ("hw not support it") and the eDP lives.
+-		w(D + 0x1f1, 1u << 7 | 1u << 6);
++		w(D + 0x1dc, 0x64002000u);  // outbox 1
++		w(D + 0x1dd, 0x2000);
++		w(D + 0x1de, 0);
++		w(D + 0x1df, 0);
++		w(D + 0x1d8, 0xA0000000u + 16);  // outbox 0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
++		w(D + 0x1d9, 0x10040 - 16);
++		// 4. dmub_dcn31_enable_dmub_boot_options as amdgpu set it on this laptop: enable_dpia (bit 7) only.
++		w(D + 0x1f1, 1u << 7);
+ 		cwLog("before release");
+ 		LOG("hdmiout: L: windows set (VRAM zeroed %s, VBIOS %s)", z ? "ok" : "NOT ALL", rom ? "in CW3" : "missing");
+ 		// 5
+@@ -5672,11 +5749,20 @@ void dmubLoad() {
+ 		Ring rg;
+ 		if (ringMap(rg, true)) {
+ 			gHdmiOutWrites = true;
+-			uint32_t c[16] = {0x0c010006}, rep[16] = {};  // QUERY_FEATURE_CAPS with ret_status (bit 16): the reply comes back in the slot
+-			if (cmd(rg, c, rep, "QUERY_FEATURE_CAPS (ret)"))
+-				LOG("hdmiout: L: feature caps reply %08x %08x %08x %08x", rep[0], rep[1], rep[2], rep[3]);
++			// 0102: as amdgpu sends them (linux-capture B1 inbox): QUERY_FEATURE_CAPS = type 6, no flag, payload 14
++			// bytes, the firmware writes the caps back into the slot; then a query that changes nothing,
++			// VBIOS TRANSMITTER_QUERY_DP_ALT (type 0x80, sub 26, payload 4: PHY 2, 01, 01), which on Linux leaves trace
++			// 33 (p0 = 26) ... 34 (p0 = 26).
++			uint32_t c[16] = {0x0e000006}, rep[16] = {};
++			if (cmd(rg, c, rep, "QUERY_FEATURE_CAPS"))
++				LOG("hdmiout: L: feature caps slot %08x %08x %08x %08x %08x (Linux: 0e000006 00100002 ...)", rep[0], rep[1], rep[2],
++				    rep[3], rep[4]);
++			uint32_t q[16] = {0x04001a80, 0x00010102}, qrep[16] = {};
++			if (cmd(rg, q, qrep, "VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2"))
++				LOG("hdmiout: L: DP alt query slot %08x %08x %08x", qrep[0], qrep[1], qrep[2]);
+ 			gHdmiOutWrites = false;
+ 			ringUnmap(rg);
++			fwTrace("L after commands");  // 0102: 33/34 = the commands ran (Linux); 0x16 = what 0080-0093 always got
+ 		}
+ 	}
+ 	census("after L");
+-- 
+2.50.1 (Apple Git-155)
+
