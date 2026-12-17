@@ -1,0 +1,41 @@
+From 21d012d2c028bf60f883269f64a3c72115e18a89 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 14:55:43 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout L puts inbox 1 in REGION4 on request
+ (rmb-hdmi-inbox)
+
+With Linux's firmware 0x06001800 and boot options 0x80 the firmware lives but
+every inbox command, even NULL, traces 0x16. NVRAM rmb-hdmi-inbox="80000000"
+puts inbox 1 at REGION4 + 0 (where the GOP ran it), zeroing the GOP's old ring
+there; the default stays CW4 (0x64000000) as amdgpu.
+---
+ src/RembrandtGfx/display.cpp | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c3c1798..e8366e0 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5750,7 +5750,18 @@ void dmubLoad() {
+ 		w(D + 0x196, static_cast<uint32_t>(fbBase + R4));  // REGION4_OFFSET / _HIGH
+ 		w(D + 0x197, static_cast<uint32_t>((fbBase + R4) >> 32));
+ 		w(D + 0x1a1, (0x10000 - 1) | 0x80000000u);
+-		w(Inbox1Base, 0x64000000u);
++		// 0106: with 0x06001800 and boot options 0x80 the firmware lives, but every inbox command, even a NULL
++		// one, leaves trace 0x16 and nothing else, and most of its writes to the region-3 (cache) windows never
++		// reach memory. The GOP ran its inbox in REGION4 (DMCUB 0x80000000) and its commands worked, and 0104
++		// showed the firmware reads our REGION4. NVRAM rmb-hdmi-inbox="80000000" puts inbox 1 there (over the
++		// GOP's old ring at REGION4 + 0, zeroed; its data from + 0x2000 stays); default 64000000 (CW4, as Linux).
++		uint32_t inbox = 0x64000000u, iv[1] = {};
++		if (nvramHex("rmb-hdmi-inbox", iv, 1) == 1 && iv[0] == 0x80000000u)
++			inbox = iv[0];
++		if (inbox == 0x80000000u)
++			z = z && zeroVram(R4, 0x2000);
++		LOG("hdmiout: L: inbox 1 at DMCUB %x (%s)", inbox, inbox == 0x80000000u ? "REGION4 + 0, from rmb-hdmi-inbox" : "CW4, as amdgpu");
++		w(Inbox1Base, inbox);
+ 		w(Inbox1Size, 0x2000);
+ 		w(Inbox1Wptr, 0);
+ 		w(Inbox1Rptr, 0);
+-- 
+2.50.1 (Apple Git-155)
+
