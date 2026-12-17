@@ -1,8 +1,9 @@
 # HDMI port (Radeon 610M, DCN 3.1.6): status and how to drive it
 
-Status 2026-12-17: the kext lights the HDMI port with a test pattern (DPG1 colour squares) at the monitor's
-preferred mode, single-link TMDS up to 165 MHz, 8 bpc. macOS does not see it as a display yet (no second
-framebuffer, no hotplug into WindowServer, no audio).
+Status 2026-12-18: the kext lights the HDMI port at the monitor's preferred mode (single-link TMDS up to 165 MHz,
+8 bpc), with a test pattern (DPG1 colour squares, `h`) or **mirroring the eDP** (`M`: pipe 1 scans out the
+panel's surface, flips and the hardware cursor follow; tested at 1920x1080 on both). macOS does not see it as a
+display yet (no second framebuffer, no hotplug into WindowServer, no audio).
 
 ## How it works
 
