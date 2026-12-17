@@ -1,0 +1,57 @@
+From 965ace53ef796970bfc67a09873ace8956d8c0a0 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 05:40:15 +0700
+Subject: [PATCH] RembrandtGfx: log
+ AMDAccelDisplayPipe::initFramebufferResource
+
+0120/0121: fb1 (HDMI) comes online and gets its mode set, but the
+accelerator sends no flip for it and CoreDisplay logs "No plane indices".
+IOAccelDisplayPipe::init_framebuffer_resource marks a pipe active only when
+AMDAccelDisplayPipe::initFramebufferResource returns the screen resource,
+which depends on what AMDHWDisplay::getDisplayInfo filled in. Route it and
+log the pipe index, that display info (screen address, sizes, flags) and
+the result, first 16 calls.
+---
+ src/RembrandtGfx/probe.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 497db23..2334fc3 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -1185,6 +1185,24 @@ uint64_t wrapDisplayModeDidChange(uint64_t self, uint64_t b, uint64_t c, uint64_
+ 	return r;
+ }
+ 
++// Patch 0122 (diagnostic): AMDAccelDisplayPipe::initFramebufferResource(which, resource) returns the screen
++// resource IOAccelDisplayPipe::init_framebuffer_resource needs to mark a pipe active (+0x298, isActive); without
++// it CoreDisplay finds no planes ("No plane indices") and nothing is presented. 0120's fb1 (HDMI) got its mode
++// set but no flip. Log each call: pipe index (+0x284), the display info AMDHWDisplay::getDisplayInfo filled
++// (+0x340 screen address, +0x348/+0x34c sizes, flags +0x35c..+0x35f) and the result.
++mach_vm_address_t orgInitFbRes;
++void *wrapInitFbRes(void *pipe, uint32_t which, void *res) {
++	auto r = reinterpret_cast<void *(*)(void *, uint32_t, void *)>(orgInitFbRes)(pipe, which, res);
++	static uint32_t n;
++	if (n++ < 16) {
++		auto b = static_cast<const uint8_t *>(pipe);
++		LOG("accel: initFramebufferResource(pipe %u, %u, res %s) -> %s; info addr %llx size %x/%x flags %02x %02x %02x %02x",
++		    *reinterpret_cast<const uint32_t *>(b + 0x284), which, res ? "yes" : "null", r ? "resource" : "NULL",
++		    *reinterpret_cast<const uint64_t *>(b + 0x340), *reinterpret_cast<const uint32_t *>(b + 0x348),
++		    *reinterpret_cast<const uint32_t *>(b + 0x34c), b[0x35c], b[0x35d], b[0x35e], b[0x35f]);
++	}
++	return r;
++}
+ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	gAccelBase = address;
+ 	gKeepScanoutDcc = checkKernelArgument("-rmbscandcc");
+@@ -1212,6 +1230,7 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 	}
+ 	KernelPatcher::RouteRequest reqs[] {
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory4initEP30AMDRadeonX6000_IAMDHWInterface", wrapHWMemInit, orgHWMemInit},
++		{"__ZN34AMDRadeonX6000_AMDAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2", wrapInitFbRes, orgInitFbRes},  // 0122
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory12initVRAMInfoEv", wrapInitVRAMInfo, orgInitVRAMInfo},
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory17enableAllocationsEv", wrapEnableAllocations, orgEnableAllocations},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware21setReservedVRAMOffsetEyy", wrapSetReservedVRAMOffset, orgSetReservedVRAMOffset},
+-- 
+2.50.1 (Apple Git-155)
+
