@@ -1,0 +1,63 @@
+From 1f85d6988e4183f998ab633944fae8511a9a7da5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Thu, 17 Dec 2026 22:34:05 +0700
+Subject: [PATCH] RembrandtGfx: hdmiout J (L then h at once), INIT optional
+
+0111 with the GOP's REGION4 kept: commands sent right after the start run as
+on Linux, seconds to minutes later every command traces 0x16. rmb-hdmi=J
+runs L and h back to back. NVRAM rmb-hdmi-noinit=1 leaves h's TRANSMITTER
+INIT out: Linux's DMUB trace never shows one.
+---
+ src/RembrandtGfx/display.cpp | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 143bd24..c0555e1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5029,6 +5029,7 @@ void edidLog(const char *why) {
+ //   sudo nvram rmb-hdmi=r   read registers rmb-hdmi-reg="<dword reg> [count]" (0089, read only)
+ //   sudo nvram rmb-hdmi=w   the firmware state window, non-zero dwords (0093, read only)
+ //   sudo nvram rmb-hdmi=k   what amdgpu's DMUB window area (VRAM +7fad4800..+7fafe700) holds here (0107, read only)
++//   sudo nvram rmb-hdmi=J   L, then h at once (0112)
+ //   sudo nvram rmb-hdmi=H   h's pipe 1 set-up, then L with h's four VBIOS commands preloaded before the start (0110)
+ //   sudo nvram rmb-hdmi=h   light HDMI (TMDS, HDMI mode) at the EDID's preferred timing, colour squares
+ //   sudo nvram rmb-hdmi=d   the same in DVI mode (no HDMI packets)
+@@ -6134,13 +6135,17 @@ void enable(bool hdmi) {
+ 		// link encoder when Linux loads (engine unknown = digfe_sel 0, signal none = digmode 0, 4 lanes, HPD2,
+ 		// connector HDMI type A). 0081 skipped it: the Linux firmware then hung in SET_PIXEL_CLOCK (rptr stuck,
+ 		// DMCUB_CNTL 1900c6 -> 900c6), most likely waiting for PHY PLL B on a PHY nobody had initialised.
+-		if (gLinuxDmub || gCollect) {
++		uint32_t noInit[1] = {};  // 0112: NVRAM rmb-hdmi-noinit="1": no INIT; Linux's DMUB trace (C3) never shows one
++		bool skipInit = nvramHex("rmb-hdmi-noinit", noInit, 1) == 1 && noInit[0] == 1;
++		if (skipInit)
++			LOG("hdmiout: 0 TRANSMITTER INIT left out (rmb-hdmi-noinit)");
++		if ((gLinuxDmub || gCollect) && !skipInit) {
+ 			uint32_t ic[16] = {0x3c000180, 1u | 7u << 8 | 0u << 16 | 4u << 24, 0, 2u | 0u << 8 | 0x0Cu << 16};
+ 			bool ok0 = cmd(rg, ic, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL INIT");
+ 			LOG("hdmiout: 0 PHY B INIT %s; DIG1 BE %x BE_EN %x", ok0 ? "done" : "NOT consumed", r(DigBe), r(DigBeEn));
+ 			if (!ok0)
+ 				break;
+-		} else {
++		} else if (!skipInit) {
+ 			LOG("hdmiout: 0 no Linux DMCUB firmware (rmb-hdmi=L first): the GOP's ignores these commands");
+ 		}
+ 		// 1. OTG1's pixel clock on DP DTO1 (same modulo as the eDP's DTO0 = DPREFCLK), then the ODM1 and OTG1
+@@ -6488,6 +6493,14 @@ void poll() {
+ 			dcnVm("f");   // 0088
+ 			break;
+ 		case 'h': enable(true); break;
++		case 'J':  // 0112: L, then h straight away (0111: with the GOP's REGION4 kept, commands sent right after the
++			// start run as on Linux, but seconds to minutes later every command traces 0x16 again)
++			dmubLoad();
++			if (gLinuxDmub && !gDmubStuck)
++				enable(true);
++			else
++				LOG("hdmiout: J: firmware not up after L; h not run");
++			break;
+ 		case 'H':  // 0110: pipe 1 as h, the four VBIOS commands preloaded into a fresh Linux firmware (instead of L)
+ 			if (gLinuxDmub) {
+ 				LOG("hdmiout: H refused: the Linux firmware already runs (H replaces L, once per boot)");
+-- 
+2.50.1 (Apple Git-155)
+
