@@ -1,0 +1,429 @@
+From 6668d2da81de0725fa86b4ce6365bd10f5d00418 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:35:18 +0700
+Subject: [PATCH] RembrandtGfx: the HDMI monitor through Apple's DAL, dry
+ (rmb-dal=H)
+
+The DAL has only had the panel; HDMI's pipe 1 is the kext's own work. On
+request, with the monitor on as fb 1, the DAL now detects it, sets its
+mode next to the panel's and takes a flip and a cursor for it, all in the
+dry window, and every register it would leave is listed against the
+hardware. Its I2C engine is answered by the kext from the EDID it already
+read over DDC2; HDCP and SCDC are not acknowledged.
+
+AmdLink::detectLink is left out, as it tells AGDC about the display. The
+presenter is held and the cursor is gopfb's meanwhile; fb 1 is taken off
+again at the end, so the DAL is left with the panel alone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 344 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 343 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 6c378fd..5a76e68 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -667,6 +667,91 @@ void auxWrite(uint32_t hw, uint32_t val) {
+ 		auxGo(val);
+ 	}
+ }
++// Patch 0173 (rmb-dal=H): the HDMI port's I2C in the window. The DAL reads a monitor's EDID with the DC_I2C engine (Linux
++// dce_i2c_hw.c), whose registers it can only write in the shadow here: the kext answers as the engine would, from the EDID it read
++// itself over DDC2 (address 0x50; 0x30 is the segment). Any other address (HDCP 0x3a, SCDC 0x54) is not acknowledged.
++// HPD1's sense is the hardware's, or low for the way back.
++constexpr uint32_t I2cCtl = 0x5358, I2cArb = 0x5359, I2cSt = 0x535b, I2cTr0 = 0x536e, I2cData = 0x5372, Hpd1St = 0x53dc;
++struct I2cEmu {
++	bool on, hpdLow;
++	const uint8_t *edid;
++	uint32_t edidLen;
++	uint8_t buf[256];
++	uint32_t idx, st, off, seg, gos, nacks, bytes, pins;
++} gI2c;
++void i2cGo(uint32_t ctl) {
++	uint32_t n = (ctl >> 20 & 3) + 1, at = 0;
++	gI2c.gos++;
++	gI2c.st = 4;  // DC_I2C_SW_DONE
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t t = 0;
++		get(I2cTr0 + i, t);
++		uint32_t len = t >> 16 & 0x3ff, a = at < 256 ? gI2c.buf[at] : 0, dev = a >> 1;
++		bool rd = a & 1, ack = (dev == 0x50 && !gI2c.seg) || (dev == 0x30 && !rd);
++		at++;
++		if (gI2c.gos <= 24)
++			LOG("dalhdmi: I2C %u.%u: %s %02x, %u bytes%s", gI2c.gos, i, rd ? "read" : "write", dev, len, ack ? "" : " -> not acknowledged");
++		if (!ack) {
++			gI2c.st |= 0x100 | 0x1000u << i;  // DC_I2C_SW_STOPPED_ON_NACK, NACKi
++			gI2c.nacks++;
++			return;
++		}
++		for (uint32_t k = 0; k < len && at < 256; k++, at++) {
++			if (rd) {
++				gI2c.buf[at] = gI2c.off < gI2c.edidLen ? gI2c.edid[gI2c.off] : 0;
++				gI2c.off++, gI2c.bytes++;
++			} else if (dev == 0x50) {
++				gI2c.off = gI2c.buf[at];
++			} else {
++				gI2c.seg = gI2c.buf[at];
++			}
++		}
++		if (t & 0x2000 && dev == 0x50)  // DC_I2C_STOP: the segment is back to 0
++			gI2c.seg = 0;
++	}
++}
++bool i2cRead(uint32_t hw, uint32_t &v) {
++	if (hw == Hpd1St && gI2c.hpdLow) {
++		v = 0;
++		return true;
++	}
++	if (hw >= 0x5d94 && hw <= 0x5d97)
++		gI2c.pins++;  // the DDC2 pins: the DAL's software I2C would show here
++	if (hw == I2cSt) {
++		v = gI2c.st;
++		return true;
++	}
++	if (hw == I2cArb) {
++		uint32_t sh = 0;
++		get(hw, sh);
++		v = (sh & ~0xCu) | ((sh & 0x100000) ? 4u : 0);  // the engine is software's while it asks for it
++		return true;
++	}
++	if (hw == I2cData) {
++		v = static_cast<uint32_t>(gI2c.buf[gI2c.idx & 0xff]) << 8;
++		gI2c.idx++;
++		return true;
++	}
++	return false;
++}
++// What the shadow keeps of a write: GO, the resets and DONE_USING clear themselves.
++uint32_t i2cWrite(uint32_t hw, uint32_t val) {
++	if (hw == I2cData) {
++		if (val & 0x80000000u)
++			gI2c.idx = val >> 16 & 0x3ff;
++		if (!(val & 1))
++			gI2c.buf[gI2c.idx++ & 0xff] = static_cast<uint8_t>(val >> 8);
++	} else if (hw == I2cCtl) {
++		if (val & 0xa)  // SOFT_RESET, SW_STATUS_RESET
++			gI2c.st = 0;
++		if (val & 1)
++			i2cGo(val);
++		return val & ~0xfu;
++	} else if (hw == I2cArb && (val & 0x200000)) {
++		return val & ~0x300000u;
++	}
++	return val;
++}
+ extern volatile bool gPres;  // 0155
+ bool presReg(uint32_t hw);
+ extern volatile bool gCurWin;  // 0159
+@@ -727,6 +812,10 @@ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 			return true;
+ 		}
+ 	}
++	if (gI2c.on && i2cRead(hw, v)) {  // 0173
++		OSIncrementAtomic(&gHits);
++		return true;
++	}
+ 	if (hw == DalSmcResp)  // Navi SMU mailbox: no PMFW behind it; wrapRead answers "failed" as in every boot
+ 		return false;
+ 	if (gAuxEmu && hw >= Aux0 && hw <= AuxData) {
+@@ -939,6 +1028,8 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 		sh &= ~2u;
+ 	else if (gAuxEmu && hw == AuxArb && (val & 0x20000))
+ 		sh &= ~0x30000u;
++	if (gI2c.on && hw >= I2cCtl && hw <= I2cData)  // 0173
++		sh = i2cWrite(hw, val);
+ 	put(hw, sh);
+ 	if (hw == DmcubInbox1Wptr)
+ 		gWptr = val, gHaveWptr = true;
+@@ -2932,6 +3023,7 @@ void dalCursorProbe();  // 0158
+ void dalAperProbe();  // 0161
+ void dalAgdcProbe();  // 0163
+ void dalEnableProbe();  // 0166
++void dalHdmiProbe();  // 0173
+ void dalCursorTest();  // 0159
+ bool dalCursorBusy();  // 0160
+ void dalCursorOff();
+@@ -2981,7 +3073,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161), G = AGDC answers compared, read only (0163), E = what Apple's enableController would still do, read only (0166)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161), G = AGDC answers compared, read only (0163), E = what Apple's enableController would still do, read only (0166), H = the HDMI monitor through Apple's DAL, dry (0173)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -3005,6 +3097,10 @@ void watch(void *, wait_result_t) {
+ 			dalEnableProbe();
+ 			continue;
+ 		}
++		if (v == 'H') {  // 0173: dry; holds the presenter and the cursor itself
++			dalHdmiProbe();
++			continue;
++		}
+ 		if (v == 'G') {  // 0163: read only
+ 			dalAgdcProbe();
+ 			continue;
+@@ -12071,6 +12167,251 @@ void curRun(bool forever) {
+ 	curStats("end");
+ 	daldry::dsync(2000);
+ }
++// Patch 0173 (rmb-dal=H, with the HDMI monitor on as fb 1): gopfb off, step 5, the second display, dry. Apple's DAL has only ever had
++// the panel; the HDMI pipe is the kext's own work (hdmiout). Here the DAL finds the monitor (its linkDetect on the HDMI link, the
++// I2C answered by the kext, see gI2c), sets its mode next to the panel's (a display path built as 0098 does for the panel: fb 1,
++// the EDID's timing, the surface HUBP1 shows), takes a flip of that surface and a cursor for it: all in the dry window. Every
++// register it would leave is listed against the hardware, which shows a good picture now. Then the way back: fb 1 offline and
++// the link without a monitor (HPD1 low), dry too, so the DAL ends with the panel alone.
++// AmdLink::detectLink is not used: it tells AGDC about the new display (controller vt 0xa60). The presenter is held and the
++// cursor is gopfb's meanwhile; both start again as after a scaled mode was computed (0156, 0160, 0169).
++void hdmiRegs(const char *what, uint32_t w0, uint32_t w1) {  // the last value of every register written in w0..w1
++	uint32_t end = w1 < daldry::RecN ? w1 : daldry::RecN;
++	auto seen = static_cast<uint8_t *>(IOMalloc(0x4000));
++	if (!seen)
++		return;
++	bzero(seen, 0x4000);
++	auto in = [](uint32_t h, uint32_t a, uint32_t b) { return h >= a && h <= b; };
++	uint32_t n[3] = {}, d[3] = {}, lines = 0;
++	char b[220];
++	size_t o = 0;
++	for (uint32_t i = end; i-- > w0;) {
++		auto &e = daldry::gRec[i];
++		if (e.hw >= 0x20000 || (seen[e.hw / 8] & (1u << (e.hw % 8))))
++			continue;
++		seen[e.hw / 8] = static_cast<uint8_t>(seen[e.hw / 8] | (1u << (e.hw % 8)));
++		int k = in(e.hw, 0x3aa5, 0x3b3f) || in(e.hw, 0x418f, 0x42d8) || in(e.hw, 0x4fea, 0x5062) || in(e.hw, 0x4f8a, 0x4f91) ? 0
++		        : in(e.hw, 0x3b81, 0x3c1b) || in(e.hw, 0x42fa, 0x4443) || in(e.hw, 0x506a, 0x50e2) || in(e.hw, 0x4f9a, 0x4fa1) ? 1 : 2;
++		n[k]++, d[k] += e.cur != e.out;
++		int nw = e.cur == e.out ? snprintf(b + o, sizeof(b) - o, " %x=%x", e.hw, e.out) : snprintf(b + o, sizeof(b) - o, " %x:%x>%x", e.hw, e.cur, e.out);
++		o += nw > 0 ? static_cast<size_t>(nw) : 0;
++		if (o > sizeof(b) - 32) {
++			LOG("dalhdmi: %s regs:%s", what, b);
++			o = 0, b[0] = 0;
++			if (++lines % 40 == 0)
++				daldry::dsync(1000);
++		}
++	}
++	if (o)
++		LOG("dalhdmi: %s regs:%s", what, b);
++	IOFree(seen, 0x4000);
++	LOG("dalhdmi: %s: %u writes; registers (other than the hardware's): pipe 0 %u (%u), pipe 1 %u (%u), the rest %u (%u)%s", what, w1 - w0, n[0], d[0], n[1], d[1],
++	    n[2], d[2], w1 > daldry::RecN ? "; RECORD FULL" : "");
++	daldry::dsync(1000);
++}
++void hdmiProbe() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0), dal = q(ctrl, 0x7938), iface = q(dal, 0x48), dc = q(iface, 0x648), asic = q(ctrl, 0x7900);
++	if (!gAppleFb0Fwd() || !f || !iface || !dc || !asic || !gWinLock || !daldry::gRec || !(u(dal, 0x2cc) & 1) || !daldry::gInitPath || !daldry::gUpdateTiming ||
++	    !daldry::gSetMode || !daldry::gPrepPlane || !daldry::gUpdPlane || !daldry::gOrgNotify) {
++		LOG("dalhdmi: refused: fb 0 state kept %d, fb0 %d, DAL interface %d, dc %d, AsicInfo %d, lock %d, record %d, functions %d/%d/%d/%d/%d/%d", gAppleFb0Fwd(), !!f, !!iface,
++		    !!dc, !!asic, !!gWinLock, !!daldry::gRec, !!daldry::gInitPath, !!daldry::gUpdateTiming, !!daldry::gSetMode, !!daldry::gPrepPlane, !!daldry::gUpdPlane,
++		    !!daldry::gOrgNotify);
++		return;
++	}
++	if (!gFb1Online || gHdmiMirror || gFb1EdidLen < 128 || !gFb1V2Ok) {
++		LOG("dalhdmi: refused: no HDMI display (fb1 online %d, mirror %d, EDID %u bytes, timing %d): plug the monitor in first", gFb1Online, gHdmiMirror, gFb1EdidLen, gFb1V2Ok);
++		return;
++	}
++	uint32_t links = u(dc, 0x378) & 0xff, li = ~0u;
++	for (uint32_t i = 0; i < links && i < 8; i++) {
++		uint64_t l = q(dc, 0x380 + 8 * i);
++		LOG("dalhdmi: DAL link %u: connector signal %x, connection type %u, sink %s", i, u(l, 0x38), u(l, 0x34), q(l, 0x28) ? "there" : "none");
++		if (l && u(l, 0x38) == 4 && li == ~0u)  // SIGNAL_TYPE_HDMI_TYPE_A
++			li = i;
++	}
++	if (li == ~0u || li == 0 || q(q(dc, 0x380 + 8 * li), 0x28)) {
++		LOG("dalhdmi: refused: %s", li == ~0u ? "the DAL has no HDMI link" : "the DAL already has a monitor on it");
++		return;
++	}
++	if (gCurApple && !(gPresOn && gPresSc && gScOn)) {
++		LOG("dalhdmi: refused: Apple's cursor is live and only leaves with -rmbdalscflip (rmb-dal=N first)");
++		return;
++	}
++	auto path = static_cast<uint8_t *>(IOMalloc(0x800)), gamma = static_cast<uint8_t *>(IOMalloc(daldry::GammaBytes)), st = static_cast<uint8_t *>(IOMalloc(0x800)),
++	     edid = static_cast<uint8_t *>(IOMalloc(256)), pl = static_cast<uint8_t *>(IOMalloc(0x200));
++	auto freeAll = [&] {
++		if (path)
++			IOFree(path, 0x800);
++		if (gamma)
++			IOFree(gamma, daldry::GammaBytes);
++		if (st)
++			IOFree(st, 0x800);
++		if (edid)
++			IOFree(edid, 256);
++		if (pl)
++			IOFree(pl, 0x200);
++	};
++	if (!path || !gamma || !st || !edid || !pl) {
++		LOG("dalhdmi: refused: out of memory");
++		freeAll();
++		return;
++	}
++	bzero(path, 0x800);
++	bzero(gamma, daldry::GammaBytes);
++	bzero(pl, 0x200);
++	bzero(edid, 256);
++	uint32_t el = gFb1EdidLen < 256 ? gFb1EdidLen : 256;
++	memcpy(edid, gFb1Edid, el);
++	gamma[1] = 1;  // linear (0100)
++	// the DAL to this thread alone: the presenter held, the cursor gopfb's
++	dalOwn();
++	gPresHold = true;
++	OSSynchronizeIO();
++	IOLockLock(gWinLock);
++	IOLockUnlock(gWinLock);
++	if (gPresSc)
++		gPresScIdx = ~0u;
++	for (int i = 0; i < 40 && gCurApple; i++)
++		IOSleep(50);
++	if (gCurApple) {
++		LOG("dalhdmi: refused: the cursor stayed Apple's for 2 s");
++	} else {
++		WinCount c {};
++		uint32_t w0 = daldry::gRecN, keep = w0;
++		daldry::gCmdLines = 0;
++		auto detect = [&](const char *what, bool low) {
++			bzero(st, 0x800);
++			*reinterpret_cast<uint32_t *>(st) = li;
++			bzero(&daldry::gI2c, sizeof(daldry::gI2c));
++			daldry::gI2c.edid = edid, daldry::gI2c.edidLen = el, daldry::gI2c.hpdLow = low, daldry::gI2c.on = true;
++			LOG("dalhdmi: %s: calling the DAL's linkDetect(link %u) in the dry window (HPD1 status %x%s); if the log stops here, it panicked or hung", what, li,
++			    mmioRead(daldry::Hpd1St), low ? ", answered low" : "");
++			daldry::dsync(2000);
++			uint32_t rr = 0xdead;
++			bool ran = inWindow([&] { rr = reinterpret_cast<uint32_t (*)(uint64_t, uint32_t, uint8_t *)>(q(q(iface, 0), 0x50))(iface, 1, st); }, c);
++			daldry::gI2c.on = false;
++			auto p = reinterpret_cast<const uint32_t *>(st);
++			auto &e = daldry::gI2c;
++			LOG("dalhdmi: %s: linkDetect %s %x: connected %x, signal %x, EDID of %u bytes %s; link type %u, sink %s; I2C: %u transfers, %u not acknowledged, %u EDID bytes, %u looks at the "
++			    "pins; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX",
++			    what, ran ? "=" : "NOT RUN", rr, p[1] & 0xff, p[2], p[3], !memcmp(st + 0x10, edid, el) ? "the monitor's" : "not the monitor's",
++			    u(q(dc, 0x380 + 8 * li), 0x34), q(q(dc, 0x380 + 8 * li), 0x28) ? "there" : "none", e.gos, e.nacks, e.bytes, e.pins, c.writes, c.iri, c.cmds, c.tables, c.aux);
++			return ran && !rr;
++		};
++		auto setMode = [&](const char *what) {
++			LOG("dalhdmi: %s: calling AmdDalHelper::setDisplayMode for fb 1 in the dry window; if the log stops here, it panicked or hung", what);
++			daldry::dsync(2000);
++			uint32_t rr = 0xdead, t0 = daldry::ms(), t1 = t0;
++			daldry::gSpMax = 0;
++			daldry::gSp0 = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++			daldry::gI2c.on = true;
++			bool ran = inWindow([&] {
++				daldry::gSpWatch = true;
++				rr = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(daldry::gSetMode)(dal, path, gamma);
++				daldry::gSpWatch = false;
++				t1 = daldry::ms();
++			}, c);
++			daldry::gI2c.on = false;
++			LOG("dalhdmi: %s: setDisplayMode %s %x after %u ms; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX; stack %u bytes", what, ran ? "=" : "NOT RUN", rr, t1 - t0,
++			    c.writes, c.iri, c.cmds, c.tables, c.aux, daldry::gSpMax);
++			return ran && !rr;
++		};
++		bool found = detect("monitor", false) && (st[4] & 1) && !memcmp(st + 0x10, edid, el), moded = false;
++		hdmiRegs("detect", w0, daldry::gRecN);
++		if (!found) {
++			LOG("dalhdmi: no mode set: the DAL did not take the monitor with its EDID");
++		} else {
++			IODetailedTimingInformationV2 t {};
++			static_assert(sizeof(gFb1V2) <= sizeof(t), "0x921 timing");
++			memcpy(&t, gFb1V2, sizeof(gFb1V2));
++			t.signalConfig = kIODigitalSignal;
++			t.numLinks = 1;
++			t.pixelEncoding = kIOPixelEncodingRGB444;
++			t.bitsPerColorComponent = kIOBitsPerColorComponent8;
++			t.colorimetry = kIOColorimetryNativeRGB;
++			t.dynamicRange = kIODynamicRangeSDR;
++			uint64_t base = reinterpret_cast<uint64_t (*)(uint64_t)>(q(q(asic, 0), 0x178))(asic);
++			uint64_t surf = static_cast<uint64_t>(mmioRead(0x3ba7) & 0xffff) << 32 | mmioRead(0x3ba6);
++			uint32_t pitch = (mmioRead(0x3ba3) & 0x3fff) + 1;
++			reinterpret_cast<void (*)(uint64_t, uint8_t *)>(daldry::gInitPath)(1, path);
++			path[0] = 1;
++			*reinterpret_cast<uint32_t *>(path + 0xd0) = 1;
++			*reinterpret_cast<uint32_t *>(path + 0xec) = li;
++			path[0x719] = 1;
++			bool onScreen = base && surf >= base && surf < base + 0x80000000ULL;
++			if (onScreen) {
++				*reinterpret_cast<uint64_t *>(path + 0x740) = surf - base;
++				*reinterpret_cast<uint32_t *>(path + 0x750) = pitch * 4;
++				*reinterpret_cast<uint16_t *>(path + 0x754) = 32;
++			}
++			uint32_t ru = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, const void *, const void *)>(daldry::gUpdateTiming)(f, path, &t, nullptr);
++			LOG("dalhdmi: path for fb 1: link %u, %ux%u, %llu Hz, blank %u / %u, sync %u+%u %c / %u+%u %c, updateDisplayPathTiming = %x; HUBP1 shows %llx, pitch %u, %s", li,
++			    t.horizontalActive, t.verticalActive, t.pixelClock, t.horizontalBlanking, t.verticalBlanking, t.horizontalSyncOffset, t.horizontalSyncPulseWidth,
++			    t.horizontalSyncConfig ? '+' : '-', t.verticalSyncOffset, t.verticalSyncPulseWidth, t.verticalSyncConfig ? '+' : '-', ru, surf, pitch,
++			    onScreen ? "in VRAM" : "NOT in VRAM: no plane");
++			w0 = daldry::gRecN;
++			moded = setMode("HDMI");
++			hdmiRegs("mode", w0, daldry::gRecN);
++			if (moded && onScreen) {
++				uint32_t rp = 0xdead, rf = 0xdead, r1 = 0xdead, r2 = 0xdead, w1, w2;
++				LOG("dalhdmi: calling updateSurfaceInfo and the cursor for fb 1 in the dry window; if the log stops here, it panicked or hung");
++				daldry::dsync(2000);
++				w0 = w1 = w2 = daldry::gRecN;
++				alignas(8) uint8_t cd[0x40] {};  // fb 0's descriptor, for fb 1
++				uint64_t cur = q(f, 0x8a00);
++				bool curs = cur && u(cur, 0x11c) && gCurObj == cur;
++				if (curs) {
++					memcpy(cd, reinterpret_cast<const void *>(cur + 0x138), 0x30);
++					cd[0] = 1, cd[0x1c] = 1;
++					uint32_t at[4] = {100, 50, 0, 0};
++					memcpy(cd + 4, at, sizeof(at));
++				}
++				bool ran = inWindow([&] {
++					rp = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(daldry::gPrepPlane)(dal, path, pl);
++					if (!rp)
++						rf = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(daldry::gUpdPlane)(dal, pl, path);
++					w1 = w2 = daldry::gRecN;
++					if (curs) {
++						r1 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(q(q(dal, 0), 0x1a0))(dal, cd);
++						r2 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(q(q(dal, 0), 0x198))(dal, cd);
++						w2 = daldry::gRecN;
++					}
++				}, c);
++				LOG("dalhdmi: flip %s %x / %x (%u writes); cursor %s: image %x, position %x (%u writes); window: %u DMUB", ran ? "=" : "NOT RUN", rp, rf, w1 - w0,
++				    curs ? "asked" : "not asked (Apple's cursor never ran)", r1, r2, w2 - w1, c.cmds);
++				hdmiRegs("flip", w0, w1);
++				hdmiRegs("cursor", w1, w2);
++			}
++			// the way back: fb 1 offline
++			bzero(path, 0x800);
++			reinterpret_cast<void (*)(uint64_t, uint8_t *)>(daldry::gInitPath)(1, path);
++			path[0] = 1;
++			*reinterpret_cast<uint32_t *>(path + 0xd0) = 0;
++			*reinterpret_cast<uint32_t *>(path + 0xec) = li;
++			path[0x719] = 0;
++			w0 = daldry::gRecN;
++			bool off = setMode("offline");
++			hdmiRegs("offline", w0, daldry::gRecN);
++			if (!off)
++				LOG("dalhdmi: the DAL did not take fb 1 off: restart before anything else");
++		}
++		detect("no monitor", true);
++		daldry::gI2c.on = daldry::gI2c.hpdLow = false;
++		daldry::gRecN = keep;
++		LOG("dalhdmi: result: monitor %s, mode %s; HUBP0 CNTL %x, HUBP1 CNTL %x, OTG1 CONTROL %x", found ? "found" : "NOT found", moded ? "set (dry)" : "not set", mmioRead(0x3ab3),
++		    mmioRead(0x3ab3 + 0xdc), mmioRead(0x5081));
++	}
++	gPresStale = true;
++	gCurStale = true;
++	OSSynchronizeIO();
++	gPresHold = false;
++	dalDisown();
++	freeAll();
++	LOG("dalhdmi: done");
++	daldry::dsync(2000);
++}
+ void curThread(void *boot, wait_result_t) {
+ 	if (boot) {
+ 		if (curTry(0)) {
+@@ -12140,6 +12481,7 @@ void dalCursorProbe() { gopfb::cursorProbe(); }  // 0158
+ void dalAperProbe() { gopfb::apertureProbe(); }  // 0161
+ void dalAgdcProbe() { gopfb::agdcProbe(); }  // 0163
+ void dalEnableProbe() { gopfb::enableProbe(); }  // 0166
++void dalHdmiProbe() { gopfb::hdmiProbe(); }  // 0173
+ void dalCursorTest() {  // 0159; 0160: for good with the boot-arg, on its own thread
+ 	if (checkKernelArgument("-rmbdalcur"))
+ 		gopfb::curStart(false);
+-- 
+2.50.1 (Apple Git-155)
+
