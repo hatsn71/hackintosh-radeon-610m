@@ -61,6 +61,7 @@
 #   dalhdmi    -rmbdalhdmi    0176  with dalpres, dalscflip and hdmiout: macOS' flips of the HDMI display through Apple's presenter
 #                                   (gopfb off, step 5)
 #   dalhcur    -rmbdalhcur    0177  with dalhdmi and hwcursor: the HDMI display's cursor through Apple's DAL (gopfb off, step 5)
+#   dalbl      -rmbdalbl      0178  with dalpres: the panel's brightness through Apple's DAL (gopfb off, step 5)
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -101,6 +102,7 @@ feature_arg() {
     dalcursc) echo "-rmbdalcursc 172" ;;
     dalhdmi) echo "-rmbdalhdmi 176" ;;
     dalhcur) echo "-rmbdalhcur 177" ;;
+    dalbl) echo "-rmbdalbl 178" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -113,13 +115,13 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,67p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,68p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,67p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,68p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
@@ -161,7 +163,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur dalapt dalagdc dalen dalscflip dalschdmi dalcursc dalhdmi dalhcur agdctrace; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur dalapt dalagdc dalen dalscflip dalschdmi dalcursc dalhdmi dalhcur dalbl agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done
