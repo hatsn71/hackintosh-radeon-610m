@@ -1,0 +1,238 @@
+From 1380e0f1790a6cc33ac62aaa018a9f56652e7cfb Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:18:19 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=K, Apple's cursor read and dry
+
+gopfb off, step 5: fb 0's AmdCursor, its two image buffers in Apple's
+reserved VRAM (AmdDeviceMemoryManager selectors, compared with gopfb's own
+areas), its descriptor and the DAL helper are read; the DAL's
+setCursorImage and setCursorPosition (on, off) run in the dry window with
+Apple's first buffer and the cursor's position now, every write listed.
+Nothing writes VRAM or a register.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 165 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 164 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index bb56d4d..e22705a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2897,6 +2897,7 @@ void dalAppleFbProbe(int how);  // 0134, after gopfb (0136: 0 = a, 1 = set up an
+ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
++void dalCursorProbe();  // 0158
+ void dalVblTest();  // 0151
+ void dalPresenterProbe(bool show);  // 0153, 0154
+ void dalPresenterLive();  // 0155
+@@ -2943,7 +2944,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2958,6 +2959,10 @@ void watch(void *, wait_result_t) {
+ 			dalPresenterLive();
+ 			continue;
+ 		}
++		if (v == 'K') {  // 0158: reads, and the DAL's cursor calls dry (the presenter's filter keeps cursor registers out)
++			dalCursorProbe();
++			continue;
++		}
+ 		if (v >= 0 && dalPresenterBusy()) {  // 0156: every other request runs Apple's DAL code dry and would change what the DAL believes
+ 			LOG("daldry: refused: Apple's presenter is live (rmb-dal=N puts gopfb back until the next boot)");
+ 			continue;
+@@ -4741,6 +4746,7 @@ constexpr uint32_t DescTimingOff = 0x2c;  // IOFBDisplayModeDescription: info 0x
+ mach_vm_address_t gfbOrgSetMode, gfbOrgVrr;
+ mach_vm_address_t gfbRegPipeIrq, gfbUnregPipeIrq;  // 0150
+ mach_vm_address_t gfbPresCreate, gfbPresHandle;    // 0153
++mach_vm_address_t gfbSelName;                      // 0158: AmdDeviceMemoryManager::stringifySelector (static)
+ // Patch 0151: Apple's vblank and vupdate handlers, counted with the time between two and OTG0's scan line. A source that
+ // is not acknowledged (no pause between interrupts) is switched off here.
+ struct VblCount {
+@@ -9828,6 +9834,160 @@ void step5Probe() {
+ 	LOG("dalpipe: done");
+ 	daldry::dsync(2000);
+ }
++// Patch 0158 (rmb-dal=K): gopfb off, step 5: Apple's cursor, read and dry. fb 0's AmdCursor (fb +0x8a00) keeps two image
++// buffers in Apple's reserved VRAM (AmdDeviceMemoryManager selectors 1 + 2 * index and the next, 256 KB each, laid out by
++// intializeReservedVram from offset 0: cursors 1-12 in the first 3 MB, 13 and 14 1 MB each, 15 4 KB, 0 = all 7 MB).
++// setCursorImage: saveCursorImage converts macOS' image (IOFramebuffer::convertCursorImage) and copies it into the buffer
++// with the CPU, commitCursorUpdates hands the descriptor (+0x138: index, size +0x14 / +0x18, depth +0x20, GPU address +0x28
++// = AsicInfo::getFbLocationBase + the buffer's offset) to AmdDalHelper::setCursorImage. setCursorState: saveCursorPosition
++// (x +4, y +8, hot spot +0xc / +0x10, on +0x1c) and, with no presenter at fb +0x8a28, commitCursorPosition: an interrupt
++// event source on the cursor's own work loop runs deferredCursorUpdate -> AmdDalHelper::setCursorPosition.
++// Nothing here writes VRAM or a register: the layout is read and compared with gopfb's own areas (the GOP console from
++// VRAM 0, the DMCUB windows up to +0xC70000, the cursor slots of fb 1 / fb 0 at +14 / +15 MB, macOS' console at +16 MB),
++// then the DAL's setCursorImage and setCursorPosition run in the dry window with Apple's first buffer and the position
++// the cursor has now, and every write they would make is listed.
++void cursorProbe() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	auto b = [](uint64_t p, uint32_t o) { return p ? static_cast<uint32_t>(*reinterpret_cast<volatile uint8_t *>(p + o)) : 0xdeu; };
++	auto vfn = [&](uint64_t o, uint32_t slot) { return q(q(o, 0), slot); };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0);
++	if (!gAppleFb0Fwd() || !f || !gWinLock || !daldry::gRec) {
++		LOG("dalcur: refused: fb 0 state kept %d, fb0 %d, lock %d, record %d", gAppleFb0Fwd(), !!f, !!gWinLock, !!daldry::gRec);
++		return;
++	}
++	uint64_t cur = q(f, 0x8a00);
++	if (!cur) {
++		LOG("dalcur: refused: fb0 has no AmdCursor (+0x8a00 NULL)");
++		return;
++	}
++	uint64_t cctl = q(cur, 0x1c8), asic = q(cur, 0x1d8), dmm = q(cur, 0x1e0), dh = q(cur, 0x1e8);
++	uint32_t idx = b(cur, 0x138);
++	bool en = asic && reinterpret_cast<bool (*)(uint64_t)>(vfn(cur, 0x128))(cur);
++	bool hw = cctl && reinterpret_cast<bool (*)(uint64_t)>(vfn(cctl, 0x9c0))(cctl);
++	LOG("dalcur: fb0 AmdCursor: index %u, enabled %u, maximum %ux%u (%u bytes), image saved %u, position owed %u, buffer in use %u; work loop %s, "
++	    "event source %s; controller %s (hardware attached %u), DAL helper %s (fb0's %s, ready %u)",
++	    idx, en, u(cur, 0x110), u(cur, 0x114), u(cur, 0x11c), b(cur, 0x155) & 1, b(cur, 0x156) & 1, b(cur, 0x168), q(cur, 0x1b8) ? "there" : "NULL",
++	    q(cur, 0x1c0) ? "there" : "NULL", cctl == ctrl ? "fb0's" : cctl ? "ANOTHER" : "NULL", hw, dh ? "there" : "NULL", dh == q(f, 0x8a50) ? "same" : "DIFFERENT",
++	    dh ? b(dh, 0x2cc) & 1 : 0);
++	if (!asic || !dmm || !dh) {
++		LOG("dalcur: refused: AsicInfo %d, memory manager %d, DAL helper %d", !!asic, !!dmm, !!dh);
++		return;
++	}
++	uint64_t loc = reinterpret_cast<uint64_t (*)(uint64_t)>(vfn(asic, 0x178))(asic), base = gMode.fbBaseMc;
++	LOG("dalcur: getFbLocationBase %llx; gopfb: VRAM base (MC) %llx, console phys %llx, %u x %u rows of %u bytes (%llx bytes)", loc, base, gMode.consolePhys,
++	    gMode.w, gMode.h, gMode.rowBytes, static_cast<uint64_t>(gMode.rowBytes) * gMode.h);
++	// gopfb's VRAM areas (offsets from VRAM base)
++	struct Area {
++		uint64_t a, e;
++		const char *name;
++	} areas[] = {
++	    {0, static_cast<uint64_t>(gMode.rowBytes) * gMode.h, "the GOP console"},
++	    {0, 0xC70000, "the DMCUB windows (end)"},
++	    {CurVramOff1, CurVramOff1 + CurSlots * CurBytes, "gopfb's fb1 cursor slots"},
++	    {CurVramOff, CurVramOff + CurSlots * CurBytes, "gopfb's fb0 cursor slots"},
++	    {FbOffset, FbOffset + 0x800000, "macOS' console (ATY,fb_offset)"},
++	};
++	auto where = [&](uint64_t mc, uint64_t len, char *out, size_t n) {
++		out[0] = 0;
++		if (mc < base) {
++			snprintf(out, n, "below VRAM base");
++			return;
++		}
++		uint64_t o = mc - base;
++		size_t k = static_cast<size_t>(snprintf(out, n, "VRAM +%llx", o));
++		for (auto &ar : areas)
++			if (o < ar.e && o + len > ar.a && k < n)
++				k += static_cast<size_t>(snprintf(out + k, n - k, ", overlaps %s", ar.name));
++		if (o >= NdrvReserve && k < n)
++			snprintf(out + k, n - k, ", PAST the 16 MB gopfb reserves ('fbrs')");
++	};
++	char wbuf[200];
++	for (uint32_t sel = 0; sel < 16; sel++) {
++		uint64_t off = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(dmm, 0x140))(dmm, sel);
++		uint64_t ptr = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(dmm, 0x148))(dmm, sel);
++		uint64_t len = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(dmm, 0x150))(dmm, sel);
++		auto nm = gfbSelName ? reinterpret_cast<const char *(*)(uint32_t)>(gfbSelName)(sel) : nullptr;
++		where(loc + off, len ? len : 1, wbuf, sizeof(wbuf));
++		LOG("dalcur: reserved %u (%s): offset %llx, length %llx, mapped %s; %s", sel, nm ? nm : "?", off, len, ptr ? "yes" : "no", wbuf);
++	}
++	for (uint32_t i = 0; i < 2; i++) {
++		uint64_t d = cur + 0x10 + i * 0x68, len = q(cur, 0xe0 + i * 0x18), off = q(cur, 0xe8 + i * 0x18), ptr = q(cur, 0xf0 + i * 0x18);
++		uint32_t nz = 0, first = 0;
++		if (ptr && len && len <= 0x100000)
++			for (uint64_t a = 0; a < len; a += 4) {
++				uint32_t v = *reinterpret_cast<volatile uint32_t *>(ptr + a);
++				if (v && !nz++)
++					first = static_cast<uint32_t>(a);
++			}
++		where(loc + off, len ? len : 1, wbuf, sizeof(wbuf));
++		LOG("dalcur: buffer %u: format %u.%u %ux%u, %u bits, mask %u, colours %u, flags %x; offset %llx, length %llx; %u words not 0 (first at +%x); %s", i,
++		    u(d, 0) & 0xffff, u(d, 0) >> 16, u(d, 8), u(d, 4), u(d, 0xc), u(d, 0x10), u(d, 0x14), u(d, 0x20), off, len, nz, first, wbuf);
++	}
++	LOG("dalcur: descriptor (+0x138): %x %x %x %x %x %x %x %x %x %x %x %x; cursor info (+0x170): %x %x %x %x %x", u(cur, 0x138), u(cur, 0x13c), u(cur, 0x140),
++	    u(cur, 0x144), u(cur, 0x148), u(cur, 0x14c), u(cur, 0x150), u(cur, 0x154), u(cur, 0x158), u(cur, 0x15c), u(cur, 0x160), u(cur, 0x164), u(cur, 0x170),
++	    u(cur, 0x174), u(cur, 0x178), u(cur, 0x17c), u(cur, 0x180));
++	constexpr uint32_t D = 0x34C0;
++	uint32_t pos = mmioRead(D + 0x67c), hot = mmioRead(D + 0x67d), ctl = mmioRead(D + 0x678), size = mmioRead(D + 0x67b);
++	LOG("dalcur: HUBP0 cursor now (gopfb's): CONTROL %x SURFACE %x_%x SIZE %x POSITION %x HOT_SPOT %x DST_OFFSET %x, CNVC_CUR0 %x, HUBPREQ0 CURSOR_SETTINGS %x, "
++	    "lock %x; %u images, %u moves",
++	    ctl, mmioRead(D + 0x67a), mmioRead(D + 0x679), size, pos, hot, mmioRead(D + 0x67f), mmioRead(D + 0xcf1), mmioRead(D + 0x65c), mmioRead(CurLockReg),
++	    gCurImages, gCurMoves);
++	if (!(b(dh, 0x2cc) & 1)) {
++		LOG("dalcur: no dry calls: the DAL helper is not ready (+0x2cc)");
++		return;
++	}
++	// AmdFbCursorDescriptor, 0x30 bytes, as Apple's at +0x138
++	alignas(8) uint8_t d[0x30] {};
++	memcpy(d, reinterpret_cast<const void *>(cur + 0x138), sizeof(d));
++	auto put = [&](uint32_t o, uint32_t v) { memcpy(d + o, &v, 4); };
++	uint32_t w = gCurLastSize >> 16, h = gCurLastSize & 0xffff;
++	if (!w || !h || w > 256 || h > 256)
++		w = h = 64;
++	uint64_t addr = loc + q(cur, 0xe8);
++	d[0] = static_cast<uint8_t>(idx);
++	put(4, pos >> 16 & 0x3fff), put(8, pos & 0x3fff), put(0xc, hot >> 16 & 0xff), put(0x10, hot & 0xff);
++	put(0x14, w), put(0x18, h), put(0x20, 32);
++	memcpy(d + 0x28, &addr, 8);
++	d[0x1c] = 1;
++	auto list = [&](const char *what, uint32_t w0, uint32_t w1) {
++		uint32_t end = w1 < daldry::RecN ? w1 : daldry::RecN, n = 0;
++		for (uint32_t i = w0; i < end && n < 60; i++, n++) {
++			auto &e = daldry::gRec[i];
++			auto m = ::find(e.dal);
++			LOG("dalcur: %s w%u %s%x->%x%s%s: %x -> %x%s (%x)", what, i - w0, e.kind == daldry::KDal ? "" : "raw ", e.dal, e.hw, m ? " " : "", m ? m->name : "",
++			    e.cur, e.out, e.cur == e.out ? " (same)" : "", e.caller);
++			if (n % 40 == 39)
++				daldry::dsync(1000);
++		}
++		LOG("dalcur: %s: %u writes%s", what, w1 - w0, w1 - w0 > 60 ? " (first 60 listed)" : "");
++	};
++	LOG("dalcur: calling the DAL's setCursorImage (%ux%u, 32 bits, address %llx) and setCursorPosition (%u,%u, hot spot %u,%u, on, then off) in the dry window; "
++	    "if the log stops here, it panicked or hung",
++	    w, h, addr, pos >> 16 & 0x3fff, pos & 0x3fff, hot >> 16 & 0xff, hot & 0xff);
++	daldry::dsync(2000);
++	WinCount c {};
++	uint32_t w0 = daldry::gRecN, w1 = w0, w2 = w0, r1 = 0xdead, r2 = 0xdead, r3 = 0xdead;
++	bool ran = inWindow([&] {
++		r1 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(vfn(dh, 0x1a0))(dh, d);
++		w1 = daldry::gRecN;
++		r2 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(vfn(dh, 0x198))(dh, d);
++		w2 = daldry::gRecN;
++		d[0x1c] = 0;
++		r3 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(vfn(dh, 0x198))(dh, d);
++	}, c);
++	LOG("dalcur: setCursorImage %s %x, setCursorPosition on %x, off %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX", ran ? "=" : "NOT RUN", r1, r2, r3,
++	    c.writes, c.iri, c.cmds, c.tables, c.aux);
++	if (ran) {
++		list("image", w0, w1);
++		list("position on", w1, w2);
++		list("position off", w2, daldry::gRecN);
++		daldry::gRecN = w0;
++	}
++	LOG("dalcur: done; HUBP0 cursor after: CONTROL %x SURFACE %x_%x POSITION %x (unchanged: %s)", mmioRead(D + 0x678), mmioRead(D + 0x67a), mmioRead(D + 0x679),
++	    mmioRead(D + 0x67c), mmioRead(D + 0x678) == ctl && mmioRead(D + 0x67b) == size ? "yes" : "NO");
++	daldry::dsync(2000);
++}
+ // Patch 0151 (rmb-dal=V): gopfb off, step 5, first live part: Apple's registerPipeInterrupts with its four writes let through
+ // (HUBPRET0_HUBPRET_INTERRUPT 0x3b33 and OTG0_OTG_GLOBAL_SYNC_STATUS 0x504a, enable and acknowledge), for 10 s. The GPU then
+ // sends pipe 0's vblank and vupdate through the IH ring to Apple's handlers; gopfb's timer thread still serves macOS.
+@@ -10804,6 +10964,7 @@ void displayPresPause(bool pause) { gopfb::gPresPause = pause; }  // 0156: from
+ void dalPresenterProbe(bool show) { gopfb::step5Presenter(show); }  // 0153
+ void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
++void dalCursorProbe() { gopfb::cursorProbe(); }  // 0158
+ void dalSetModeProbe(bool show) { gopfb::step4Probe(show); }  // 0145
+ 
+ // Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
+@@ -11066,6 +11227,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	patcher.clearError();
+ 	gfbPresHandle = patcher.solveSymbol(index, "__ZN29AMDRadeonX6000_AmdFbPresenter18handleTransactionsEP21_AMD_PIPE_TRANSACTION", address, size);
+ 	patcher.clearError();
++	gfbSelName = patcher.solveSymbol(index, "__ZN37AMDRadeonX6000_AmdDeviceMemoryManager17stringifySelectorE25AmdReservedMemorySelector", address, size);  // 0158
++	patcher.clearError();
+ 	{  // 0151: count Apple's handlers (static, interrupt context)
+ 		KernelPatcher::RouteRequest vq[] {
+ 			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28HandleVerticalBlankInterruptEP8OSObjectPv", vblankHandler},
+-- 
+2.50.1 (Apple Git-155)
+

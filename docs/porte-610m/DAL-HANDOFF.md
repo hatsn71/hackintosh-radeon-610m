@@ -184,7 +184,10 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
      from boot, works, also across scaled resolutions (short run). 0157 (`-rmbdaltxni`): `'txni'` is Apple's
      event, fired from the vupdate interrupt once the flip is taken; the presenter's own vupdate handler and its
      post surface update are not run. Works: 19529 of 19529 retired by the interrupt in 11 min, 0 by the timer,
-     at most one frame after the transaction; smooth movement (sleep/wake, HDMI not tested). Next: the cursor.
+     at most one frame after the transaction; smooth movement (sleep/wake, HDMI not tested). Cursor: 0158
+     (`rmb-dal=K`) read Apple's `AmdCursor` (never initialized here: `setupCursors` is in the controller's `powerUp`) and its
+     buffers (Apple's reserved VRAM from +0), and ran the DAL's cursor calls dry; 0159 (`rmb-dal=X`) ran it live for 60 s:
+     right on the panel; 0160 (`-rmbdalcur`) for good, unscaled and without the HDMI mirror: works from the login window. Next: the aperture.
      Night Shift needs linearization, matrix and gamma together. `rmb-dal=I` refuses
      while `-rmbdalvbl` is on (0153): it would unregister the live interrupts. Do not route a function with a RIP-relative instruction in its first bytes when its original is needed.
 
