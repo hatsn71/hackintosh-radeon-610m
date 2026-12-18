@@ -1,0 +1,209 @@
+From fec1f09a30472f48c54087b6659213c535026d93 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:57:16 +0700
+Subject: [PATCH] RembrandtGfx: Apple's cursor in a scaled resolution
+ (-rmbdalcursc)
+
+Until now gopfb took the cursor back whenever the panel was scaled. The
+DAL wants positions in the panel's pixels and turns them into the
+surface's, rounding down; Apple's own transform rounds down as well, which
+together is a pixel off at most places. The position is rounded up here,
+so the DAL gets back to macOS' own.
+
+Apple takes the cursor once the presenter has shown the DAL the mode, and
+only if six positions computed in the dry window come out right. Live,
+CURSOR_POSITION is compared with macOS' position while it stands still;
+half a second beside it, or three refusals, leave the cursor to gopfb in
+that mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 112 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 106 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index a48f507..6c378fd 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -11663,7 +11663,35 @@ struct CurStat {
+ CurStat gCS;
+ uint64_t gCurObj, gCurDh;
+ volatile bool gCurAppleImg, gCurOwedImg;
+-bool curPlain() { return !gHdmiMirror && (!gScOn || (!gScCur && !gScTgt && !gScForce && !(gPresSc && gPresOn && gPresScIdx))); }  // 0169: the DAL's plane too
++// Patch 0172 (-rmbdalcursc, with -rmbdalcur and -rmbdalscflip): gopfb off, step 5: Apple's cursor in a scaled resolution too, once
++// the presenter has shown the DAL the mode (0169). The DAL takes positions in the panel's pixels and turns them into the
++// surface's (the cursor is drawn before the scaler); Apple's setCursorState hands it the position times panel / surface, rounded
++// down, so both roundings together can put the cursor a pixel off. Here it is rounded up, and the DAL gets back to macOS' own
++// position; left of or above the screen the part cut off is in the surface's pixels already. Each time before Apple takes the
++// cursor, curScProbe has the DAL compute a few positions in the dry window, and what it would write must be macOS' position.
++bool gCurSc;
++volatile uint32_t gCurScIdx;      // the program (gScProg) Apple's positions are for, 0 = unscaled
++uint32_t gCurScTry[ScProgMax];    // refused this often: 3 = gopfb keeps the cursor in this mode
++volatile uint32_t gCurScMoves;
++uint32_t gCurScLooks, gCurScOff;  // live: looks at CURSOR_POSITION, not macOS' position
++volatile bool gCurScPlain;        // the DAL took the position as it is: nothing to turn round
++SInt32 curScale(SInt32 v, uint32_t panel, uint32_t surface) {
++	return gCurScPlain || v <= 0 || !surface || surface >= panel ? v : static_cast<SInt32>((static_cast<uint64_t>(v) * panel + surface - 1) / surface);
++}
++SInt32 curScaleX(SInt32 x) { uint32_t i = gCurScIdx; return i && i < ScProgMax ? curScale(x, gScProg[0].w, gScProg[i].w) : x; }
++SInt32 curScaleY(SInt32 y) { uint32_t i = gCurScIdx; return i && i < ScProgMax ? curScale(y, gScProg[0].h, gScProg[i].h) : y; }
++bool curPlain() {  // Apple may have the cursor
++	if (gHdmiMirror)
++		return false;
++	if (!gScOn)
++		return true;
++	uint32_t idx = gScCur;
++	if (idx != gScTgt || gScForce)
++		return false;
++	if (!idx)
++		return !(gPresSc && gPresOn && gPresScIdx);  // 0169: the DAL's plane too
++	return gCurSc && gPresSc && gPresOn && !gPresStale && gPresScIdx == idx && idx < ScProgMax && gCurScTry[idx] < 3;  // 0172
++}
+ // fn in the cursor window on this thread; false if it cannot run here (not preemptible, window busy).
+ template <typename F>
+ bool curWin(F fn, bool wait) {
+@@ -11765,7 +11793,8 @@ void curAppleState(SInt32 x, SInt32 y, bool visible, IOReturn ours) {
+ 		return;
+ 	auto save = reinterpret_cast<uint32_t (*)(uint64_t, int, int, bool, const void *)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x158));
+ 	auto commit = reinterpret_cast<uint32_t (*)(uint64_t)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x160));
+-	save(gCurObj, x, y, visible && ours == kIOReturnSuccess, nullptr);
++	save(gCurObj, curScaleX(x), curScaleY(y), visible && ours == kIOReturnSuccess, nullptr);
++	gCurScMoves += gCurScIdx != 0;
+ 	commit(gCurObj);  // -> the cursor's event source -> curDeferred on its work loop
+ 	gCS.moves++;
+ }
+@@ -11806,6 +11835,8 @@ void curStats(const char *when) {
+ 	    "position %llu / %llu; %u cursor writes live, %u kept out",
+ 	    when, gCS.imgs, n, gCS.imgOurs, gCS.imgFail, gCS.owedImg, gCS.hides, gCS.moves, m, gCS.retried, gCS.ctx, gCS.busy, gCS.stuck, gCS.errs,
+ 	    n ? gCS.nsImg / n / 1000 : 0ULL, gCS.nsImgMax / 1000, m ? gCS.nsPos / m / 1000 : 0ULL, gCS.nsPosMax / 1000, daldry::gCurLiveN, daldry::gCurOutN);
++	if (gCurSc)  // 0172
++		LOG("dalcurx: %s: scaled: %u moves by Apple, looked at %u times, %u times not at macOS' position", when, gCurScMoves, gCurScLooks, gCurScOff);
+ 	for (uint32_t i = 0; i < 8 && i < daldry::gCurOutN; i++)
+ 		LOG("dalcurx: %s: kept out %x = %x", when, daldry::gCurOutReg[i], daldry::gCurOutVal[i]);
+ }
+@@ -11837,8 +11868,54 @@ bool curTry(int how) {  // as presTry
+ 	opts->release();
+ 	return there;
+ }
++// 0172: the DAL's setCursorPosition dry for a few places of the mode: CURSOR_POSITION must come out as macOS' position.
++bool curScProbe(uint32_t idx) {
++	auto &p = gScProg[idx];
++	const SInt32 at[][2] = {{1, 1}, {4, 3}, {static_cast<SInt32>(p.w / 2 + 1), static_cast<SInt32>(p.h / 2 + 1)}, {static_cast<SInt32>(p.w - 2), static_cast<SInt32>(p.h - 2)}, {-3, 7}, {101, 52}};
++	constexpr uint32_t N = arrsize(at), Pos = 0x3b3c, Hot = 0x3b3d;
++	uint32_t pos[N] {}, hot[N] {}, rr[N] {}, good = 0;
++	gCurScIdx = idx;
++	gCurScPlain = gCurScTry[idx] & 1;  // the second try: the position as it is
++	auto fn = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurDh) + 0x198));
++	WinCount c {};
++	bool ran = inWindow([&] {
++		for (uint32_t i = 0; i < N; i++) {
++			alignas(16) uint8_t d[0x40];  // a copy of Apple's descriptor (+0x138): +4 / +8 position, +0xc / +0x10 the part cut off, +0x1c on
++			memcpy(d, reinterpret_cast<void *>(gCurObj + 0x138), 0x30);
++			bzero(d + 0x30, 0x10);
++			SInt32 x = curScaleX(at[i][0]), y = curScaleY(at[i][1]);
++			auto u = reinterpret_cast<uint32_t *>(d);
++			u[1] = x > 0 ? static_cast<uint32_t>(x) : 0, u[2] = y > 0 ? static_cast<uint32_t>(y) : 0;
++			u[3] = x < 0 ? static_cast<uint32_t>(-x) : 0, u[4] = y < 0 ? static_cast<uint32_t>(-y) : 0;
++			d[0x1c] = 1;
++			rr[i] = fn(gCurDh, reinterpret_cast<uint64_t>(d));
++			daldry::get(Pos, pos[i]);
++			daldry::get(Hot, hot[i]);
++		}
++	}, c);
++	for (uint32_t i = 0; i < N; i++) {
++		uint32_t x = at[i][0] > 0 ? static_cast<uint32_t>(at[i][0]) : 0, y = static_cast<uint32_t>(at[i][1]), hx = at[i][0] < 0 ? static_cast<uint32_t>(-at[i][0]) : 0;
++		good += ran && !rr[i] && pos[i] == (x << 16 | y) && hot[i] == hx << 16;
++	}
++	bool ok = good == N;
++	if (!ok) {
++		gCurScTry[idx]++;
++		gCurScIdx = 0;
++	}
++	static uint32_t n;
++	if (n++ < 20 || !ok)
++		LOG("dalcurx: scaled, dry: %ux%u: %u of %u positions come out as macOS' own (%u writes, %u DMUB): {%d,%d} -> %u,%u hot %x; {%d,%d} -> %u,%u; {%d,%d} -> %u,%u; {%d,%d} -> %u,%u hot %x; given %s -> %s",
++		    p.w, p.h, good, N, c.writes, c.cmds, at[0][0], at[0][1], pos[0] >> 16, pos[0] & 0xffff, hot[0], at[2][0], at[2][1], pos[2] >> 16, pos[2] & 0xffff, at[3][0], at[3][1], pos[3] >> 16,
++		    pos[3] & 0xffff, at[4][0], at[4][1], pos[4] >> 16, pos[4] & 0xffff, hot[4], gCurScPlain ? "as they are" : "in the panel's pixels", ok ? "Apple's cursor" : "gopfb's cursor");
++	return ok;
++}
+ // Apple takes the cursor: the last image macOS sent and the last position, through the DAL.
+ bool curOn() {
++	uint32_t idx = gScOn ? gScCur : 0;  // 0172
++	if (!idx)
++		gCurScIdx = 0;
++	else if (!curScProbe(idx) || !curPlain())
++		return false;
+ 	OSSynchronizeIO();
+ 	gCurApple = true;
+ 	OSSynchronizeIO();
+@@ -11846,7 +11923,7 @@ bool curOn() {
+ 	bool ok = curSaveImg(gCurLastImage) && curCommitImg(true);
+ 	if (ok) {
+ 		auto save = reinterpret_cast<uint32_t (*)(uint64_t, int, int, bool, const void *)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x158));
+-		save(gCurObj, gCurLastX, gCurLastY, gCurLastVis, nullptr);
++		save(gCurObj, curScaleX(gCurLastX), curScaleY(gCurLastY), gCurLastVis, nullptr);
+ 		curDalPos(true);
+ 		*reinterpret_cast<volatile uint8_t *>(gCurObj + 0x156) = 0;
+ 		gCurStarts++;
+@@ -11899,17 +11976,20 @@ void curRun(bool forever) {
+ 	gCurObj = cur, gCurDh = dh;
+ 	gCurStarts = gCurStops = 0;
+ 	gCurStale = false;
++	gCurSc = forever && gScOn && checkKernelArgument("-rmbdalcursc");  // 0172
++	gCurScIdx = 0, gCurScMoves = 0, gCurScLooks = gCurScOff = 0;
++	bzero(gCurScTry, sizeof(gCurScTry));
+ 	LOG("dalcurx: Apple's cursor live %s (image %p, position %d,%d, %s); gopfb's CONTROL %x SURFACE %x_%x; if the log stops here, it panicked or hung",
+ 	    forever ? "for good (-rmbdalcur)" : "for 60 s", gCurLastImage, gCurLastX, gCurLastY, gCurLastVis ? "visible" : "hidden", mmioRead(D + 0x678), mmioRead(D + 0x67a),
+ 	    mmioRead(D + 0x679));
+ 	daldry::dsync(2000);
+-	bool plain = curPlain() && !gPresPause, ok = plain ? curOn() : forever;
++	bool plain = curPlain() && !gPresPause, ok = plain ? curOn() || (forever && gScOn && gScCur) : forever;
+ 	LOG("dalcurx: first image %s; HUBP0 now CONTROL %x SURFACE %x_%x SIZE %x POSITION %x HOT_SPOT %x DST_OFFSET %x, CNVC %x; Apple's descriptor %ux%u, %u bits, address %llx",
+ 	    !plain && ok ? "not yet (scaled, HDMI mirror or sleep): gopfb keeps the cursor until then" : ok ? "on Apple's buffer" : "FAILED", mmioRead(D + 0x678), mmioRead(D + 0x67a), mmioRead(D + 0x679), mmioRead(D + 0x67b), mmioRead(D + 0x67c), mmioRead(D + 0x67d),
+ 	    mmioRead(D + 0x67f), mmioRead(D + 0xcf1), u(cur, 0x14c), u(cur, 0x150), u(cur, 0x158), q(cur, 0x160));
+ 	const char *why = ok ? (forever ? "rmb-dal=N" : "60 s") : "the first image failed";
+ 	uint64_t t0 = mach_absolute_time(), ns = 0, nextStat = 10;
+-	uint32_t errBase = gCS.errs, hold = 0;
++	uint32_t errBase = gCS.errs, hold = 0, off = 0;
+ 	while (ok) {
+ 		IOSleep(gCurApple ? 50 : 100);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+@@ -11938,7 +12018,8 @@ void curRun(bool forever) {
+ 			if (want && gCurImage && ++hold >= 3) {  // 0.3 s unscaled again
+ 				bool on = curOn();
+ 				if (gCurStarts <= 20 || !on)
+-					LOG("dalcurx: %s: Apple has the cursor again: %s", tag, on ? "ok" : "FAILED, gopfb keeps it");
++					LOG("dalcurx: %s: Apple has the cursor again%s: %s", tag, gCurScIdx ? " (scaled)" : "", on ? "ok" : "FAILED, gopfb keeps it");
++				off = 0;
+ 				if (!on)
+ 					gCS.errs++, hold = 0;
+ 			}
+@@ -11956,6 +12037,25 @@ void curRun(bool forever) {
+ 			*reinterpret_cast<volatile uint8_t *>(cur + 0x156) = 0;
+ 			gCS.retried++;
+ 		}
++		if (uint32_t idx = gCurScIdx) {  // 0172: is it where macOS put it?
++			SInt32 x = gCurLastX, y = gCurLastY;
++			bool still = gCurLastVis && gCurAppleImg && !(*reinterpret_cast<volatile uint8_t *>(cur + 0x156) & 1);
++			uint32_t at = mmioRead(D + 0x67c), want2 = (x > 0 ? static_cast<uint32_t>(x) : 0) << 16 | (y > 0 ? static_cast<uint32_t>(y) : 0);
++			OSSynchronizeIO();
++			if (still && x == gCurLastX && y == gCurLastY && x < static_cast<SInt32>(gScProg[idx].w) && y < static_cast<SInt32>(gScProg[idx].h)) {
++				gCurScLooks++;
++				if (at == want2) {
++					off = 0;
++				} else {
++					gCurScOff++;
++					if (++off >= 10) {  // half a second beside it
++						LOG("dalcurx: scaled: the cursor is at %u,%u, macOS has it at %d,%d: gopfb's cursor in this mode", at >> 16, at & 0xffff, x, y);
++						gCurScTry[idx] = 3;
++						off = 0;
++					}
++				}
++			}
++		}
+ 		if (sec >= nextStat) {
+ 			curStats(forever ? (nextStat == 10 ? "after 10 s" : nextStat == 60 ? "after 1 min" : "every 10 min") : (nextStat == 10 ? "after 10 s" : "after 30 s"));
+ 			nextStat = forever ? (nextStat == 10 ? 60 : nextStat + 600) : (nextStat == 10 ? 30 : 1000);
+-- 
+2.50.1 (Apple Git-155)
+
