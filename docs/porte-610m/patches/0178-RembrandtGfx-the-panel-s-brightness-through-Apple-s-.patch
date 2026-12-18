@@ -1,0 +1,376 @@
+From f9622903f7f94aca3586216d5ad31b9ac499920e Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:25:37 +0700
+Subject: [PATCH] RembrandtGfx: the panel's brightness through Apple's DAL
+ (-rmbdalbl)
+
+Apple's framebuffer has no 'bklt', so macOS' level still arrives at
+gopfb, but the DAL's eDP link has a panel control whose
+dce_driver_set_backlight works the PWM itself. The kext calls it with
+macOS' level, in a window that lets only the expected duty and the group
+lock through. It uses the 4 fraction bits gopfb left 0.
+
+It takes over once fb 0's presenter runs and five levels came out right
+dry. gopfb writes the level during a mode switch, when the window is busy
+or the PWM not readable, and for the rest of the boot after three errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 272 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 269 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 5e0daf5..f4985c4 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -40,6 +40,7 @@ const DcnRemap *find(uint32_t reg) {
+ // 3.1.2, where they live in PWRSEQ0 (seg2 0x2f19-0x2f1c). Not in dcnremap.hpp: the names differ, so
+ // scripts/dcn-remap.py can't pair them. LVTMA_PWRSEQ_CNTL/STATE stay unmapped on purpose (eDP power
+ // sequencing works as is). -rmbabm: no remap.
++constexpr uint32_t BlPwmCntl = 0x34C0 + 0x2f19, BlPwmPeriod = BlPwmCntl + 2, BlPwmLock = BlPwmCntl + 3;
+ bool gKeepAbm;
+ 
+ uint32_t remap(uint32_t reg, bool write) {
+@@ -758,6 +759,9 @@ extern volatile bool gPres;  // 0155
+ bool presReg(uint32_t hw);
+ extern volatile bool gCurWin;  // 0159
+ bool curReg(uint32_t hw);
++extern volatile bool gBlWin;  // 0178
++bool blReg(uint32_t hw);
++uint32_t blRead(uint32_t hw);
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
+ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v);
+ // 0128: the Apple callers of a register access in trail mode: the return addresses on the frame-pointer
+@@ -806,6 +810,10 @@ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 		return false;  // 0155: what the presenter writes for real it also reads for real
+ 	if (gCurWin && curReg(hw))
+ 		return false;  // 0159: the same for Apple's cursor
++	if (gBlWin && blReg(hw)) {  // 0178
++		v = blRead(hw);
++		return true;
++	}
+ 	if (dal >= PgFirst && dal <= PgLast && isPgStatus(dal - Seg2)) {
+ 		uint32_t cfg;
+ 		if (get(remapFwd(dal - 1), cfg)) {
+@@ -1029,6 +1037,38 @@ void curWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 	if (n < 8)
+ 		gCurOutReg[n] = hw, gCurOutVal[n] = val;
+ }
++// Patch 0178 (-rmbdalbl): the window of one dce_driver_set_backlight call. The DAL reads PWRSEQ0's PWM registers from the
++// hardware, except the group lock: that is what it last wrote itself, with nothing pending, so it does not wait up to a PWM
++// period in here. Two writes get through: the duty, when it is the one the kext works out for this level and no other bit
++// changes, and the group lock's own bits (0 and 31). Anything else is counted and goes nowhere, and dry nothing gets through.
++volatile bool gBlWin;
++struct BlCall {
++	uint32_t cntl, lock, want, tol;  // set by the caller: the registers as they are, the duty to expect
++	bool dry;
++	uint32_t out, outs, locks, bad, badReg, badVal;  // what the DAL wrote
++};
++BlCall gBlC;
++bool blReg(uint32_t hw) { return hw == BlPwmCntl || hw == BlPwmCntl + 1 || hw == BlPwmPeriod || hw == BlPwmLock; }
++uint32_t blRead(uint32_t hw) { return hw == BlPwmLock ? gBlC.lock & ~0x100u : mmioRead(hw); }
++void blWrite(uint32_t kind, uint32_t hw, uint32_t val) {
++	auto &c = gBlC;
++	if (kind == KDal && hw == BlPwmLock && !((val ^ c.lock) & ~0x80000101u)) {
++		c.lock = val, c.locks++;
++		if (!c.dry)
++			liveWrite(hw, val & ~0x100u);
++		return;
++	}
++	if (kind == KDal && hw == BlPwmCntl && !((val ^ c.cntl) >> 16)) {
++		uint32_t d = val & 0xffff;
++		if ((d > c.want ? d - c.want : c.want - d) <= c.tol) {
++			c.out = val, c.outs++;
++			if (!c.dry)
++				liveWrite(hw, val);
++			return;
++		}
++	}
++	c.bad++, c.badReg = hw, c.badVal = val;
++}
+ // A write in the window: shadowed and recorded, never written (0131: unless live, see above).
+ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	if (gSpWatch) {  // 0145
+@@ -1036,6 +1076,10 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 		if (d > gSpMax && d < 0x10000)
+ 			gSpMax = d;
+ 	}
++	if (gBlWin) {  // 0178
++		blWrite(kind, hw, val);
++		return;
++	}
+ 	if (gPres) {  // 0155
+ 		presWrite(kind, hw, val);
+ 		return;
+@@ -1253,7 +1297,6 @@ bool gKeepFams;
+ // Rembrandt firmware (no ABM SET_PIPE), so program the PWM like Linux dce_driver_set_backlight and
+ // NULL the cmd (-rmbabm: pass it). level = u16.16 duty, 0x10000 = full; kept >= 2% so the panel
+ // never goes dark.
+-constexpr uint32_t BlPwmCntl = 0x34C0 + 0x2f19, BlPwmPeriod = BlPwmCntl + 2, BlPwmLock = BlPwmCntl + 3;
+ 
+ // After S3 the DMUB firmware owns PWRSEQ0 (auto-1022-1102: the whole block reads 0 and ignores CPU and
+ // host writes; PWRSEQ1 stays writable), the DCN3.1 way: Linux always drives the panel PWM through DMUB
+@@ -4581,13 +4624,16 @@ void bkltGet(uintptr_t *value) {
+ 		LOG("bl: bklt get -> %lu of %u", value[0], BkltMax);
+ }
+ 
++bool (*gBlDal)(uint32_t level);  // 0178: the DAL's own routine, null without -rmbdalbl; false = not now, gopfb writes it
+ void bkltSet(uintptr_t value) {
+ 	uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
+ 	gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
+ 	static uint32_t logged;
+ 	if (logged++ < 40)
+ 		LOG("bl: bklt set %lu", value);
+-	setBacklight(static_cast<uint32_t>((uint64_t)v * 0x10000 / BkltMax));
++	uint32_t level = static_cast<uint32_t>((uint64_t)v * 0x10000 / BkltMax);
++	if (!gBlDal || !gBlDal(level))
++		setBacklight(level);
+ }
+ 
+ IOReturn wrapGetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t *value) {
+@@ -4953,6 +4999,7 @@ volatile bool gVblStorm, gVblTest;
+ volatile bool gVblLive;  // 0152: 'vbl ' comes from the GPU's interrupt (Apple's event), not from gopfb's timer thread
+ void presBoot();  // 0156
+ void hd1Boot();  // 0176
++void blBoot();  // 0178
+ bool hd1Txn(const uint64_t *t);
+ bool hd1There();
+ void hd1Leave(bool owned, const char *why);
+@@ -6000,7 +6047,7 @@ IOReturn enable(void *fb) {
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+ 		dalEnableRest(fb);  // 0167: nothing without -rmbdalen
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+-		vblLive(fb), presBoot(), curBoot(), hd1Boot();  // 0160: -rmbdalcur. 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '. 0156: -rmbdalpres
++		vblLive(fb), presBoot(), curBoot(), hd1Boot(), blBoot();  // 0160: -rmbdalcur. 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '. 0156: -rmbdalpres
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+ }
+ 
+@@ -13363,6 +13410,225 @@ struct Hd1Watch {
+ 	}
+ };
+ Hd1Watch gH1W;
++// Patch 0178 (-rmbdalbl, with -rmbdalpres): gopfb off, step 5: the panel's brightness through Apple's DAL. Apple's framebuffer has no
++// 'bklt', so macOS' level still arrives at gopfb, and the way dc_link_set_backlight_level takes ends in DMUB ABM commands this firmware
++// was never set up for. But the eDP link has the DAL's panel control (link +0x150) with dce_driver_set_backlight, which works the PWM
++// itself: it is called with macOS' level, in a window of its own (daldry::blWrite). It uses the 4 fraction bits of the duty that gopfb
++// leaves 0, so the steps are 16 times finer. A thread takes over once fb 0's presenter runs and four levels and macOS' came out right
++// dry, and looks at the register twice a second: if it is not what the DAL wrote, gopfb writes it. Three errors: gopfb's for this boot.
++struct {
++	volatile bool ready, off;
++	volatile uint32_t level, last;  // macOS' level (u16.16); BL_PWM_CNTL as the DAL left it, 0 = gopfb wrote last
++	volatile uint32_t sets, gop, later, busy, dead, errs, row, lost, n;
++	volatile uint64_t ns, nsMax;
++} gBlS;
++uint64_t blPanelCntl() {
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0u; };
++	uint64_t dc = hd1Q(hd1Q(hd1Dal(), 0x48), 0x648);
++	uint32_t links = u(dc, 0x378) & 0xff;
++	for (uint32_t i = 0; i < links && i < 8; i++) {
++		uint64_t l = hd1Q(dc, 0x380 + 8 * i);
++		if (!l || u(l, 0x38) != 0x80 || hd1Q(l, 0x140) != dc)  // SIGNAL_TYPE_EDP
++			continue;
++		uint64_t pc = hd1Q(l, 0x150), regs = hd1Q(pc, 0x28), shift = hd1Q(pc, 0x30), mask = hd1Q(pc, 0x38);
++		constexpr uint32_t Navi = 0x34C0 + 0x2888;  // BL_PWM_CNTL of DCN 3.0.2, remap() knows it
++		if (!regs || !shift || !mask || hd1Q(pc, 8) != hd1Q(l, 0x148) || u(regs, 8) != Navi || u(regs, 0x10) != Navi + 2 || u(regs, 0x14) != Navi + 3 || u(mask, 0x20) != 0xffff)
++			return 0;
++		return pc;
++	}
++	return 0;
++}
++// dce_driver_set_backlight, if it looks like it: it waits 10000 times for the update (push 0x2710).
++uint64_t blFn(uint64_t pc) {
++	uint64_t fn = hd1Q(hd1Q(pc, 0), 0x28);
++	uint32_t off = fn ? daldry::callerOffFwd(reinterpret_cast<void *>(fn)) : 0;
++	if (off < 0xbe00000 || off >= 0xc300000)
++		return 0;
++	auto b = reinterpret_cast<const uint8_t *>(fn);
++	for (uint32_t i = 0; i < 0x180; i++)
++		if (b[i] == 0x68 && b[i + 1] == 0x10 && b[i + 2] == 0x27 && !b[i + 3] && !b[i + 4])
++			return fn;
++	return 0;
++}
++void blCall(uint64_t fn, uint64_t pc, uint32_t level) { reinterpret_cast<void (*)(uint64_t, uint32_t)>(fn)(pc, level); }
++// gWinLock held, nobody in the window, the PWM alive. True: the DAL wrote the duty this level means, and nothing else.
++bool blAsk(uint64_t fn, uint64_t pc, uint32_t level, bool dry) {
++	auto &c = daldry::gBlC;
++	uint32_t per = mmioRead(BlPwmPeriod), bits = per >> 16 & 0xf;
++	if (!bits)
++		bits = 16;
++	uint64_t x = static_cast<uint64_t>(per & ((1u << bits) - 1)) * level;
++	bzero(&c, sizeof(c));
++	c.cntl = mmioRead(BlPwmCntl), c.lock = mmioRead(BlPwmLock) & ~0x101u;
++	c.want = static_cast<uint32_t>((x >> bits) + (x >> (bits - 1) & 1)) & 0xffff, c.tol = 1, c.dry = dry;
++	daldry::gThr = current_thread();
++	daldry::gBlWin = true;
++	daldry::gOn = true;
++	blCall(fn, pc, level);
++	daldry::gOn = false;
++	daldry::gBlWin = false;
++	if (!dry && (mmioRead(BlPwmLock) & 1))
++		mmioWrite(BlPwmLock, mmioRead(BlPwmLock) & ~0x101u);
++	return c.outs == 1 && c.locks == 2 && !c.bad && !(c.lock & 1);
++}
++void blStats(const char *when) {
++	LOG("dalbl: %s: levels %u by Apple, %u by gopfb (too early or a mode switch %u, window busy %u, PWM not readable %u, errors %u), register changed behind the DAL %u; %llu us on average, %llu at most; "
++	    "now %x for level %x",
++	    when, gBlS.sets, gBlS.gop, gBlS.later, gBlS.busy, gBlS.dead, gBlS.errs, gBlS.lost, gBlS.n ? gBlS.ns / gBlS.n / 1000 : 0, gBlS.nsMax / 1000, mmioRead(BlPwmCntl), gBlS.level);
++}
++void blOff(const char *why) {
++	gBlS.ready = false, gBlS.off = true;
++	blStats(why);
++	LOG("dalbl: gopfb has the brightness for this boot (%s)", why);
++}
++bool blCalm() { return gPresOn && !gPresHold && !gPresPause; }
++// probe: the dry run first. The newest level wins, whoever gets here.
++bool blApply(bool probe) {
++	if (!blCalm()) {
++		gBlS.later++;
++		return false;
++	}
++	for (uint32_t i = 0; i < 200 && (mmioRead(BlPwmLock) & 0x100); i++)  // the last one is still on its way, about 1 ms
++		IODelay(10);
++	// Only tried: macOS' threads come here with locks of their own.
++	if (!daldry::gTryLock || !daldry::gTryLock(gWinLock)) {
++		gBlS.busy++;
++		return false;
++	}
++	static const uint32_t at[] = {0x10000, 0x8000, 0x15de, 0x10000 / 50, 0};
++	constexpr uint32_t N = arrsize(at);
++	daldry::BlCall got[N] {};
++	uint32_t lv[N] {}, good = 0, level = 0, was = 0, now = 0;
++	uint64_t t0 = mach_absolute_time(), ns = 0, pc = 0, fn = 0;
++	bool in = blCalm() && !daldry::gOn, alive = false, ok = false;
++	if (in && (alive = pwrseqProgrammed(mmioRead(BlPwmPeriod), mmioRead(BlPwmCntl)))) {
++		pc = blPanelCntl(), fn = blFn(pc);
++		level = gBlS.level;
++		if (fn && probe)
++			for (uint32_t i = 0; i < N; i++) {
++				lv[i] = at[i] ? at[i] : level;
++				good += blAsk(fn, pc, lv[i], true);
++				got[i] = daldry::gBlC;
++			}
++		if (fn && (!probe || good == N)) {
++			was = mmioRead(BlPwmCntl);
++			ok = blAsk(fn, pc, level, false);
++			gBlS.last = now = ok ? daldry::gBlC.out : 0;
++			if (ok && probe)
++				gBlS.ready = true;
++		}
++	}
++	daldry::BlCall c = daldry::gBlC;
++	IOLockUnlock(gWinLock);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (!in) {
++		gBlS.busy++;
++		return false;
++	}
++	if (!alive) {
++		gBlS.dead++;
++		return false;
++	}
++	if (probe) {
++		LOG("dalbl: dry: panel control %s, routine at %x; %u of %u levels right", pc ? "found" : "NOT found", fn ? daldry::callerOffFwd(reinterpret_cast<void *>(fn)) : 0, good, N);
++		for (uint32_t i = 0; fn && i < N; i++)
++			LOG("dalbl: dry: level %x: duty %x, expected %x (now %x), %u + %u writes, others %u (last %x = %x)", lv[i], got[i].out & 0xffff, got[i].want, got[i].cntl, got[i].outs, got[i].locks,
++			    got[i].bad, got[i].badReg, got[i].badVal);
++	}
++	static uint32_t logged;
++	if (!ok) {
++		gBlS.errs++, gBlS.row++;
++		if (logged < 40)
++			logged++, LOG("dalbl: level %x: wrong: duty %x, expected %x, %u + %u writes, others %u (last %x = %x)", level, c.out & 0xffff, c.want, c.outs, c.locks, c.bad, c.badReg, c.badVal);
++		return false;
++	}
++	gBlS.sets++, gBlS.row = 0;
++	if (!probe) {
++		gBlS.ns += ns, gBlS.n++;
++		if (ns > gBlS.nsMax)
++			gBlS.nsMax = ns;
++	}
++	if (logged < 16)
++		logged++, LOG("dalbl: level %x: BL_PWM_CNTL %x -> %x, %llu us", level, was, now, ns / 1000);
++	return true;
++}
++bool blSet(uint32_t level) {  // macOS' level, from bkltSet
++	gBlS.level = level > 0x10000 ? 0x10000 : level < 0x10000 / 50 ? 0x10000 / 50 : level;
++	OSSynchronizeIO();
++	if (gBlS.ready && blApply(false))
++		return true;
++	gBlS.last = 0;  // gopfb writes it now
++	gBlS.gop++;
++	return false;
++}
++struct BlWatch {
++	uint32_t calm, tries, off, sec, next;
++	bool step() {  // every 500 ms; false: gopfb's for this boot
++		if (!gBlS.ready) {
++			if (!blCalm() || !gBlS.level) {
++				calm = 0;
++				return true;
++			}
++			if (++calm < 4)
++				return true;
++			calm = 0;
++			uint32_t e = gBlS.errs;
++			if (blApply(true)) {
++				LOG("dalbl: Apple has the brightness");
++				sec = 0, next = 120;
++			} else if (gBlS.errs != e && ++tries >= 3) {
++				blOff("three dry runs went wrong");
++				return false;
++			}
++			return true;
++		}
++		if (gBlS.row >= 3) {
++			blOff("3 errors in a row");
++			return false;
++		}
++		if (++sec >= next) {
++			next = next == 120 ? 1200 : next + 7200;
++			blStats("running");
++		}
++		uint32_t last = gBlS.last, lock = mmioRead(BlPwmLock), now = mmioRead(BlPwmCntl);
++		if (!blCalm() || !last || (lock & 0x101) || now == last || last != gBlS.last || !pwrseqProgrammed(mmioRead(BlPwmPeriod), now)) {
++			off = 0;
++			return true;
++		}
++		if (++off < 2)
++			return true;
++		off = 0;
++		gBlS.lost++;
++		gBlS.last = 0;
++		setBacklight(gBlS.level);
++		LOG("dalbl: BL_PWM_CNTL was %x, the DAL wrote %x: written by gopfb", now, last);
++		if (gBlS.lost >= 3) {
++			blOff("the register does not keep what the DAL writes");
++			return false;
++		}
++		return true;
++	}
++};
++BlWatch gBlW;
++void blBoot() {
++	static bool done;
++	if (done || !checkKernelArgument("-rmbdalbl"))
++		return;
++	done = true;
++	if (!gBl || !checkKernelArgument("-rmbdalpres")) {
++		LOG("dalbl: -rmbdalbl needs gopfb's brightness and -rmbdalpres: nothing done");
++		return;
++	}
++	gBlDal = blSet;
++	thread_t t;
++	if (kernel_thread_start([](void *, wait_result_t) {
++			LOG("dalbl: -rmbdalbl: waiting for fb 0's presenter");
++			do
++				IOSleep(500);
++			while (gBlW.step());
++		}, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++}
+ void hd1Boot() {
+ 	static bool done;
+ 	if (done || !checkKernelArgument("-rmbdalhdmi"))
+-- 
+2.50.1 (Apple Git-155)
+
