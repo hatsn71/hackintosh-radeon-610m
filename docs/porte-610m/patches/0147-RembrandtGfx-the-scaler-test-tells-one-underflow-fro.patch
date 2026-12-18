@@ -1,0 +1,190 @@
+From ae9cb8bc79e14b69cf55f935af6281d76d1442b2 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 17:50:20 +0700
+Subject: [PATCH] RembrandtGfx: the scaler test tells one underflow from a
+ continuous one
+
+The sticky underflow / timeout status is cleared after each switch and
+watched every 20 ms; only one that keeps coming back ends the test, and
+then a second phase leaves the DAL's timing values out. Run: 5 s on the
+panel, 0 of 250 looks with an underflow, switches clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 126 ++++++++++++++++++++++++-----------
+ 1 file changed, 87 insertions(+), 39 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 76b3ae2..a58e751 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -8424,8 +8424,12 @@ void recSummary(const char *what, uint32_t w0, uint32_t w1, uint32_t maxLines) {
+ // under the OTG0 update lock, as Linux programs a scaling change of a running pipe. Left out: everything transitional
+ // (HUBP0 / DPP0 clocks and blank, MPCC0, MPC_OUT0, DPG0, power gating), the watermarks (the GOP's are for more data
+ // than the scaled mode fetches), pitch, tiling and surface address, which stay the compositor's: the panel shows the
+-// top left 1280x720 of the desktop enlarged 1.5 times. The values found before are written back after 5 s, or at
+-// once when HUBP0 reports an underflow it did not have. Names: dcn_3_1_6_offset.h.
++// top left 1280x720 of the desktop enlarged 1.5 times. The values found before are written back after it.
++// Patch 0147: 0146 ended at its first look, 100 ms in: HUBP0 had an underflow, but HUBP_UNDERFLOW_STATUS is sticky, so
++// one at the switch looks like a continuous one. Now the status is cleared 60 ms after each switch and watched every
++// 20 ms: an underflow that keeps coming back (10 times) ends the phase. In that case a second phase leaves the DAL's
++// DLG / TTU / VUPDATE / VREADY values out (the 1080p ones stay), to tell whether they are the cause.
++// Names: dcn_3_1_6_offset.h.
+ bool scalerReg(uint32_t hw) {
+ 	auto in = [hw](uint32_t a, uint32_t b) { return hw >= a && hw <= b; };
+ 	return in(0x3aa9, 0x3ab0) ||                                  // HUBP0 primary / secondary viewport
+@@ -8434,6 +8438,7 @@ bool scalerReg(uint32_t hw) {
+ 	       in(0x41bc, 0x41be) || in(0x41c0, 0x41ca) || in(0x41cc, 0x41d5) ||  // DSCL0: taps, ratios, inits, recout, MPC size, line buffer
+ 	       hw == 0x5048 || hw == 0x5049;                          // OTG0 VUPDATE, VREADY (go with the DLG values)
+ }
++bool scalerTiming(uint32_t hw) { return (hw >= 0x3aeb && hw <= 0x3b28) || hw == 0x5048 || hw == 0x5049; }  // 0147: the DLG / TTU / OTG0 part
+ void scalerTest(uint32_t w0, uint32_t w1) {
+ 	using daldry::gRec;
+ 	constexpr uint32_t TapSel = 0x41b9, TapData = 0x41ba, SclMode = 0x41bb, MaxReg = 80, MaxCoef = 140;
+@@ -8488,14 +8493,43 @@ void scalerTest(uint32_t w0, uint32_t w1) {
+ 				return w->r[k].now;
+ 		return 0xffffffffu;
+ 	};
++	constexpr uint32_t UfStatus = 0x70000000, ToStatus = 0x00f00000, Clear = 0x84000000;  // underflow, timeout, their clear bits (31, 26)
++	auto clearStatus = [&] {
++		uint32_t v = mmioRead(HubpCntl) & ~(UfStatus | ToStatus | Clear);
++		daldry::liveWrite(HubpCntl, v | Clear);
++		daldry::liveWrite(HubpCntl, v);
++	};
++	// 0147: the status every 20 ms for ms milliseconds, cleared whenever it is set; ends after maxEv events
++	auto watch = [&](const char *what, uint32_t ms, uint32_t maxEv) {
++		uint32_t ev = 0, t = 0, firstAt = 0, lastAt = 0, last = 0;
++		for (; t < ms && ev < maxEv; t += 20) {
++			IOSleep(20);
++			uint32_t c = mmioRead(HubpCntl);
++			if (!(c & (UfStatus | ToStatus)))
++				continue;
++			if (!ev++)
++				firstAt = t;
++			lastAt = t, last = c;
++			clearStatus();
++		}
++		LOG("scaler: %s: %u looks with an underflow or timeout in %u ms (first at %u ms, last at %u ms, last HUBP0 CNTL %x)%s", what, ev, t, firstAt, lastAt, last,
++		    ev >= maxEv ? ": CONTINUOUS, ended" : "");
++		return ev;
++	};
+ 	uint32_t vp = mmioRead(Viewport), sm = mmioRead(SclMode), rc = mmioRead(Recout), cntl0 = mmioRead(HubpCntl);
++	if (cntl0 & (UfStatus | ToStatus)) {  // left by an earlier test
++		LOG("scaler: HUBP0 CNTL %x has an old underflow / timeout status: cleared", cntl0);
++		clearStatus();
++		IOSleep(60);
++		cntl0 = mmioRead(HubpCntl);
++	}
+ 	LOG("scaler: recorded: %u registers, %u coefficient words in %u sets, SCL_MODE %x, viewport %x, ratios %x / %x; now: SCL_MODE %x, viewport %x, recout %x, "
+ 	    "HUBP0 CNTL %x, DSCL_MEM_PWR %x / status %x, OTG0 lock %x, GLOBAL_CONTROL2 %x",
+ 	    n, words, sels, mode, final(Viewport), final(RatioH), final(RatioV), sm, vp, rc, cntl0, mmioRead(0x41d7), mmioRead(0x41d8), mmioRead(daldry::Otg0Lock),
+ 	    mmioRead(0x5052));
+ 	uint32_t ratio = final(RatioH);
+ 	if (over || words != 132 || sels != 2 || (mode & 7) != 1 || final(Viewport) != 0x02d00500 || final(RatioV) != ratio || (ratio >> 4) != 0xaaaaa ||
+-	    (sm & 7) || vp != 0x04380780 || rc != 0x04380780 || (cntl0 & 0x70000005) || (mmioRead(daldry::Otg0Lock) & 1)) {
++	    (sm & 7) || vp != 0x04380780 || rc != 0x04380780 || (cntl0 & (UfStatus | ToStatus | 5)) || (mmioRead(daldry::Otg0Lock) & 1)) {
+ 		LOG("scaler: refused: the record or the pipe is not what the test expects; nothing written");
+ 		IOFree(w, sizeof(*w));
+ 		return;
+@@ -8509,48 +8543,62 @@ void scalerTest(uint32_t w0, uint32_t w1) {
+ 	for (uint32_t k = 0; k < m; k++)
+ 		LOG("scaler: %x: %x -> %x", w->r[k].hw, w->r[k].was, w->r[k].now);
+ 	uint32_t bank = (sm >> 12 & 1) ^ 1;  // the coefficient RAM the scaler is not using; select it with the mode
+-	LOG("scaler: ON for 5 s: %u registers and bank %u, the top left 1280x720 enlarged to the whole panel; if the log stops here, the machine hung with the scaler on",
+-	    m, bank);
+-	daldry::dsync(3000);
+ 	auto lock = [] {
+ 		daldry::liveWrite(daldry::Otg0Lock, 1);
+ 		for (int i = 0; i < 100 && !(mmioRead(daldry::Otg0Lock) & 0x100); i++)
+ 			IODelay(1);
+ 	};
+-	lock();
+-	for (uint32_t k = 0; k < nc; k++)
+-		daldry::liveWrite(w->c[k].hw, w->c[k].orig);
+-	for (uint32_t k = 0; k < m; k++)
+-		daldry::liveWrite(w->r[k].hw, w->r[k].now);
+-	daldry::liveWrite(SclMode, 1 | bank << 8);
+-	daldry::liveWrite(daldry::Otg0Lock, 0);
+-	uint32_t ticks = 0, cntl = 0;
+-	for (; ticks < 50; ticks++) {
+-		IOSleep(100);
+-		cntl = mmioRead(HubpCntl);
+-		if (ticks == 1)
+-			LOG("scaler: after 200 ms: SCL_MODE %x, update pending %x, viewport %x, ratio %x, taps %x, LB %x, HUBP0 CNTL %x, OTG0 lock %x", mmioRead(SclMode),
+-			    mmioRead(DsclUpdate), mmioRead(Viewport), mmioRead(RatioH), mmioRead(0x41bc), mmioRead(LbCtrl), cntl, mmioRead(daldry::Otg0Lock));
+-		if (cntl & 0x70000000)
+-			break;
+-	}
+-	lock();
+-	daldry::liveWrite(SclMode, sm & 0x01110107);
+-	for (uint32_t k = m; k-- > 0;)
+-		daldry::liveWrite(w->r[k].hw, w->r[k].was);
+-	daldry::liveWrite(daldry::Otg0Lock, 0);
+-	IOSleep(100);
+-	uint32_t bad = 0;
+-	for (uint32_t k = 0; k < m; k++) {
+-		uint32_t v = mmioRead(w->r[k].hw), mask = w->r[k].hw == LbCtrl ? 0x3f03 : 0xffffffff;
+-		if ((v ^ w->r[k].was) & mask) {
+-			bad++;
+-			LOG("scaler: %x reads %x after the restore, was %x: written again", w->r[k].hw, v, w->r[k].was);
+-			daldry::liveWrite(w->r[k].hw, w->r[k].was);
++	auto phase = [&](const char *what, bool timing, uint32_t ms) {
++		LOG("scaler: %s: ON for up to %u ms, the top left 1280x720 enlarged to the whole panel, %s DLG / TTU / VUPDATE / VREADY; if the log stops here, the machine "
++		    "hung with the scaler on", what, ms, timing ? "with the DAL's" : "with the 1080p");
++		daldry::dsync(3000);
++		lock();
++		for (uint32_t k = 0; k < nc; k++)
++			daldry::liveWrite(w->c[k].hw, w->c[k].orig);
++		for (uint32_t k = 0; k < m; k++)
++			if (timing || !scalerTiming(w->r[k].hw))
++				daldry::liveWrite(w->r[k].hw, w->r[k].now);
++		daldry::liveWrite(SclMode, 1 | bank << 8);
++		daldry::liveWrite(daldry::Otg0Lock, 0);
++		IOSleep(60);
++		uint32_t cntl = mmioRead(HubpCntl);
++		LOG("scaler: %s: 60 ms after the switch: HUBP0 CNTL %x (%s), SCL_MODE %x, update pending %x, viewport %x, ratio %x, taps %x, LB %x, OTG0 lock %x", what, cntl,
++		    cntl & (UfStatus | ToStatus) ? "underflow / timeout at the switch, cleared" : "clean", mmioRead(SclMode), mmioRead(DsclUpdate), mmioRead(Viewport),
++		    mmioRead(RatioH), mmioRead(0x41bc), mmioRead(LbCtrl), mmioRead(daldry::Otg0Lock));
++		clearStatus();
++		uint32_t ev = watch(what, ms, 10);
++		lock();
++		daldry::liveWrite(SclMode, sm & 0x01110107);
++		for (uint32_t k = m; k-- > 0;)
++			if (timing || !scalerTiming(w->r[k].hw))
++				daldry::liveWrite(w->r[k].hw, w->r[k].was);
++		daldry::liveWrite(daldry::Otg0Lock, 0);
++		IOSleep(60);
++		uint32_t bad = 0;
++		for (uint32_t k = 0; k < m; k++) {
++			uint32_t v = mmioRead(w->r[k].hw), mask = w->r[k].hw == LbCtrl ? 0x3f03 : 0xffffffff;
++			if ((v ^ w->r[k].was) & mask) {
++				bad++;
++				LOG("scaler: %x reads %x after the restore, was %x: written again", w->r[k].hw, v, w->r[k].was);
++				daldry::liveWrite(w->r[k].hw, w->r[k].was);
++			}
+ 		}
+-	}
+-	LOG("scaler: OFF after %u ms%s; %u of %u registers needed a second write; SCL_MODE %x, viewport %x, LB %x, HUBP0 CNTL %x (before %x)", (ticks < 50 ? ticks + 1 : 50) * 100,
+-	    ticks < 50 ? " (HUBP0 UNDERFLOW, ended early)" : "", bad, m, mmioRead(SclMode), mmioRead(Viewport), mmioRead(LbCtrl), mmioRead(HubpCntl), cntl0);
++		cntl = mmioRead(HubpCntl);
++		LOG("scaler: %s: OFF; HUBP0 CNTL %x (%s), %u of %u registers needed a second write, SCL_MODE %x, viewport %x, LB %x", what, cntl,
++		    cntl & (UfStatus | ToStatus) ? "underflow / timeout at the switch back, cleared" : "clean", bad, m, mmioRead(SclMode), mmioRead(Viewport), mmioRead(LbCtrl));
++		clearStatus();
++		uint32_t after = watch("1080p again", 1000, 10);
++		daldry::dsync(1000);
++		return ev < 10 && after < 10 ? 0 : after < 10 ? 1 : 2;  // 0 ran through, 1 continuous while scaled, 2 also after it
++	};
++	int res = phase("phase 1", true, 5000);
++	if (res == 1) {
++		IOSleep(2000);
++		res = phase("phase 2", false, 5000);
++		LOG("scaler: phase 2 without the DAL's timing values: %s", res == 0 ? "CLEAN: they are the cause" : "underflows too: not only the timing values");
++	} else
++		LOG("scaler: %s", res == 0 ? "phase 1 ran through: underflow only at the switch, if any; phase 2 not needed"
++		                           : "HUBP0 keeps underflowing at 1080p after the restore: REBOOT");
+ 	IOFree(w, sizeof(*w));
+ 	daldry::dsync(2000);
+ }
+-- 
+2.50.1 (Apple Git-155)
+

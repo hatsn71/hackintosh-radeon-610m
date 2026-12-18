@@ -1,0 +1,176 @@
+From 0b50ec25d3d12d126d74b6a366ef797ef142977a Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 17:50:21 +0700
+Subject: [PATCH] RembrandtGfx: scaler taps before the coefficients, each with
+ its place
+
+The coefficient RAM's auto-increment goes by SCL_TAP_CONTROL. The words
+were written while it still said one tap, so both tap pairs landed in pair
+0 and the phases summed to 0.21, 0.77, ... instead of 1: a dark grid. The
+taps go first now, every word is addressed, and the bank in use is read
+back after a switch (written once more if it differs). Run: clean picture,
+132 of 132 words right, also after a restart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 87 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 77 insertions(+), 10 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 2e15b1a..dbfccee 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4898,14 +4898,19 @@ void flipTiling() {
+ // the values of the registers gScReg. setDisplayMode only notes the wanted program; it reaches the hardware with the
+ // first flip of the new size, pitch and address included, under the OTG0 update lock, so that the pipe never reads a
+ // surface with the other mode's layout. Nothing is written as long as the mode is 1920x1080 and was never scaled.
+-constexpr uint32_t ScRegMax = 80, ScProgMax = 9, ScCoefMax = 134;
++constexpr uint32_t ScRegMax = 80, ScProgMax = 9, ScCoefMax = 132;
+ struct ScaleProg {
+ 	uint32_t w, h, v[ScRegMax];
+ };
+ bool gScOn;  // the property is published and the code below is in charge of the flips
+ IOSimpleLock *gScLock;
+ uint32_t gScReg[ScRegMax], gScRegN, gScCoefN;
++// Patch 0149: {SCL_COEF_RAM_TAP_SELECT, _TAP_DATA}, every word with its own place (pair 0/1, phase 0-32 at bit 8, filter at bit
++// 16). The RAM's auto-increment goes by SCL_TAP_CONTROL: 0146-0148 wrote the words before the tap count, while it still
++// said one tap, so both pairs landed in pair 0 (phase sums 0.21, 0.77, 0.23, ... instead of 1: a dark grid on the panel).
+ uint32_t gScCoef[ScCoefMax][2];
++uint32_t gScCoefBad, gScCoefFirst;
++volatile bool gScRepaired;
+ ScaleProg gScProg[ScProgMax];
+ volatile uint32_t gScProgN, gScCur, gScTgt, gScPitch, gScSkipped, gScSwitches, gScWatch;
+ volatile bool gScForce;
+@@ -4916,6 +4921,34 @@ uint32_t floatInt(uint32_t b) {  // a positive float's integer part, without the
+ 	int e = static_cast<int>(b >> 23 & 0xff) - 127;
+ 	return (b >> 31) || e < 0 || e > 14 ? 0 : ((b & 0x7fffff) | 0x800000) >> (23 - e);
+ }
++// The coefficients into the RAM bank the scaler is not using (gScLock held).
++void scaleCoefs() {
++	for (uint32_t k = 0; k < gScCoefN; k++) {
++		mmioWrite(0x41b9, gScCoef[k][0]);
++		mmioWrite(0x41ba, gScCoef[k][1]);
++	}
++}
++// 0149: the bank in use read back (SCL_COEF_RAM_SELECT_RD, bit 24): words that are not what was written.
++uint32_t scaleCoefCheck() {
++	auto is = IOSimpleLockLockDisableInterrupt(gScLock);
++	gScalerWrites = true;
++	uint32_t sm = mmioRead(0x41bb), bank = sm >> 12 & 1, bad = 0;
++	mmioWrite(0x41bb, (sm & 0x01110107 & ~(1u << 24)) | bank << 24);
++	for (uint32_t k = 0; k < gScCoefN; k++) {
++		mmioWrite(0x41b9, gScCoef[k][0]);
++		uint32_t v = mmioRead(0x41ba);
++		if ((v ^ gScCoef[k][1]) & 0x3fff3fff) {
++			if (!bad++)
++				gScCoefFirst = v;
++			if (bad == 1)
++				gScCoefBad = k;
++		}
++	}
++	mmioWrite(0x41bb, sm & 0x00110107);
++	gScalerWrites = false;
++	IOSimpleLockUnlockEnableInterrupt(gScLock, is);
++	return bad;
++}
+ // Program idx on pipe 0 (gScLock held, OTG0 locked): only what differs from the current one unless forced.
+ void scaleWrite(uint32_t idx, bool force) {
+ 	constexpr uint32_t SclMode = 0x41bb;
+@@ -4923,8 +4956,10 @@ void scaleWrite(uint32_t idx, bool force) {
+ 	uint32_t bank = mmioRead(SclMode) >> 12 & 1;
+ 	if (idx && (force || !gScCur)) {  // every upscale uses the same coefficients: written once, into the bank not in use
+ 		bank ^= 1;
+-		for (uint32_t k = 0; k < gScCoefN; k++)
+-			mmioWrite(gScCoef[k][0], gScCoef[k][1]);
++		for (uint32_t k = 0; k < gScRegN; k++)  // 0149: the taps before the coefficients, as the DAL
++			if (gScReg[k] == 0x41bc || gScReg[k] == 0x41be)
++				mmioWrite(gScReg[k], p.v[k]);
++		scaleCoefs();
+ 	}
+ 	for (uint32_t k = 0; k < gScRegN; k++)
+ 		if (force || p.v[k] != c.v[k])
+@@ -4989,6 +5024,7 @@ void scaleTick(uint32_t tick) {
+ 		gScLogged = gScSwitches;
+ 		auto &p = gScProg[gScCur];
+ 		gScUf = 0;
++		gScRepaired = false;
+ 		LOG("scale: switch #%u: %ux%u on pipe 0, pitch %u px; SCL_MODE %x, viewport %x, ratio %x, HUBP0 CNTL %x, late flips left out %u", gScLogged, p.w, p.h,
+ 		    gScPitch, mmioRead(0x41bb), mmioRead(Viewport), mmioRead(0x41c0), mmioRead(Cntl), gScSkipped);
+ 	}
+@@ -5006,6 +5042,23 @@ void scaleTick(uint32_t tick) {
+ 			gScalerWrites = false;
+ 			IOSimpleLockUnlockEnableInterrupt(gScLock, is);
+ 		}
++		if (gScCur && (left == 110 || (left == 90 && gScRepaired))) {  // 0149
++			uint32_t bad = scaleCoefCheck();
++			LOG("scale: coefficient RAM: %u of %u words differ%s", bad, gScCoefN, bad ? "" : ": right");
++			if (bad) {
++				LOG("scale: first one: place %x reads %x, written %x%s", gScCoef[gScCoefBad][0], gScCoefFirst, gScCoef[gScCoefBad][1],
++				    gScRepaired ? "; left as it is" : "; written again into the other bank");
++				if (!gScRepaired) {
++					gScRepaired = true;
++					gScForce = true;
++					gScPitch = 0;
++					uint32_t w = gScWatch;
++					scaleFlip(gFlipLast);
++					gScWatch = w;
++					gScLogged = gScSwitches;
++				}
++			}
++		}
+ 		if (!left)
+ 			LOG("scale: 2 s after switch #%u: %u of 116 looks with an underflow or timeout (last HUBP0 CNTL %x)%s", gScLogged, gScUf, gScUfLast,
+ 			    gScUf > 10 ? ": CONTINUOUS" : "");
+@@ -5649,16 +5702,22 @@ uint32_t scaleCompute(void *fb, uint32_t w, uint32_t h) {
+ 	for (auto &o : old)
+ 		OSSafeReleaseNULL(o);
+ 	IOFree(save, 2 * PathN);
+-	uint32_t coef[ScCoefMax][2], nc = 0, words = 0;
++	uint32_t coef[ScCoefMax][2], nc = 0, words = 0, place = ~0u;
+ 	if (ran && !gScCoefN)
+ 		for (uint32_t i = w0; i < w1 && i < daldry::RecN; i++) {
+ 			auto &e = daldry::gRec[i];
+ 			if (e.kind != daldry::KDal || (e.hw != TapSel && e.hw != TapData))
+ 				continue;
+-			words += e.hw == TapData;
+-			if (nc < ScCoefMax)
+-				coef[nc][0] = e.hw, coef[nc][1] = e.out;
+-			nc++;
++			if (e.hw == TapSel) {  // a filter starts: the next word is pair 0 of phase 0
++				place = e.out & 0x70000;
++				continue;
++			}
++			words++;
++			if (nc < ScCoefMax && place != ~0u) {
++				coef[nc][0] = place, coef[nc][1] = e.out;
++				nc++;
++				place = (place & 1) ? (place & ~1u) + 0x100 : place + 1;  // pair 1, then the next phase
++			}
+ 		}
+ 	daldry::gRecN = w0;  // the record is only needed for the coefficients: room for the next run
+ 	uint32_t vp = 0, rh = 0, rv = 0, rc = 0, sm = 0;
+@@ -8979,11 +9038,19 @@ void scalerTest(uint32_t w0, uint32_t w1) {
+ 		    "hung with the scaler on", what, ms, timing ? "with the DAL's" : "with the 1080p");
+ 		daldry::dsync(3000);
+ 		lock();
+-		for (uint32_t k = 0; k < nc; k++)
+-			daldry::liveWrite(w->c[k].hw, w->c[k].orig);
+ 		for (uint32_t k = 0; k < m; k++)
+ 			if (timing || !scalerTiming(w->r[k].hw))
+ 				daldry::liveWrite(w->r[k].hw, w->r[k].now);
++		uint32_t place = 0;
++		for (uint32_t k = 0; k < nc; k++) {  // 0149: after the taps, each word with its place
++			if (w->c[k].hw == TapSel) {
++				place = w->c[k].orig & 0x70000;
++				continue;
++			}
++			daldry::liveWrite(TapSel, place);
++			daldry::liveWrite(TapData, w->c[k].orig);
++			place = (place & 1) ? (place & ~1u) + 0x100 : place + 1;
++		}
+ 		daldry::liveWrite(SclMode, 1 | bank << 8);
+ 		daldry::liveWrite(daldry::Otg0Lock, 0);
+ 		IOSleep(60);
+-- 
+2.50.1 (Apple Git-155)
+

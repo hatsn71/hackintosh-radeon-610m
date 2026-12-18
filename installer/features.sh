@@ -35,6 +35,9 @@
 #                                   information, pixel information, detailed timing; one depth, 32 bpp) (gopfb off, step 2)
 #   dalfbe     -rmbdalfbe     0144  with dalfbq: fb 0's EDID and detailed timings go to Apple's framebuffer (macOS reads
 #                                   the panel's EDID; only timings equal to the boot mode are accepted) (gopfb off, step 3)
+#   dalscale   -rmbdalscale   0149  with dalfbe and gopflip: scaled 16:9 resolutions in System Settings (the panel keeps its
+#                                   1920x1080 timing, DPP0 enlarges; HDMI unplugged; off = 1920x1080 only; 1600x900 needs
+#                                   installer/display-override/install-override.sh too) (gopfb off, step 4)
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -62,6 +65,7 @@ feature_arg() {
     dalfb) echo "-rmbdalfb 136" ;;
     dalfbq) echo "-rmbdalfbq 140" ;;
     dalfbe) echo "-rmbdalfbe 144" ;;
+    dalscale) echo "-rmbdalscale 149" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -74,13 +78,13 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,30p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,43p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
@@ -122,7 +126,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe agdctrace; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe dalscale agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done

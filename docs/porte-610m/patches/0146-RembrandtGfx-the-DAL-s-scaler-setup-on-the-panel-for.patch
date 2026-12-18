@@ -1,0 +1,254 @@
+From 2dd606349356a7c349d8522e685a757d60627438 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 17:50:20 +0700
+Subject: [PATCH] RembrandtGfx: the DAL's scaler setup on the panel for 5 s
+
+rmb-dal=Z: after the dry runs, the end state of the scaled one (DSCL0,
+viewport, DLG / TTU, VUPDATE / VREADY) is written under the OTG0 lock and
+taken back after 5 s or at an underflow. Run: the zoom showed for 100 ms,
+ended by a sticky underflow status; the restore was clean. The coefficient
+words are written before the tap count here, which scrambles them (fixed
+in 0149).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 163 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 154 insertions(+), 9 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 344c2ff..76b3ae2 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2812,7 +2812,7 @@ void run(int v) {
+ void dalAppleFbProbe(int how);  // 0134, after gopfb (0136: 0 = a, 1 = set up and keep, 2 = A, ask only)
+ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
+-void dalSetModeProbe();  // 0145, after gopfb
++void dalSetModeProbe(bool show);  // 0145, after gopfb (0146: show = the 5 s scaler test after it)
+ namespace {
+ namespace daldry {
+ void undo() {
+@@ -2853,7 +2853,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2868,8 +2868,8 @@ void watch(void *, wait_result_t) {
+ 			dalAppleFbProbe(v == 'a' ? 0 : 2);
+ 			continue;
+ 		}
+-		if (v == 'D') {  // 0145
+-			dalSetModeProbe();
++		if (v == 'D' || v == 'Z') {  // 0145, 0146
++			dalSetModeProbe(v == 'Z');
+ 			continue;
+ 		}
+ 		if (gDone)
+@@ -8419,6 +8419,142 @@ void recSummary(const char *what, uint32_t w0, uint32_t w1, uint32_t maxLines) {
+ 	daldry::dsync(1000);
+ }
+ 
++// Patch 0146 (rmb-dal=Z): the DAL's scaler setup on the panel for 5 s. The scaled run of the dry probe (1280x720 in
++// the panel's timing) is recorded in gRec[w0..w1); its end state for pipe 0 is written to the hardware in one go
++// under the OTG0 update lock, as Linux programs a scaling change of a running pipe. Left out: everything transitional
++// (HUBP0 / DPP0 clocks and blank, MPCC0, MPC_OUT0, DPG0, power gating), the watermarks (the GOP's are for more data
++// than the scaled mode fetches), pitch, tiling and surface address, which stay the compositor's: the panel shows the
++// top left 1280x720 of the desktop enlarged 1.5 times. The values found before are written back after 5 s, or at
++// once when HUBP0 reports an underflow it did not have. Names: dcn_3_1_6_offset.h.
++bool scalerReg(uint32_t hw) {
++	auto in = [hw](uint32_t a, uint32_t b) { return hw >= a && hw <= b; };
++	return in(0x3aa9, 0x3ab0) ||                                  // HUBP0 primary / secondary viewport
++	       in(0x3aeb, 0x3af1) ||                                  // HUBPREQ0 global, surface 0/1 and cursor 0 TTU
++	       in(0x3b04, 0x3b1b) || hw == 0x3b1e || in(0x3b23, 0x3b28) ||  // HUBPREQ0 DLG: blank offsets .. PER_LINE_DELIVERY, DRQ limit, flip
++	       in(0x41bc, 0x41be) || in(0x41c0, 0x41ca) || in(0x41cc, 0x41d5) ||  // DSCL0: taps, ratios, inits, recout, MPC size, line buffer
++	       hw == 0x5048 || hw == 0x5049;                          // OTG0 VUPDATE, VREADY (go with the DLG values)
++}
++void scalerTest(uint32_t w0, uint32_t w1) {
++	using daldry::gRec;
++	constexpr uint32_t TapSel = 0x41b9, TapData = 0x41ba, SclMode = 0x41bb, MaxReg = 80, MaxCoef = 140;
++	constexpr uint32_t Viewport = 0x3aaa, RatioH = 0x41c0, RatioV = 0x41c4, Recout = 0x41d2, HubpCntl = 0x3ab3, LbCtrl = 0x41d5, DsclUpdate = 0x41cb;
++	struct Reg { uint32_t hw, was, now; };
++	struct Work { Reg r[MaxReg]; daldry::Undo c[MaxCoef]; };  // c: the two coefficient ports in order
++	if (gHdmiMirror) {
++		LOG("scaler: refused: HDMI mirrors pipe 0");
++		return;
++	}
++	if (w1 <= w0 || w1 > daldry::RecN) {
++		LOG("scaler: refused: no complete record (w%u..w%u)", w0, w1);
++		return;
++	}
++	auto w = static_cast<Work *>(IOMalloc(sizeof(Work)));
++	if (!w)
++		return;
++	bzero(w, sizeof(*w));
++	uint32_t n = 0, nc = 0, words = 0, sels = 0, mode = 0;
++	bool over = false;
++	for (uint32_t i = w0; i < w1; i++) {
++		auto &e = gRec[i];
++		if (e.kind != daldry::KDal)
++			continue;
++		if (e.hw == TapSel || e.hw == TapData) {
++			if (nc < MaxCoef)
++				w->c[nc++] = {e.hw, e.out};
++			else
++				over = true;
++			(e.hw == TapData ? words : sels)++;
++			continue;
++		}
++		if (e.hw == SclMode)
++			mode = e.out;
++		if (!scalerReg(e.hw))
++			continue;
++		uint32_t k = 0;
++		while (k < n && w->r[k].hw != e.hw)
++			k++;
++		if (k == n) {
++			if (n == MaxReg) {
++				over = true;
++				continue;
++			}
++			w->r[n++].hw = e.hw;
++		}
++		w->r[k].now = e.out;  // the last value wins
++	}
++	auto final = [&](uint32_t hw) {
++		for (uint32_t k = 0; k < n; k++)
++			if (w->r[k].hw == hw)
++				return w->r[k].now;
++		return 0xffffffffu;
++	};
++	uint32_t vp = mmioRead(Viewport), sm = mmioRead(SclMode), rc = mmioRead(Recout), cntl0 = mmioRead(HubpCntl);
++	LOG("scaler: recorded: %u registers, %u coefficient words in %u sets, SCL_MODE %x, viewport %x, ratios %x / %x; now: SCL_MODE %x, viewport %x, recout %x, "
++	    "HUBP0 CNTL %x, DSCL_MEM_PWR %x / status %x, OTG0 lock %x, GLOBAL_CONTROL2 %x",
++	    n, words, sels, mode, final(Viewport), final(RatioH), final(RatioV), sm, vp, rc, cntl0, mmioRead(0x41d7), mmioRead(0x41d8), mmioRead(daldry::Otg0Lock),
++	    mmioRead(0x5052));
++	uint32_t ratio = final(RatioH);
++	if (over || words != 132 || sels != 2 || (mode & 7) != 1 || final(Viewport) != 0x02d00500 || final(RatioV) != ratio || (ratio >> 4) != 0xaaaaa ||
++	    (sm & 7) || vp != 0x04380780 || rc != 0x04380780 || (cntl0 & 0x70000005) || (mmioRead(daldry::Otg0Lock) & 1)) {
++		LOG("scaler: refused: the record or the pipe is not what the test expects; nothing written");
++		IOFree(w, sizeof(*w));
++		return;
++	}
++	uint32_t m = 0;
++	for (uint32_t k = 0; k < n; k++) {  // only what differs
++		w->r[k].was = mmioRead(w->r[k].hw);
++		if (w->r[k].was != w->r[k].now)
++			w->r[m++] = w->r[k];
++	}
++	for (uint32_t k = 0; k < m; k++)
++		LOG("scaler: %x: %x -> %x", w->r[k].hw, w->r[k].was, w->r[k].now);
++	uint32_t bank = (sm >> 12 & 1) ^ 1;  // the coefficient RAM the scaler is not using; select it with the mode
++	LOG("scaler: ON for 5 s: %u registers and bank %u, the top left 1280x720 enlarged to the whole panel; if the log stops here, the machine hung with the scaler on",
++	    m, bank);
++	daldry::dsync(3000);
++	auto lock = [] {
++		daldry::liveWrite(daldry::Otg0Lock, 1);
++		for (int i = 0; i < 100 && !(mmioRead(daldry::Otg0Lock) & 0x100); i++)
++			IODelay(1);
++	};
++	lock();
++	for (uint32_t k = 0; k < nc; k++)
++		daldry::liveWrite(w->c[k].hw, w->c[k].orig);
++	for (uint32_t k = 0; k < m; k++)
++		daldry::liveWrite(w->r[k].hw, w->r[k].now);
++	daldry::liveWrite(SclMode, 1 | bank << 8);
++	daldry::liveWrite(daldry::Otg0Lock, 0);
++	uint32_t ticks = 0, cntl = 0;
++	for (; ticks < 50; ticks++) {
++		IOSleep(100);
++		cntl = mmioRead(HubpCntl);
++		if (ticks == 1)
++			LOG("scaler: after 200 ms: SCL_MODE %x, update pending %x, viewport %x, ratio %x, taps %x, LB %x, HUBP0 CNTL %x, OTG0 lock %x", mmioRead(SclMode),
++			    mmioRead(DsclUpdate), mmioRead(Viewport), mmioRead(RatioH), mmioRead(0x41bc), mmioRead(LbCtrl), cntl, mmioRead(daldry::Otg0Lock));
++		if (cntl & 0x70000000)
++			break;
++	}
++	lock();
++	daldry::liveWrite(SclMode, sm & 0x01110107);
++	for (uint32_t k = m; k-- > 0;)
++		daldry::liveWrite(w->r[k].hw, w->r[k].was);
++	daldry::liveWrite(daldry::Otg0Lock, 0);
++	IOSleep(100);
++	uint32_t bad = 0;
++	for (uint32_t k = 0; k < m; k++) {
++		uint32_t v = mmioRead(w->r[k].hw), mask = w->r[k].hw == LbCtrl ? 0x3f03 : 0xffffffff;
++		if ((v ^ w->r[k].was) & mask) {
++			bad++;
++			LOG("scaler: %x reads %x after the restore, was %x: written again", w->r[k].hw, v, w->r[k].was);
++			daldry::liveWrite(w->r[k].hw, w->r[k].was);
++		}
++	}
++	LOG("scaler: OFF after %u ms%s; %u of %u registers needed a second write; SCL_MODE %x, viewport %x, LB %x, HUBP0 CNTL %x (before %x)", (ticks < 50 ? ticks + 1 : 50) * 100,
++	    ticks < 50 ? " (HUBP0 UNDERFLOW, ended early)" : "", bad, m, mmioRead(SclMode), mmioRead(Viewport), mmioRead(LbCtrl), mmioRead(HubpCntl), cntl0);
++	IOFree(w, sizeof(*w));
++	daldry::dsync(2000);
++}
++
+ // Patch 0145 (rmb-dal=D on the state -rmbdalfb kept): Apple's setDisplayMode on fb 0, dry: the boot mode, then 1280x720
+ // scaled up in the panel's own timing, then the boot mode again (so that the DAL's idea of the display ends where it
+ // started). All of it on this thread inside the DAL's dry window: no register, DMUB, VBIOS or PowerPlay write
+@@ -8427,7 +8563,7 @@ void recSummary(const char *what, uint32_t w0, uint32_t w1, uint32_t maxLines) {
+ // (refused). Apple publishes "ATY,fb_offset" / "_size" / "_linebytes" of its own (a wrong offset panicked the
+ // accelerator in 0028b): the old values are back before the window closes. The active path, fb's working copy and
+ // the timing list are put back after.
+-void step4Probe() {
++void step4Probe(bool show) {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
+ 	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0);
+@@ -8511,6 +8647,7 @@ void step4Probe() {
+ 	for (size_t i = 0; i < arrsize(keys); i++)
+ 		old[i] = svc->copyProperty(keys[i]);
+ 
++	uint32_t lastW0 = 0, lastW1 = 0;
+ 	auto set = [&](const char *what, IODisplayModeID mode, uint32_t maxLines) {
+ 		LOG("dalset: %s: calling Apple's setDisplayMode(%x, depth 1) in the dry window; if the log stops here, it panicked or hung", what, static_cast<uint32_t>(mode));
+ 		daldry::dsync(2000);
+@@ -8532,6 +8669,7 @@ void step4Probe() {
+ 			t1 = daldry::ms();
+ 		}, c);
+ 		uint32_t w1 = daldry::gRecN;
++		lastW0 = w0, lastW1 = w1;
+ 		LOG("dalset: %s: setDisplayMode(%x) %s %x after %u ms; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX refused, %u AUX sent; deepest stack below "
+ 		    "the probe's frame at a write %u bytes",
+ 		    what, static_cast<uint32_t>(mode), ok ? "=" : "NOT RUN (window busy)", r, t1 - t0, c.writes, c.iri, c.cmds, c.tables, c.aux, daldry::gAuxReal - aux0,
+@@ -8549,10 +8687,13 @@ void step4Probe() {
+ 		recSummary(what, w0, w1, maxLines);
+ 		return r == kIOReturnSuccess;
+ 	};
+-	bool ok = ran && rs == kIOReturnSuccess && set("same mode", ModeApple, 600);
++	bool ok = ran && rs == kIOReturnSuccess && set("same mode", ModeApple, show ? 0 : 600), good = false;
++	uint32_t sw0 = 0, sw1 = 0;
+ 	if (ok) {
+-		bool scaled = set("scaled", ModeScaled, 2500);
+-		bool back = set("back", ModeApple, 600);
++		bool scaled = set("scaled", ModeScaled, show ? 0 : 2500);
++		sw0 = lastW0, sw1 = lastW1;
++		bool back = set("back", ModeApple, show ? 0 : 600);
++		good = scaled && back;
+ 		LOG("dalset: same mode ok, scaled %s, back %s", scaled ? "ok" : "FAILED", back ? "ok" : "FAILED: reboot before anything else");
+ 	}
+ 	// put back: the paths first (act +0x10 is mode 0x2000's timing again), then the timing list as 0134 left it
+@@ -8577,10 +8718,14 @@ void step4Probe() {
+ 	LOG("dalset: done, put back: setDetailedTimings(NULL) %x, addMode %x, mode %x timing %x (%ux%u scaled %ux%u), ATY,fb_offset %llx", rn, ra, ModeApple, rb,
+ 	    tb.detailedInfo.v2.horizontalActive, tb.detailedInfo.v2.verticalActive, tb.detailedInfo.v2.horizontalScaled, tb.detailedInfo.v2.verticalScaled, offNow);
+ 	daldry::dsync(2000);
++	if (show && good)  // 0146
++		scalerTest(sw0, sw1);
++	else if (show)
++		LOG("scaler: not run: the dry mode sets did not all succeed");
+ }
+ }  // namespace gopfb
+ 
+-void dalSetModeProbe() { gopfb::step4Probe(); }  // 0145
++void dalSetModeProbe(bool show) { gopfb::step4Probe(show); }  // 0145
+ 
+ // Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
+ // framebuffer would answer for fb 0 once its boot display were set up as AmdRadeonFramebuffer::enableController
+-- 
+2.50.1 (Apple Git-155)
+

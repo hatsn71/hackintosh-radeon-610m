@@ -1,0 +1,329 @@
+From e2d77c16eda53da82d961d4de18afabe28d58376 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 17:50:20 +0700
+Subject: [PATCH] RembrandtGfx: gopfb off step 4, Apple's setDisplayMode in a
+ dry run
+
+rmb-dal=D: on the state -rmbdalfb kept, Apple's setDisplayMode runs in the
+dry window for the boot mode, for 1280x720 scaled up in the panel's own
+timing, and for the boot mode again. AmdFbPresenter::prepareVRR answers no
+VRR for the presenter gopfb never creates (a page fault otherwise), and the
+ATY,fb_* properties, paths and timing list are put back. Run: 0 for all
+three, nothing written; the scaled mode touches no link, PHY or VBIOS, but
+the DAL rebuilds pipe 0 for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 231 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 229 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 7a1d19b..344c2ff 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -447,6 +447,7 @@ bool (*gPreemptOn)();
+ boolean_t (*gIntrOn)();
+ uintptr_t gSp0;
+ uint32_t gSpMax, gTrailLines;
++bool gSpWatch;  // 0145: write() follows the stack depth (gSp0, gSpMax) without the trail
+ uint8_t gReadSeen[0x20000 / 8];
+ // 0127: the first read of each register below 0x100 (NBIO: the BIOS scratch registers, whose
+ // BIOS_SCRATCH_6 S6_ACC_MODE is the DAL's is_accelerated_mode), with the value the hardware returned.
+@@ -809,6 +810,11 @@ void liveWrite(uint32_t hw, uint32_t v) {
+ }
+ // A write in the window: shadowed and recorded, never written (0131: unless live, see above).
+ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
++	if (gSpWatch) {  // 0145
++		uint32_t d = static_cast<uint32_t>(gSp0 - reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
++		if (d > gSpMax && d < 0x10000)
++			gSpMax = d;
++	}
+ 	if (gAuxEmu && hw >= Aux0 && hw <= AuxData)
+ 		auxWrite(hw, val);  // 0097
+ 	uint32_t cur = inPhy(hw) ? 0xdeadu : mmioRead(hw), out = val;
+@@ -2806,6 +2812,7 @@ void run(int v) {
+ void dalAppleFbProbe(int how);  // 0134, after gopfb (0136: 0 = a, 1 = set up and keep, 2 = A, ask only)
+ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
++void dalSetModeProbe();  // 0145, after gopfb
+ namespace {
+ namespace daldry {
+ void undo() {
+@@ -2846,7 +2853,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2861,6 +2868,10 @@ void watch(void *, wait_result_t) {
+ 			dalAppleFbProbe(v == 'a' ? 0 : 2);
+ 			continue;
+ 		}
++		if (v == 'D') {  // 0145
++			dalSetModeProbe();
++			continue;
++		}
+ 		if (gDone)
+ 			continue;
+ 		if (v == 'p' || v == 'P' || v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k' || v == 'L')
+@@ -4606,6 +4617,14 @@ int gDalE = -1;
+ bool dalE(void *fb);
+ static_assert(sizeof(IODetailedTimingInformationV2) == 0xa0 && sizeof(IOFBDisplayModeDescription) == 0xcc, "IOGraphics layout");
+ constexpr uint32_t DescTimingOff = 0x2c;  // IOFBDisplayModeDescription: info 0x24, appleTimingID, flags, then the V2
++// Patch 0145 (rmb-dal=D): gopfb off, step 4, dry. Apple's setDisplayMode asks prepareVRR of its presenter (fb +0x8a28)
++// without a NULL check; only Apple's enableController creates it, so prepareVRR answers "no VRR" for a NULL one. On
++// the probe's thread getPixelInformation is Apple's as it is (setDisplayMode asks it with Apple's own depth index).
++mach_vm_address_t gfbOrgSetMode, gfbOrgVrr;
++thread_t gRawThr;
++bool prepareVRR(void *self, bool on, const void *t) {
++	return self && reinterpret_cast<bool (*)(void *, bool, const void *)>(gfbOrgVrr)(self, on, t);
++}
+ IOLock *gWinLock;
+ struct WinCount {
+ 	uint32_t writes, iri, cmds, tables, aux;
+@@ -5233,6 +5252,8 @@ const char *getPixelFormats(void *fb) {
+ }
+ IOReturn getPixelInformation(void *fb, IODisplayModeID mode, IOIndex depth, IOPixelAperture ap, IOPixelInformation *pi) {
+ 	first(5, "getPixelInformation", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
++	if (gRawThr && current_thread() == gRawThr)  // 0145
++		return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(fb, mode, depth, ap, pi);
+ 	if (appleMode(fb, mode)) {  // 0140, 0141: depth 0 = Apple's depth 1 (32 bpp, 8 bpc)
+ 		if (!pi || depth != 0 || ap != kIOFBSystemAperture)
+ 			return kIOReturnUnsupportedMode;
+@@ -8361,8 +8382,206 @@ void step3Probe(uint64_t fb0p, uint64_t act) {
+ 	    rcur, cm, cd, rn, ModeApple, ra, ModeApple, rb, tb.detailedInfo.v2.horizontalActive, tb.detailedInfo.v2.verticalActive, r1);
+ 	daldry::dsync(1000);
+ }
++// Patch 0145: the writes w0..w1 of a dry run by live class, and the ones that would change a register.
++void recSummary(const char *what, uint32_t w0, uint32_t w1, uint32_t maxLines) {
++	uint32_t end = w1 < daldry::RecN ? w1 : daldry::RecN, n[7] = {}, ch[7] = {}, raw = 0, lock = 0, none = 0, noneCh = 0, lines = 0;
++	for (uint32_t i = w0; i < end; i++) {
++		auto &e = daldry::gRec[i];
++		bool c = e.cur != e.out;
++		uint32_t k = daldry::liveClass(e.hw);
++		raw += e.kind != daldry::KDal;
++		if (e.hw == daldry::Otg0Lock)
++			lock++;
++		else if (!k)
++			none++, noneCh += c;
++		else
++			for (int b = 0; b < 7; b++)
++				if (k & (1u << b)) {
++					n[b]++, ch[b] += c;
++					break;
++				}
++	}
++	LOG("dalset: %s: writes by live class (all / changing a register): 1 FMT %u/%u, 2 MPCC+CSC %u/%u, 4 DPP %u/%u, 8 DML %u/%u, 10 OTG/ODM %u/%u, "
++	    "20 SDP %u/%u, 40 OGAM %u/%u, OTG0 lock %u, outside the classes %u/%u; %u raw%s",
++	    what, n[0], ch[0], n[1], ch[1], n[2], ch[2], n[3], ch[3], n[4], ch[4], n[5], ch[5], n[6], ch[6], lock, none, noneCh, raw,
++	    w1 > daldry::RecN ? "; RECORD FULL" : "");
++	for (uint32_t i = w0; i < end && lines < maxLines; i++) {
++		auto &e = daldry::gRec[i];
++		if (e.cur == e.out)
++			continue;
++		auto m = ::find(e.dal);
++		LOG("dalset: %s w%u [%x] %x->%x%s%s: %x -> %x (%x)", what, i - w0, daldry::liveClass(e.hw), e.dal, e.hw, m ? " " : "", m ? m->name : "", e.cur,
++		    e.out, e.caller);
++		if (++lines % 40 == 0)
++			daldry::dsync(1000);
++	}
++	LOG("dalset: %s: %u changing writes listed%s", what, lines, lines == maxLines ? " (limit reached)" : "");
++	daldry::dsync(1000);
++}
++
++// Patch 0145 (rmb-dal=D on the state -rmbdalfb kept): Apple's setDisplayMode on fb 0, dry: the boot mode, then 1280x720
++// scaled up in the panel's own timing, then the boot mode again (so that the DAL's idea of the display ends where it
++// started). All of it on this thread inside the DAL's dry window: no register, DMUB, VBIOS or PowerPlay write
++// reaches the hardware. fb +0x8a38 (AGDC) stays NULL: programDisplayMode then tells AGDC nothing about a mode that is
++// not shown, and updateResourceConfiguration, which would use it unchecked, only runs when fb +0x5fc is not 0
++// (refused). Apple publishes "ATY,fb_offset" / "_size" / "_linebytes" of its own (a wrong offset panicked the
++// accelerator in 0028b): the old values are back before the window closes. The active path, fb's working copy and
++// the timing list are put back after.
++void step4Probe() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0);
++	void *fb = reinterpret_cast<void *>(f);
++	if (!gAppleFb0Fwd() || !f || !gfbOrgSetMode || !gfbOrgVrr || !gfbOrgPix || !gfbOrgTim || !gfbOrgVal || !gfbOrgSetDt || !gWinLock || !daldry::gAddMode ||
++	    !daldry::gRec || !gRouted) {
++		LOG("dalset: refused: fb 0 state kept %d, fb0 %d, originals %d/%d/%d/%d/%d/%d, lock %d, addMode %d, record %d", gAppleFb0Fwd(), !!f,
++		    !!gfbOrgSetMode, !!gfbOrgVrr, !!gfbOrgPix, !!gfbOrgTim, !!gfbOrgVal, !!gfbOrgSetDt, !!gWinLock, !!daldry::gAddMode, !!daldry::gRec);
++		return;
++	}
++	const uint32_t need[] = {0x81c8, 0x8a08, 0x8a10, 0x8a18, 0x8a30, 0x8a40, 0x8a50};  // active path, gamma, timing list, validated timings, logger, controller, DAL helper
++	for (uint32_t o : need)
++		if (!q(f, o)) {
++			LOG("dalset: refused: fb0 +%x is NULL", o);
++			return;
++		}
++	const uint32_t needCtrl[] = {0x78f8, 0x7900, 0x7938, 0x128};  // memory manager, AsicInfo, DAL helper, link 0
++	for (uint32_t o : needCtrl)
++		if (!q(ctrl, o)) {
++			LOG("dalset: refused: controller +%x is NULL", o);
++			return;
++		}
++	LOG("dalset: fb0: AGDC configurations (+0x5fc) %u, WSAA state (+0x1e4) %u, AGDC %s, presenter %s, flags (+0x89a4) %x; controller state (+0x5f18) %x, "
++	    "mapped framebuffers (+0xb8) %x", u(f, 0x5fc), u(f, 0x1e4), q(f, 0x8a38) ? "set" : "NULL", q(f, 0x8a28) ? "set" : "NULL", u(f, 0x89a4) & 0xffff,
++	    u(ctrl, 0x5f18) & 0xff, u(ctrl, 0xb8));
++	if (u(f, 0x5fc) || u(f, 0x1e4) == 2) {
++		LOG("dalset: refused: Apple's setDisplayMode would take the AGDC configuration or the aperture path");
++		return;
++	}
++	IOTimingInformation kt {};
++	kt.flags = kIODetailedTimingValid;
++	if (appleTiming(fb, ModeApple, &kt) != kIOReturnSuccess || !kt.detailedInfo.v2.horizontalActive) {
++		LOG("dalset: refused: no timing for mode %x", ModeApple);
++		return;
++	}
++	constexpr IODisplayModeID ModeScaled = static_cast<IODisplayModeID>(0x80000003);
++	constexpr uint32_t PathN = 0x7c8, Copy = 0x81d8;
++	IODetailedTimingInformationV2 t[2] = {kt.detailedInfo.v2, kt.detailedInfo.v2};
++	t[0].__reservedA[0] = ModeApple;
++	t[1].__reservedA[0] = static_cast<uint32_t>(ModeScaled);
++	t[1].horizontalScaled = 1280, t[1].verticalScaled = 720;
++	WinCount c {};
++	bool ran = false;
++	{  // what Apple says about the scaled timing; a whole description, so that it enters the validated list
++		IOFBDisplayModeDescription d {};
++		d.timingInfo.flags = kIODetailedTimingValid;
++		d.timingInfo.detailedInfo.v2 = t[1];
++		LOG("dalset: calling Apple's validateDetailedTiming on 1280x720 scaled to %ux%u; if the log stops here, it panicked or hung", t[1].horizontalActive,
++		    t[1].verticalActive);
++		daldry::dsync(2000);
++		uint32_t miss = 0;
++		IOReturn r = appleValidate(fb, &d, sizeof(d), c, ran, &miss);
++		LOG("dalset: validateDetailedTiming(1280x720 scaled) %s %x (missing object %x); info %ux%u flags %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX",
++		    ran ? "=" : "NOT RUN", r, miss, d.info.nominalWidth, d.info.nominalHeight, d.info.flags, c.writes, c.iri, c.cmds, c.tables, c.aux);
++	}
++	auto arr = OSArray::withCapacity(2);
++	for (int i = 0; arr && i < 2; i++)
++		if (auto dt = OSData::withBytes(&t[i], sizeof(t[i]))) {
++			arr->setObject(dt);
++			dt->release();
++		}
++	auto save = static_cast<uint8_t *>(IOMalloc(2 * PathN));
++	if (!arr || arr->getCount() != 2 || !save) {
++		LOG("dalset: refused: out of memory");
++		OSSafeReleaseNULL(arr);
++		if (save)
++			IOFree(save, 2 * PathN);
++		return;
++	}
++	uint64_t act = q(f, 0x81c8), gamma = q(f, 0x8a08), list = q(f, 0x8a10);
++	memcpy(save, reinterpret_cast<void *>(act), PathN);
++	memcpy(save + PathN, reinterpret_cast<void *>(f + Copy), PathN);
++	uint8_t gammaValid = *reinterpret_cast<volatile uint8_t *>(gamma + 0x10);
++	IOReturn rs = appleSetTimings(fb, arr, c, ran);
++	LOG("dalset: setDetailedTimings(2) %s %x; gamma: linear %u", ran ? "=" : "NOT RUN", rs, *reinterpret_cast<volatile uint8_t *>(gamma + 0xd));
++
++	auto svc = static_cast<IOService *>(fb);
++	static const char *const keys[] {"ATY,fb_offset", "ATY,fb_size", "ATY,fb_linebytes", "ATY,fb_maxstretch", "ATY,fb_maxshrink", "ATY,fb_minVTotal",
++		"ATY,fb_maxVTotal"};
++	OSObject *old[arrsize(keys)] {};
++	for (size_t i = 0; i < arrsize(keys); i++)
++		old[i] = svc->copyProperty(keys[i]);
++
++	auto set = [&](const char *what, IODisplayModeID mode, uint32_t maxLines) {
++		LOG("dalset: %s: calling Apple's setDisplayMode(%x, depth 1) in the dry window; if the log stops here, it panicked or hung", what, static_cast<uint32_t>(mode));
++		daldry::dsync(2000);
++		IOReturn r = kIOReturnNotReady;
++		uint32_t w0 = daldry::gRecN, aux0 = daldry::gAuxReal, t0 = daldry::ms(), t1 = t0;
++		daldry::gSpMax = 0;
++		daldry::gSp0 = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++		bool ok = inWindow([&] {
++			gRawThr = current_thread();
++			daldry::gSpWatch = true;
++			r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex)>(gfbOrgSetMode)(fb, mode, 1);
++			daldry::gSpWatch = false;
++			gRawThr = nullptr;
++			for (size_t i = 0; i < arrsize(keys); i++)  // gopfb's layout back at once (0028b)
++				if (old[i])
++					svc->setProperty(keys[i], old[i]);
++				else
++					svc->removeProperty(keys[i]);
++			t1 = daldry::ms();
++		}, c);
++		uint32_t w1 = daldry::gRecN;
++		LOG("dalset: %s: setDisplayMode(%x) %s %x after %u ms; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX refused, %u AUX sent; deepest stack below "
++		    "the probe's frame at a write %u bytes",
++		    what, static_cast<uint32_t>(mode), ok ? "=" : "NOT RUN (window busy)", r, t1 - t0, c.writes, c.iri, c.cmds, c.tables, c.aux, daldry::gAuxReal - aux0,
++		    daldry::gSpMax);
++		if (!ok)
++			return false;
++		LOG("dalset: %s: Apple's screen offset %llx (gopfb's ATY,fb_offset %llx), size %llx, %u bytes/row, %u bpp (%x); change flags of slot 0 %x", what,
++		    q(f, 0x8918), FbOffset, q(f, 0x8920), u(f, 0x8928), u(f, 0x892c) & 0xffff, u(f, 0x892c), u(f, Copy + 0xe4));
++		LOG("dalset: %s: active path: mode %x depth %u, viewport %ux%u, native %ux%u, source %ux%u, scaled rectangle %ux%u at %u,%u, change flags now %x; "
++		    "scaling ranges %u: %u %u %u %u %u %u %u %u | %u %u %u %u %u %u %u %u, min underscan %u",
++		    what, u(act, 8), u(act, 0xc), u(act, 0xb0), u(act, 0xb4), u(act, 0xc0), u(act, 0xc4), u(act, 0x71c), u(act, 0x720), u(act, 0x72c), u(act, 0x730),
++		    u(act, 0x734), u(act, 0x738), u(act, 0xe4), u(act, 0x7c4), u(act, 0x764), u(act, 0x768), u(act, 0x76c), u(act, 0x770), u(act, 0x774), u(act, 0x778),
++		    u(act, 0x77c), u(act, 0x780), u(act, 0x784), u(act, 0x788), u(act, 0x78c), u(act, 0x790), u(act, 0x794), u(act, 0x798), u(act, 0x79c), u(act, 0x7a0),
++		    u(act, 0x760));
++		recSummary(what, w0, w1, maxLines);
++		return r == kIOReturnSuccess;
++	};
++	bool ok = ran && rs == kIOReturnSuccess && set("same mode", ModeApple, 600);
++	if (ok) {
++		bool scaled = set("scaled", ModeScaled, 2500);
++		bool back = set("back", ModeApple, 600);
++		LOG("dalset: same mode ok, scaled %s, back %s", scaled ? "ok" : "FAILED", back ? "ok" : "FAILED: reboot before anything else");
++	}
++	// put back: the paths first (act +0x10 is mode 0x2000's timing again), then the timing list as 0134 left it
++	memcpy(reinterpret_cast<void *>(act), save, PathN);
++	memcpy(reinterpret_cast<void *>(f + Copy), save + PathN, PathN);
++	*reinterpret_cast<volatile uint8_t *>(gamma + 0x10) = gammaValid;
++	IOReturn rn = appleSetTimings(fb, nullptr, c, ran);
++	uint32_t ra = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(daldry::gAddMode)(list, act + 0x10);
++	IOTimingInformation tb {};
++	tb.flags = kIODetailedTimingValid;
++	IOReturn rb = appleTiming(fb, ModeApple, &tb);
++	uint64_t offNow = 0;
++	auto po = svc->copyProperty("ATY,fb_offset");
++	if (auto d = OSDynamicCast(OSData, po))
++		if (d->getLength() == sizeof(offNow))
++			memcpy(&offNow, d->getBytesNoCopy(), sizeof(offNow));
++	OSSafeReleaseNULL(po);
++	for (auto &o : old)
++		OSSafeReleaseNULL(o);
++	arr->release();
++	IOFree(save, 2 * PathN);
++	LOG("dalset: done, put back: setDetailedTimings(NULL) %x, addMode %x, mode %x timing %x (%ux%u scaled %ux%u), ATY,fb_offset %llx", rn, ra, ModeApple, rb,
++	    tb.detailedInfo.v2.horizontalActive, tb.detailedInfo.v2.verticalActive, tb.detailedInfo.v2.horizontalScaled, tb.detailedInfo.v2.verticalScaled, offNow);
++	daldry::dsync(2000);
++}
+ }  // namespace gopfb
+ 
++void dalSetModeProbe() { gopfb::step4Probe(); }  // 0145
++
+ // Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
+ // framebuffer would answer for fb 0 once its boot display were set up as AmdRadeonFramebuffer::enableController
+ // and initializeBootDisplay (0xbf68fdc) do, without their side effects. Only software state, every piece saved
+@@ -8584,7 +8803,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		{FBSYM("19getPixelInformationEiiiP18IOPixelInformation"), getPixelInformation, gfbOrgPix},
+ 		{FBSYM("21getCurrentDisplayModeEPiS0_"), getCurrentDisplayMode, gfbOrgCur},
+ 		{FBSYM("21getStartupDisplayModeEPiS0_"), getStartupDisplayMode},
+-		{FBSYM("14setDisplayModeEii"), setDisplayMode},
++		{FBSYM("14setDisplayModeEii"), setDisplayMode, gfbOrgSetMode},
+ 		{FBSYM("21setStartupDisplayModeEii"), setStartupDisplayMode},
+ 		{FBSYM("27getTimingInfoForDisplayModeEiP19IOTimingInformation"), getTimingInfoForDisplayMode, gfbOrgTim},
+ 		{FBSYM("22validateDetailedTimingEPvy"), validateDetailedTiming, gfbOrgVal},
+@@ -8615,6 +8834,14 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		patcher.clearError();
+ 	}
+ 	gRouted = routed == arrsize(reqs) && gIrqLock;
++	{  // 0145
++		KernelPatcher::RouteRequest vrrReq {"__ZN29AMDRadeonX6000_AmdFbPresenter10prepareVRREbPK28AmdDetailedTimingInformation", prepareVRR, gfbOrgVrr};
++		if (!patcher.routeMultiple(index, &vrrReq, 1, address, size)) {
++			gfbOrgVrr = 0;
++			LOG("gopfb: failed to route prepareVRR (err %d): rmb-dal=D will refuse", patcher.getError());
++		}
++		patcher.clearError();
++	}
+ 	if (checkKernelArgument("-rmbagdc")) {
+ 		KernelPatcher::RouteRequest capReq {"__ZNK30AMDRadeonX6000_AmdAgdcServices23getFbExtendedCapabilityEP29AGDCFBGetExtendedCapability_tm",
+ 			agdcExtCap, gfbOrgAgdcExtCap};
+-- 
+2.50.1 (Apple Git-155)
+

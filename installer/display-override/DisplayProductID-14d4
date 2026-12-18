@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>5332</integer>
+	<key>DisplayVendorID</key>
+	<integer>3502</integer>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAAGQAAAA4QAAAAB
+		</data>
+		<data>
+		AAAFQAAAAvQAAAAB
+		</data>
+		<data>
+		AAAFAAAAAtAAAAAB
+		</data>
+		<data>
+		AAAEAAAAAkAAAAAB
+		</data>
+	</array>
+</dict>
+</plist>
