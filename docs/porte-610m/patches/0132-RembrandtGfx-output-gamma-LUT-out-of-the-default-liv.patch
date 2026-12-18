@@ -1,0 +1,73 @@
+From bcea2029b6d4eee740fa354f04fd169ca6cab939 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 13:30:16 +0700
+Subject: [PATCH] RembrandtGfx: output gamma LUT out of the default live
+ classes
+
+The first live run (classes 7) turned the panel's colours psychedelic.
+The DAL's MPCC_OGAM0 from our "linear" AmdFbGamma has END_CNTL1 base 0,
+START_SLOPE 0x1f000 and a LUT that is not monotonic (Linux: 0x1f000,
+0x229d7, a ramp). MPCC_OGAM0 is now class 40, outside the default 7; class
+2 keeps MPCC0 and the output CSC.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f60fdf1..f80a287 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -741,7 +741,11 @@ void cmds(uint32_t from, uint32_t to);
+ // OPP_ID, MPC_OUT0_MUX, DPG0, OPP, the surface address and flip registers (the accelerator's flips own them),
+ // the cursor, DRAM_STATE_CNTL, OTG0_OTG_CONTROL and OTG0_OTG_CLOCK_CONTROL. Classes (DCN 3.1.6 registers):
+ //   1  FMT0                                  4cfc-4d09
+-//   2  MPC colour: MPCC0 3-d, MPCC_OGAM0, MPC_OUT0 CSC   9003-900d, 9100-9157, 9581-95ad
++//   2  MPC colour: MPCC0 3-d, MPC_OUT0 CSC   9003-900d, 9581-95ad
++//   40 MPCC_OGAM0 (output gamma LUT)      9100-9157  (0132: out of 2; the first live run with it, rmb-dal=L
++//      2026-12-18 13:26, turned the panel's colours psychedelic: the DAL's OGAM from our "linear" AmdFbGamma
++//      has END_CNTL1 base 0, START_SLOPE 0x1f000 and a LUT that is not monotonic, where Linux has 0x1f000 /
++//      0x229d7 and a ramp)
+ //   4  DPP0: CNVC_CFG0, DSCL0, CM0           418f-41ae, 41b9-41da, 41e0-42d8
+ //   8  DML: HUBP0, HUBPREQ0 (not 3aca-3adc), HUBPRET0, DCHUBBUB_ARB (not 39bc)
+ //   10 OTG0 (4fea-5062, not 5001 / 5046), ODM0 4f8a-4f91
+@@ -764,8 +768,10 @@ uint32_t liveClass(uint32_t hw) {
+ 	auto in = [hw](uint32_t a, uint32_t b) { return hw >= a && hw <= b; };
+ 	if (in(0x4cfc, 0x4d09))
+ 		return 1;
+-	if (in(0x9003, 0x900d) || in(0x9100, 0x9157) || in(0x9581, 0x95ad))
++	if (in(0x9003, 0x900d) || in(0x9581, 0x95ad))
+ 		return 2;
++	if (in(0x9100, 0x9157))
++		return 0x40;  // 0132
+ 	if (in(0x418f, 0x41ae) || in(0x41b9, 0x41da) || in(0x41e0, 0x42d8))
+ 		return 4;
+ 	if (in(0x3aa5, 0x3abc) || (in(0x3ac7, 0x3b28) && !in(0x3aca, 0x3adc)) || in(0x3b2c, 0x3b35) || (in(0x39b9, 0x39e3) && hw != 0x39bc))
+@@ -775,7 +781,7 @@ uint32_t liveClass(uint32_t hw) {
+ 	if (hw == 0x554b || hw == 0x55eb || in(0x5528, 0x5531))
+ 		return 0x20;
+ 	if (hw == Otg0Lock)
+-		return 0x1e;  // any of 2 / 4 / 8 / 10
++		return 0x5e;  // any of 2 / 4 / 8 / 10 / 40
+ 	return 0;
+ }
+ void liveWrite(uint32_t hw, uint32_t v) {
+@@ -2637,10 +2643,11 @@ void run(int v) {
+ 			uint32_t m = 0;
+ 			for (char *c = buf; *c; c++)
+ 				m = m * 16 + static_cast<uint32_t>(*c >= 'a' ? *c - 'a' + 10 : *c >= 'A' ? *c - 'A' + 10 : *c - '0');
+-			gLiveReq = m & 0x3f;
++			gLiveReq = m & 0x7f;
+ 		}
+-		LOG("daldry: LIVE run: mode set and flip write classes %x to the hardware (1 FMT0, 2 MPC colour, 4 DPP0, 8 DML, "
+-		    "10 OTG0/ODM0, 20 SDP); everything else stays dry; rmb-dal=u puts the old values back", gLiveReq);
++		LOG("daldry: LIVE run: mode set and flip write classes %x to the hardware (1 FMT0, 2 MPCC0 + output CSC, 4 DPP0, "
++		    "8 DML, 10 OTG0/ODM0, 20 SDP, 40 output gamma LUT); everything else stays dry; rmb-dal=u puts the old values back",
++		    gLiveReq);
+ 	}
+ 	if (!ctrl || !dal || !iface || !gPowerUp || slot != gPowerUp) {
+ 		LOG("daldry: refused: the controller, the DAL helper or its powerUp is not where this kext expects them");
+-- 
+2.50.1 (Apple Git-155)
+

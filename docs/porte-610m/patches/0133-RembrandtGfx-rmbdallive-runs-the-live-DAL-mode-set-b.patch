@@ -1,0 +1,71 @@
+From 05f5846ae34541d1a9d6212d479ad51ef2ccadc7 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 14:05:43 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdallive runs the live DAL mode set by
+ itself at boot
+
+With -rmbdaldry and -rmbdallive the watch thread runs L once, at the point
+of the boot every manual 0131/0132 run used (30 s after framebuffer start):
+seamless power-up and detection dry, mode set and flip live for the classes
+of NVRAM rmb-dal-live, default 3f (every class verified on the panel; the
+output gamma LUT stays out). rmb-dal=u still undoes it.
+
+The 0131 comment on the output gamma is corrected: the LUT data is
+monotonic (DCN3 custom float); the suspects are END_CNTL1 = 0 and the last
+point.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f80a287..8e53ba7 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -745,7 +745,8 @@ void cmds(uint32_t from, uint32_t to);
+ //   40 MPCC_OGAM0 (output gamma LUT)      9100-9157  (0132: out of 2; the first live run with it, rmb-dal=L
+ //      2026-12-18 13:26, turned the panel's colours psychedelic: the DAL's OGAM from our "linear" AmdFbGamma
+ //      has END_CNTL1 base 0, START_SLOPE 0x1f000 and a LUT that is not monotonic, where Linux has 0x1f000 /
+-//      0x229d7 and a ramp)
++//      0x229d7 and a ramp; 0133: the LUT data is monotonic after all, DCN3 custom float 15000..1f07f, read
++//      the 0131 log wrong; suspects are END_CNTL1 = 0 and the last point 3907e)
+ //   4  DPP0: CNVC_CFG0, DSCL0, CM0           418f-41ae, 41b9-41da, 41e0-42d8
+ //   8  DML: HUBP0, HUBPREQ0 (not 3aca-3adc), HUBPRET0, DCHUBBUB_ARB (not 39bc)
+ //   10 OTG0 (4fea-5062, not 5001 / 5046), ODM0 4f8a-4f91
+@@ -2501,6 +2502,7 @@ void tearCount(const char *step, uint32_t w0, uint32_t w1) {
+ 	    step, w0, w1, all, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
+ }
+ uint32_t gLiveReq;  // 0131: classes for this run's mode set (0 = dry)
++bool gAutoLive;     // 0133: the L run started by -rmbdallive
+ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	IODetailedTimingInformationV2 t;
+@@ -2629,7 +2631,7 @@ void run(int v) {
+ 	bool links = v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k' || v == 'L', mode = v == 's' || v == 'f' || v == 'k' || v == 'L',
+ 	     plane = v == 'f' || v == 'k' || v == 'L', seamless = v == 'b' || v == 'k' || v == 'L';
+ 	if (v == 'L') {  // 0131
+-		gLiveReq = 7;
++		gLiveReq = gAutoLive ? 0x3f : 7;  // 0133: the boot-time run defaults to every class verified on the panel
+ 		auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+ 		auto p = opts ? opts->copyProperty("rmb-dal-live") : nullptr;
+ 		char buf[12] = {};
+@@ -2789,6 +2791,15 @@ void undo() {
+ void watch(void *, wait_result_t) {
+ 	IOSleep(30000);  // after the desktop came up
+ 	int last = request();
++	// Patch 0133 (-rmbdallive, with -rmbdaldry): the L run by itself, once, at this point of every boot (the
++	// moment every manual run of 0131/0132 used): seamless power-up and detection dry, then the mode set and the
++	// flip with the classes of NVRAM rmb-dal-live, default 3f (every class verified on the panel; the output
++	// gamma LUT, 40, stays out). rmb-dal=u undoes it as after a manual run; requests are refused afterwards.
++	if (checkKernelArgument("-rmbdallive") && !gDone) {
++		gAutoLive = true;
++		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
++		run('L');
++	}
+ 	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600 && (!gDone || gUndoN); t++) {
+ 		IOSleep(1000);
+-- 
+2.50.1 (Apple Git-155)
+

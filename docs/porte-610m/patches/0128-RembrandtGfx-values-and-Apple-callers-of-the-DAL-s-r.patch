@@ -1,0 +1,109 @@
+From 1319917d1a2d76564619b3fafaa2d25b653403a0 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 12:02:38 +0700
+Subject: [PATCH] RembrandtGfx: values and Apple callers of the DAL's reads in
+ trail mode
+
+The 0127 seamless run showed the mode set reading DIG0, DP_DTO0_PHASE,
+OTG0_CONTROL, the OTG0 blank registers and the ODM source just before it
+takes pipe 0 down: the boot-timing check, which fails. In trail mode the
+first read of each register now logs the value the DAL got (window or
+hardware), and reads and writes log up to five return addresses in
+AMDRadeonX6000Framebuffer from the frame-pointer chain, so the failing
+check can be found in the disassembly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 53 ++++++++++++++++++++++++++++++------
+ 1 file changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 31e1bc6..0b24667 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -651,14 +651,43 @@ void auxWrite(uint32_t hw, uint32_t val) {
+ }
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
+ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v);
+-bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
+-	if (gTrail && hw < 0x20000 && !(gReadSeen[hw / 8] & (1u << (hw % 8)))) {
+-		gReadSeen[hw / 8] = static_cast<uint8_t>(gReadSeen[hw / 8] | (1u << (hw % 8)));
+-		LOG("daldry: s +%u ms first read %x (hw %x), stack %u (max %u)", ms(), dal, hw,
+-		    static_cast<uint32_t>(gSp0 - reinterpret_cast<uintptr_t>(__builtin_frame_address(0))), gSpMax);
+-		trailNote();
++// 0128: the Apple callers of a register access in trail mode: the return addresses on the frame-pointer
++// chain (Apple's code keeps rbp frames) that fall in AMDRadeonX6000Framebuffer's text, innermost first,
++// up to 5. Walked only between this frame and the dry run's own frame (gSp0), so never off the stack.
++void chain(char *out, size_t len) {
++	out[0] = 0;
++	auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++	size_t o = 0;
++	for (int i = 0, n = 0; i < 24 && n < 5 && fp > 0 && fp + 16 <= gSp0 && !(fp & 7); i++) {
++		auto f = reinterpret_cast<const uintptr_t *>(fp);
++		uint32_t off = callerOffFwd(reinterpret_cast<void *>(f[1]));
++		if (off >= 0xbe00000 && off < 0xc300000 && o + 10 < len) {
++			o += snprintf(out + o, len - o, " %x", off);
++			n++;
++		}
++		if (f[0] <= fp)
++			break;
++		fp = f[0];
+ 	}
+-	return readInner(dal, hw, v);
++}
++// 0128: in trail mode, the first read of each register with the value the DAL got (shadow or hardware) and
++// its Apple callers. Called after the value is known: from read() when the window answers, and from
++// wrapRead / wrapRawRead after the hardware read.
++void readSeen(uint32_t dal, uint32_t hw, uint32_t v, bool shadow) {
++	if (!gTrail || hw >= 0x20000 || (gReadSeen[hw / 8] & (1u << (hw % 8))))
++		return;
++	gReadSeen[hw / 8] = static_cast<uint8_t>(gReadSeen[hw / 8] | (1u << (hw % 8)));
++	char c[64];
++	chain(c, sizeof(c));
++	LOG("daldry: s +%u ms first read %x (hw %x) = %x%s, stack %u (max %u), from%s", ms(), dal, hw, v, shadow ? " (window)" : "",
++	    static_cast<uint32_t>(gSp0 - reinterpret_cast<uintptr_t>(__builtin_frame_address(0))), gSpMax, c);
++	trailNote();
++}
++bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
++	bool r = readInner(dal, hw, v);
++	if (r)
++		readSeen(dal, hw, v, true);
++	return r;
+ }
+ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	OSIncrementAtomic(&gReads);
+@@ -730,7 +759,9 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	if (i < RecN && gRec)
+ 		gRec[i] = {ms(), kind, dal, hw, cur, val, out, callerOffFwd(ra)};
+ 	if (gTrail) {
+-		LOG("daldry: s +%u ms w%u %s %x->%x: %x -> %x (%x)", ms(), i, kind == KDal ? "DAL" : "raw", dal, hw, cur, val, callerOffFwd(ra));
++		char c[64];  // 0128
++		chain(c, sizeof(c));
++		LOG("daldry: s +%u ms w%u %s %x->%x: %x -> %x (%x) from%s", ms(), i, kind == KDal ? "DAL" : "raw", dal, hw, cur, val, callerOffFwd(ra), c);
+ 		trailNote();
+ 	}
+ 	else
+@@ -797,8 +828,10 @@ uint64_t wrapRead(uint64_t helper, uint64_t reg, uint64_t c, uint64_t d, uint64_
+ 	if (auto k = fieldKind(hw); k != Fields::None)
+ 		v = fieldsToDal(k, v & 0xFFFFFFFF);
+ 	traceAccess(true, r, hw, v & 0xFFFFFFFF);
+-	if (daldry::mine())  // 0127
++	if (daldry::mine()) {  // 0127, 0128
+ 		daldry::lowRead(r, hw, v & 0xFFFFFFFF);
++		daldry::readSeen(r, hw, v & 0xFFFFFFFF, false);
++	}
+ 	v = (v & ~0xFFFFFFFFull) | usbcTraceRead(hw, v & 0xFFFFFFFF);
+ 	phyExit(true, r, hw, v & 0xFFFFFFFF);
+ 	if (r == CcDcPipeDis) {
+@@ -2123,6 +2156,8 @@ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
+ 		return 0;
+ 	rawPhyCheck(true, true, r, 0, caller);
+ 	uint64_t v = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(Org)(self, reg);
++	if (daldry::mine() && !irqPassReg(r))  // 0128
++		daldry::readSeen(r, r, v & 0xFFFFFFFF, false);
+ 	traceAccess(true, r | 0x80000000, caller, v & 0xFFFFFFFF);
+ 	rawPhyCheck(false, true, r, v & 0xFFFFFFFF, caller);
+ 	logRawAccess(true, r, v & 0xFFFFFFFF, caller);
+-- 
+2.50.1 (Apple Git-155)
+
