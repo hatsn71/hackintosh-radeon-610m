@@ -107,6 +107,39 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
   in `kIODisplayModeIDReservedBase` space, each checked by `validateDetailedTiming`; the current mode is matched
   by its detailed timing (`getTimingInfoForDisplayMode`). gopfb answers neither (`kIOReturnUnsupported`) and
   gives fb 0 no EDID, so IODisplay installs no detailed timings today.
+- **Step 1 done (0136-0138, `-rmbdalfb`):** the DAL run happens inside fb 0's `enableController` (13.6 s, before
+  IOFramebuffer opens fb 0): full seamless mode set in 19 ms, 179 live writes, `updateSurfaceInfo` = 0, and fb 0's
+  Apple boot-display state is kept (`rmb-dal=A` asks Apple's originals on it). Panel normal. The early run logs
+  no per-access lines (they overflowed the kernel message buffer before the disk log writer started, 0136); its
+  results are logged again at 30 s (`summary of the run in fb 0's enableController`). At that time HUBP0 scans the
+  GOP console out of VRAM +0 (0138: offset 0 is a valid path surface).
+- **Step 2, design notes:** Apple's mode information has flags 0 (gopfb: Valid | Safe | Default | Native) and
+  its current depth index is 1 of max 1 (gopfb: 0 of 0), with 8 bpc / 32 bpp at depth 1. Before IOFramebuffer
+  sees Apple's answers: check what Apple's depth 0 is (`getPixelInformation(0x2000, 0)`) and what its
+  `connectFlags` says for `0x2000`, since user space needs a valid flag and a depth whose pixel format matches the
+  surface the kext flips (32 bpp, 8 bpc). A dry `A`-style comparison of those first, then the switch.
+- **Step 2 done (0139/0140, `-rmbdalfbq`):** IOFramebuffer uses Apple's mode `0x2000` with its detailed timing
+  (`IOFBConfig` `TM`, `IOFBCurrentPixelClock` 152840000), one depth (Apple's depth 1, 32 bpp; Apple's depth 0 is
+  16 bpp), Valid | Safe | Default | Native added (Apple gives 0, its `connectFlags` sets none). Panel normal.
+- **Step 3 notes:** once user space gets the EDID and Apple validates detailed timings, it installs modes with
+  IDs in `kIODisplayModeIDReservedBase` space and may switch to its own ID for the same 1920x1080 timing; until
+  Apple's `setDisplayMode` runs (step 4), `setDisplayMode` must accept any mode whose timing equals the kept one
+  (a no-op) and refuse the rest.
+- **Step 3 coded (0141, `-rmbdalfbe`, works from 0144):** Apple's `hasDDCConnect` / `getDDCBlock` read the DAL sink's
+  EDID (no AUX); `validateDetailedTiming` / `setDetailedTimings` are Apple's, run in the dry window; only the kept
+  timing is valid until step 4. Test order: `rmb-dal=A` (log `dalfb: step 3`: EDID same as the AUX read, validation
+  0 with no writes, installed ID answered with the same timing), then a boot with `-rmbdalfbe`.
+- **0141 run:** the EDID part is right (same as the AUX read); validation and installation never ran, because
+  `inWindow` tested `gopfb::gOn` instead of `daldry::gOn`. Fixed in 0142.
+- **0142 run: kernel panic** in Apple's `validateDetailedTiming`: fb `+0x8a38` (AGDC) is NULL, because only Apple's
+  `enableController` sets it. 0143 sets it for the call and checks the other objects first.
+- **0143 run: the step 3 checks pass** (validation and installation 0, nothing written). To repeat `rmb-dal=A`,
+  delete the old NVRAM value first.
+- **0143 boot with `-rmbdalfbe`:** clean, but macOS never asked for the EDID: IODisplay wants `'hddc'` answered first.
+  0144 answers it.
+- **Step 3 done (0144, `-rmbdalfbe`):** macOS reads the panel's EDID through Apple's framebuffer. User space sent no
+  detailed timings (the EDID's only one is the boot mode; no `IOFBScalerInfo`), so validation and installation are
+  proven by `rmb-dal=A` only. Step 4 must also set fb `+0x8a38` (AGDC) for Apple's `setDisplayMode`.
 - **Next steps, in order, each behind its own switch:**
   1. Run the DAL sequence and the fb 0 state setup in `enableController` (fb 0, before IOFramebuffer opens it),
      not 30 s later, and keep the state (no restore).

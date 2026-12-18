@@ -1,0 +1,138 @@
+From 2c695c1410a049ee28802f5b89cea544896a5534 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 14:31:50 +0700
+Subject: [PATCH] RembrandtGfx: quiet early DAL run, its results logged again
+ later
+
+The 0136 boot run's per-access lines overflowed the kernel message buffer
+before the disk log writer started: everything from 10.29 s to 12.48 s was
+lost, the mode set's result with it (the write dump that survived ends at
+w1228, +128 ms, an OTG0 lock and unlock with nothing between). In the early
+run the trail lines and the write dump are left out; powerUp, links,
+detection, boot display, setDisplayMode (time, write range, live writes),
+updateSurfaceInfo and the totals are kept and logged again from the watch
+thread at 30 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 35 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index cb96c5f..5f6e4b4 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -457,6 +457,14 @@ uint32_t ms();
+ // 0136: the -rmbdalfb run happens inside enableController, before the disk log writer can run: waiting for it
+ // there (dump: 1 s per 40 lines) would hold the boot for a minute. dsync only waits outside that run.
+ bool gEarly;
++// 0137: the 0136 boot run's per-access lines overflowed the kernel message buffer before the disk log writer
++// started (everything from 10.29 s to 12.48 s was lost, the mode set's result with it). In that run the trail
++// lines and the write dump are left out, and the run's results are kept here and logged again from the watch
++// thread once the disk log runs.
++struct Summary {
++	bool ran;
++	uint32_t power, links, detect, boot, setMode, setModeMs, w0, w1, upd, live, undo, total, cmds;
++} gSum;
+ void dsync(unsigned msec) {
+ 	if (!gEarly)
+ 		diskLogSync(msec);
+@@ -684,6 +692,8 @@ void readSeen(uint32_t dal, uint32_t hw, uint32_t v, bool shadow) {
+ 	if (!gTrail || hw >= 0x20000 || (gReadSeen[hw / 8] & (1u << (hw % 8))))
+ 		return;
+ 	gReadSeen[hw / 8] = static_cast<uint8_t>(gReadSeen[hw / 8] | (1u << (hw % 8)));
++	if (gEarly)  // 0137
++		return;
+ 	char c[64];
+ 	chain(c, sizeof(c));
+ 	LOG("daldry: s +%u ms first read %x (hw %x) = %x%s, stack %u (max %u), from%s", ms(), dal, hw, v, shadow ? " (window)" : "",
+@@ -832,7 +842,7 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	uint32_t i = static_cast<uint32_t>(OSIncrementAtomic(&gRecN));
+ 	if (i < RecN && gRec)
+ 		gRec[i] = {ms(), kind, dal, hw, cur, val, out, callerOffFwd(ra)};
+-	if (gTrail) {
++	if (gTrail && !gEarly) {  // 0137: not in the early boot run
+ 		char c[64];  // 0128
+ 		chain(c, sizeof(c));
+ 		LOG("daldry: s +%u ms w%u %s %x->%x: %x -> %x%s (%x) from%s", ms(), i, kind == KDal ? "DAL" : "raw", dal, hw, cur, val,
+@@ -2593,6 +2603,7 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 		LOG("daldry: LIVE: setDisplayMode wrote %u registers to the hardware (classes %x), %u kept for rmb-dal=u", gLiveN, gLiveReq, gUndoN);
+ 	LOG("daldry: deepest stack below the dry run's frame during setDisplayMode: %u bytes", gSpMax);
+ 	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
++	gSum.setMode = rs, gSum.setModeMs = ms() - t0, gSum.w0 = w0, gSum.w1 = gRecN, gSum.live = gLiveN, gSum.undo = gUndoN;  // 0137
+ 	gModeW1 = gRecN;
+ 	if (plane && rs == 0 && *reinterpret_cast<uint16_t *>(path + 0x754)) {
+ 		// 0101: the flip path. AmdDalHelper::updateSurfaceInfo(plane, path) = DAL interface vt 0x180 with an
+@@ -2618,6 +2629,7 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 			gLive = 0;
+ 			gTrail = false;
+ 			LOG("daldry: step updateSurfaceInfo = %x after %u ms, writes w%u..w%u, %u DMUB commands", ru, ms() - t1, w1, gRecN, gCmds - c1);
++			gSum.upd = ru;  // 0137
+ 			IOFree(pl, 0x200);
+ 		}
+ 	}
+@@ -2728,6 +2740,7 @@ void run(int v) {
+ 	gAuxEmu = links && !checkKernelArgument("-rmbdalnoaux");  // 0097
+ 	gOn = true;
+ 	auto r = reinterpret_cast<uint32_t (*)(uint64_t)>(gPowerUp)(dal);
++	gSum.power = r, gSum.setMode = 0xdead, gSum.upd = 0xdead;  // 0137
+ 	uint32_t powerMs = ms(), powerW = gRecN;
+ 	LOG("daldry: after powerUp: DAL power_down_display_on_boot %u", *reinterpret_cast<volatile uint8_t *>(iface + IfacePowerDownOnBoot));
+ 	if (links && r == 0) {
+@@ -2743,9 +2756,9 @@ void run(int v) {
+ 			LOG("daldry: step %s = %x after %u ms, writes w%u..w%u", name, rr, ms() - t0, w0, gRecN);
+ 			return rr;
+ 		};
+-		step("setupLinks", gSetupLinks);
+-		step("detectAllDisplays", gDetectAll);
+-		step("establishBootDisplay", gBootDisplay);
++		gSum.links = step("setupLinks", gSetupLinks);  // 0137: kept
++		gSum.detect = step("detectAllDisplays", gDetectAll);
++		gSum.boot = step("establishBootDisplay", gBootDisplay);
+ 	}
+ 	if (mode && r == 0)
+ 		modeSet(ctrl, dal, plane, seamless);
+@@ -2779,13 +2792,18 @@ void run(int v) {
+ 		}
+ 	}
+ 	dsync(2000);
+-	dump();
++	gSum.ran = true, gSum.total = gRecN, gSum.cmds = gCmds;  // 0137
++	if (gEarly)
++		LOG("daldry: write dump left out in the early boot run (0137)");
++	else
++		dump();
+ }
+ // 0131: the GOP's values back, newest first, under the OTG0 lock.
+ }  // namespace daldry
+ }  // namespace
+ void dalAppleFbProbe(int how);  // 0134, after gopfb (0136: 0 = a, 1 = set up and keep, 2 = A, ask only)
+ void dalFbEarly();  // 0136, after gopfb
++bool gAppleFb0Fwd();  // 0137
+ namespace {
+ namespace daldry {
+ void undo() {
+@@ -2815,6 +2833,12 @@ void watch(void *, wait_result_t) {
+ 	// moment every manual run of 0131/0132 used): seamless power-up and detection dry, then the mode set and the
+ 	// flip with the classes of NVRAM rmb-dal-live, default 3f (every class verified on the panel; the output
+ 	// gamma LUT, 40, stays out). rmb-dal=u undoes it as after a manual run; requests are refused afterwards.
++	if (gSum.ran)  // 0137: the early (-rmbdalfb) run, once the disk log runs
++		LOG("daldry: summary of the run in fb 0's enableController: powerUp %x, setupLinks %x, detectAllDisplays %x, "
++		    "establishBootDisplay %x, setDisplayMode %x after %u ms (writes w%u..w%u, %u live, %u kept for undo), updateSurfaceInfo %x; "
++		    "%u writes, %u DMUB commands; fb 0 Apple state %s",
++		    gSum.power, gSum.links, gSum.detect, gSum.boot, gSum.setMode, gSum.setModeMs, gSum.w0, gSum.w1, gSum.live, gSum.undo, gSum.upd,
++		    gSum.total, gSum.cmds, gAppleFb0Fwd() ? "kept" : "not kept");
+ 	if (checkKernelArgument("-rmbdallive") && !gDone) {
+ 		gAutoLive = true;
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+@@ -7957,6 +7981,7 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ // 0136: how = 0 (rmb-dal=a): set up, ask, put back; 1 (-rmbdalfb boot run): set up, ask, keep; 2 (rmb-dal=A): ask
+ // only, on the state 1 kept.
+ bool gAppleFb0;  // 0136: fb 0's Apple boot-display state is set up and kept
++bool gAppleFb0Fwd() { return gAppleFb0; }
+ void dalAppleFbProbe(int how) {
+ 	using namespace daldry;
+ 	if (how == 2 && !gAppleFb0) {
+-- 
+2.50.1 (Apple Git-155)
+

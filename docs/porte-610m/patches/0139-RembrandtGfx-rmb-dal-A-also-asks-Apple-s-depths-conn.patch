@@ -1,0 +1,85 @@
+From f25342019f2fd0fe238cde5d31e595962a9a820d Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 14:39:27 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=A also asks Apple's depths,
+ connectFlags and pixel formats
+
+gopfb off, step 2 checks: Apple's mode information has flags 0 and depth
+index 1 of 1, where gopfb gives Valid|Safe|Default|Native and depth 0. The
+probe now logs Apple's getPixelInformation for every depth of the mode, its
+connectFlags for the mode and for 0x3000, and getPixelFormats (their
+originals kept by the gopfb routes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index b3c9f69..013ded1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4996,6 +4996,7 @@ void tickThread(void *, wait_result_t) {
+ // --- the routed virtuals (signatures from the 15.8.1 AMDRadeonX6000_AmdRadeonFramebuffer symbols)
+ mach_vm_address_t gfbOrgGetAttr, gfbOrgSetAttr;
+ mach_vm_address_t gfbOrgInfo, gfbOrgPix, gfbOrgCur, gfbOrgTim;  // 0134: Apple's own, for rmb-dal=a
++mach_vm_address_t gfbOrgConn, gfbOrgFmts;  // 0139: connectFlags, getPixelFormats
+ // Patch 0028d: AmdRadeonFramebuffer::registerForInterruptType also carries the accelerator's own GPU
+ // interrupt sources (types below 0x20000000, cmpl at +0xc1/+0x186 of Apple's function: 0x6004,
+ // 0xff0152-0xff0155, 0xff033e/f, 0xff03de/f, 0xff03e8/9, 0xff13 on the boot of 26/11 00:37). The 0028
+@@ -8068,6 +8069,34 @@ void dalAppleFbProbe(int how) {
+ 	LOG("dalfb: Apple: getTimingInfoForDisplayMode %x: appleTimingID %u flags %x, %ux%u clock %llu, h blank %u, v blank %u", rt,
+ 	    ti.appleTimingID, ti.flags, ti.detailedInfo.v2.horizontalActive, ti.detailedInfo.v2.verticalActive, ti.detailedInfo.v2.pixelClock,
+ 	    ti.detailedInfo.v2.horizontalBlanking, ti.detailedInfo.v2.verticalBlanking);
++	// 0139 (gopfb off, step 2 checks): every depth Apple offers for the mode, its connectFlags (user space needs a
++	// valid flag; Apple's mode information has flags 0), and its pixel formats.
++	if (gfbOrgConn && gfbOrgFmts) {
++		daldry::gOn = true;
++		for (IOIndex dd = 0; dd <= mi.maxDepthIndex && dd < 4; dd++) {
++			IOPixelInformation pd = {};
++			uint32_t r = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(
++			    fb0, m, dd, kIOFBSystemAperture, &pd);
++			LOG("dalfb: Apple: depth %d: getPixelInformation %x: %ux%u, %u bytes/row, %u bpp, %u x %u bits, type %u, masks %x/%x/%x, format %s, flags %x",
++			    dd, r, pd.activeWidth, pd.activeHeight, pd.bytesPerRow, pd.bitsPerPixel, pd.componentCount, pd.bitsPerComponent, pd.pixelType,
++			    pd.componentMasks[0], pd.componentMasks[1], pd.componentMasks[2], pd.pixelFormat, pd.flags);
++		}
++		IOOptionBits cf = 0xdead;
++		uint32_t rcf = reinterpret_cast<uint32_t (*)(uint64_t, IOIndex, IODisplayModeID, IOOptionBits *)>(gfbOrgConn)(fb0, 0, m, &cf);
++		IOOptionBits cfo = 0xdead;
++		uint32_t rcfo = reinterpret_cast<uint32_t (*)(uint64_t, IOIndex, IODisplayModeID, IOOptionBits *)>(gfbOrgConn)(fb0, 0, 0x3000, &cfo);
++		auto fm = reinterpret_cast<const char *(*)(uint64_t)>(gfbOrgFmts)(fb0);
++		char fmts[96] = "";
++		size_t fo = 0;
++		for (size_t k = 0, o = 0; fm && k < 4 && fm[o] && o < 256 && fo + 1 < sizeof(fmts); k++) {  // strings, an empty one last
++			int nw = snprintf(fmts + fo, sizeof(fmts) - fo, "%s%s", k ? " | " : "", fm + o);
++			fo += nw > 0 ? static_cast<size_t>(nw) : 0;
++			o += strlen(fm + o) + 1;
++		}
++		daldry::gOn = false;
++		LOG("dalfb: Apple: connectFlags(%x) %x: flags %x; connectFlags(3000) %x: flags %x; getPixelFormats: %s", m, rcf, cf, rcfo, cfo,
++		    fm ? fmts : "NULL");
++	}
+ 	// gopfb's answers for the same questions (its own mode ID)
+ 	IODisplayModeID gm = 0;
+ 	IOIndex gd = 0;
+@@ -8153,7 +8182,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		{FBSYM("15getDisplayModesEPi"), getDisplayModes},
+ 		{FBSYM("28getInformationForDisplayModeEiP24IODisplayModeInformation"), getInformationForDisplayMode, gfbOrgInfo},
+ 		{FBSYM("29getPixelFormatsForDisplayModeEii"), getPixelFormatsForDisplayMode},
+-		{FBSYM("15getPixelFormatsEv"), getPixelFormats},
++		{FBSYM("15getPixelFormatsEv"), getPixelFormats, gfbOrgFmts},
+ 		{FBSYM("19getPixelInformationEiiiP18IOPixelInformation"), getPixelInformation, gfbOrgPix},
+ 		{FBSYM("21getCurrentDisplayModeEPiS0_"), getCurrentDisplayMode, gfbOrgCur},
+ 		{FBSYM("21getStartupDisplayModeEPiS0_"), getStartupDisplayMode},
+@@ -8162,7 +8191,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		{FBSYM("27getTimingInfoForDisplayModeEiP19IOTimingInformation"), getTimingInfoForDisplayMode, gfbOrgTim},
+ 		{FBSYM("22validateDetailedTimingEPvy"), validateDetailedTiming},
+ 		{FBSYM("18setDetailedTimingsEP7OSArray"), setDetailedTimings},
+-		{FBSYM("12connectFlagsEiiPj"), connectFlags},
++		{FBSYM("12connectFlagsEiiPj"), connectFlags, gfbOrgConn},
+ 		{FBSYM("16getApertureRangeEi"), getApertureRange},
+ 		{FBSYM("25getAttributeForConnectionEijPm"), getAttributeForConnection},
+ 		{FBSYM("25setAttributeForConnectionEijm"), setAttributeForConnection},
+-- 
+2.50.1 (Apple Git-155)
+

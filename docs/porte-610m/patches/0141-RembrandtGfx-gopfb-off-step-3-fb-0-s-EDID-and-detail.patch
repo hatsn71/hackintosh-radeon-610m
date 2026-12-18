@@ -1,0 +1,476 @@
+From 6f979eb6e7ced0da811d76938a7df295dabeaf48 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 14:59:01 +0700
+Subject: [PATCH] RembrandtGfx: gopfb off step 3, fb 0's EDID and detailed
+ timings to Apple's framebuffer
+
+rmb-dal=A on the kept state also runs the step 3 checks: Apple's
+hasDDCConnect and getDDCBlock (blocks 1 and 2, compared with the EDID the
+DAL read through AUX0), validateDetailedTiming on the kept timing and on
+CEA 1280x720 as user space sends them, setDetailedTimings with both and
+Apple's answers for the installed IDs; validation and installation run in
+the DAL's dry window and the timing list is put back after.
+
+-rmbdalfbe (with -rmbdalfbq): fb 0's hasDDCConnect / getDDCBlock are
+Apple's (the EDID the DAL's sink kept, no AUX), validateDetailedTiming and
+setDetailedTimings are Apple's in the dry window. Until Apple's
+setDisplayMode runs (step 4) only timings equal to the kept one (mode
+0x2000's, unscaled) are valid; setDisplayMode accepts them as a no-op and
+getCurrentDisplayMode answers the ID last set. Information, pixel
+information and timing of any fb 0 mode are Apple's. Not tested yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 334 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 317 insertions(+), 17 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 25734c9..ff861a4 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4593,6 +4593,78 @@ constexpr IODisplayModeID ModeHdmi = 300;  // 0119: fb1's one mode, the HDMI mon
+ constexpr IODisplayModeID ModeApple = 0x2000;
+ int gDalQ = -1;  // plain int, set on first use (no guarded static in the kext)
+ bool dalQ(void *fb);
++// Patch 0141 (-rmbdalfbe, with -rmbdalfbq): gopfb off, step 3. fb 0's EDID and detailed timings go to Apple's
++// framebuffer: hasDDCConnect / getDDCBlock are Apple's (they read the EDID the DAL's detection kept in its sink,
++// no AUX), so IODisplay gets the panel's EDID and user space installs its timings; validateDetailedTiming and
++// setDetailedTimings are Apple's (in the DAL's dry window: a register write would be shadowed, a PowerPlay IRI
++// answered 1). Until Apple's setDisplayMode runs (step 4) only timings equal to the kept one (mode 0x2000's,
++// unscaled) are valid: validateDetailedTiming refuses the rest before asking Apple, connectFlags marks only
++// those, and setDisplayMode accepts them as a no-op and remembers the ID for getCurrentDisplayMode.
++// Information, pixel information and timing of any fb 0 mode are Apple's (depth 0 = Apple's depth 1).
++mach_vm_address_t gfbOrgHasDdc, gfbOrgDdc, gfbOrgVal, gfbOrgSetDt;
++int gDalE = -1;
++bool dalE(void *fb);
++static_assert(sizeof(IODetailedTimingInformationV2) == 0xa0 && sizeof(IOFBDisplayModeDescription) == 0xcc, "IOGraphics layout");
++constexpr uint32_t DescTimingOff = 0x2c;  // IOFBDisplayModeDescription: info 0x24, appleTimingID, flags, then the V2
++IOLock *gWinLock;
++struct WinCount {
++	uint32_t writes, iri, cmds, tables, aux;
++};
++// fn runs in the DAL's dry window on this thread (only this thread is in it); false if the window is not
++// available (no shadow table) or busy.
++template <typename F>
++bool inWindow(F fn, WinCount &c) {
++	using namespace daldry;
++	if (!gWinLock || !gSh)
++		return false;
++	IOLockLock(gWinLock);
++	if (gOn) {
++		IOLockUnlock(gWinLock);
++		return false;
++	}
++	uint32_t w = gWrites, i = gIri, d = gCmds, t = gTables, a = gAux;
++	gThr = current_thread();
++	gOn = true;
++	fn();
++	gOn = false;
++	c = {gWrites - w, gIri - i, gCmds - d, gTables - t, gAux - a};
++	IOLockUnlock(gWinLock);
++	return true;
++}
++IODetailedTimingInformationV2 gKeptT;
++bool gKeptOk;
++IODisplayModeID gCurE = ModeApple;  // 0141: the mode IOFramebuffer last set on fb 0 (mode 0x2000's timing)
++IOReturn appleTiming(void *fb, IODisplayModeID mode, IOTimingInformation *t);
++bool keptTiming(void *fb) {
++	if (gKeptOk)
++		return true;
++	IOTimingInformation t {};
++	t.flags = kIODetailedTimingValid;
++	if (appleTiming(fb, ModeApple, &t) == kIOReturnSuccess && (t.flags & kIODetailedTimingValid) && t.detailedInfo.v2.horizontalActive &&
++	    t.detailedInfo.v2.pixelClock) {
++		gKeptT = t.detailedInfo.v2;
++		gKeptOk = true;
++	}
++	return gKeptOk;
++}
++// The same picture timing as the kept one, unscaled; the pixel clock within 0.5 %.
++bool sameTiming(const IODetailedTimingInformationV2 &a, const IODetailedTimingInformationV2 &k) {
++	uint64_t dc = a.pixelClock > k.pixelClock ? a.pixelClock - k.pixelClock : k.pixelClock - a.pixelClock;
++	return a.horizontalActive == k.horizontalActive && a.verticalActive == k.verticalActive && a.horizontalBlanking == k.horizontalBlanking &&
++	       a.verticalBlanking == k.verticalBlanking && a.horizontalSyncOffset == k.horizontalSyncOffset &&
++	       a.horizontalSyncPulseWidth == k.horizontalSyncPulseWidth && a.verticalSyncOffset == k.verticalSyncOffset &&
++	       a.verticalSyncPulseWidth == k.verticalSyncPulseWidth && dc * 200 <= k.pixelClock && !a.scalerFlags && !a.horizontalScaledInset &&
++	       !a.verticalScaledInset && (!a.horizontalScaled || a.horizontalScaled == k.horizontalActive) &&
++	       (!a.verticalScaled || a.verticalScaled == k.verticalActive);
++}
++bool sameMode(void *fb, IODisplayModeID mode) {
++	if (mode == ModeApple)
++		return true;
++	IOTimingInformation t {};
++	t.flags = kIODetailedTimingValid;
++	return keptTiming(fb) && appleTiming(fb, mode, &t) == kIOReturnSuccess && (t.flags & kIODetailedTimingValid) &&
++	       sameTiming(t.detailedInfo.v2, gKeptT);
++}
+ 
+ // Framebuffer index from its location ("0".."2"), cached: 'amtr' arrives on the accelerator's
+ // thread with its locks held, where a registry lookup (getLocation) is better avoided.
+@@ -5095,6 +5167,16 @@ bool dalQ(void *fb) {
+ 		gDalQ = checkKernelArgument("-rmbdalfbq") && checkKernelArgument("-rmbdalfb");
+ 	return gDalQ && fbIndex(fb) == 0 && gAppleFb0Fwd() && gfbOrgInfo && gfbOrgPix && gfbOrgCur && gfbOrgTim;
+ }
++bool dalE(void *fb) {
++	if (gDalE < 0)
++		gDalE = checkKernelArgument("-rmbdalfbe");
++	return gDalE && dalQ(fb) && gfbOrgHasDdc && gfbOrgDdc && gfbOrgVal && gfbOrgSetDt && gWinLock;
++}
++IOReturn appleTiming(void *fb, IODisplayModeID mode, IOTimingInformation *t) {
++	return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOTimingInformation *)>(gfbOrgTim)(fb, mode, t);
++}
++// 0141: a fb 0 mode Apple answers (0x2000, or with -rmbdalfbe any detailed timing user space installed).
++bool appleMode(void *fb, IODisplayModeID mode) { return dalQ(fb) && (mode == ModeApple || (dalE(fb) && mode != ModeOffline)); }
+ IOItemCount getDisplayModeCount(void *fb) {
+ 	first(0, "getDisplayModeCount", fb);
+ 	return 1;
+@@ -5110,11 +5192,13 @@ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayM
+ 	first(2, "getInformationForDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	if (!info)
+ 		return kIOReturnBadArgument;
+-	if (dalQ(fb) && mode == ModeApple) {  // 0140
++	if (appleMode(fb, mode)) {  // 0140, 0141
+ 		auto r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IODisplayModeInformation *)>(gfbOrgInfo)(fb, mode, info);
+ 		info->maxDepthIndex = 0;
+-		if (!info->flags)
++		if (!info->flags && mode == ModeApple)
+ 			info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
++		else if (!info->flags && r == kIOReturnSuccess && sameMode(fb, mode))
++			info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+ 		return r;
+ 	}
+ 	bzero(info, sizeof(*info));
+@@ -5148,7 +5232,7 @@ const char *getPixelFormats(void *fb) {
+ }
+ IOReturn getPixelInformation(void *fb, IODisplayModeID mode, IOIndex depth, IOPixelAperture ap, IOPixelInformation *pi) {
+ 	first(5, "getPixelInformation", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
+-	if (dalQ(fb) && mode == ModeApple) {  // 0140: depth 0 = Apple's depth 1 (32 bpp, 8 bpc)
++	if (appleMode(fb, mode)) {  // 0140, 0141: depth 0 = Apple's depth 1 (32 bpp, 8 bpc)
+ 		if (!pi || depth != 0 || ap != kIOFBSystemAperture)
+ 			return kIOReturnUnsupportedMode;
+ 		return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(fb, mode, 1, ap, pi);
+@@ -5186,6 +5270,8 @@ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth)
+ 		auto r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID *, IOIndex *)>(gfbOrgCur)(fb, mode, &d);
+ 		if (depth)
+ 			*depth = 0;
++		if (r == kIOReturnSuccess && mode && dalE(fb))  // 0141: the ID IOFramebuffer set (same timing as Apple's)
++			*mode = gCurE;
+ 		return r;
+ 	}
+ 	if (mode)
+@@ -5206,6 +5292,16 @@ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	first(8, "setDisplayMode", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
+ 	if (fbIndex(fb) == 1)
+ 		LOG("gopfb: setDisplayMode(fb1, %d, %d)%s", static_cast<int>(mode), static_cast<int>(depth), gFb1Online ? " (HDMI online)" : "");
++	if (dalE(fb) && mode != ModeOffline) {  // 0141: any mode with the kept timing, as a no-op
++		bool ok = depth == 0 && sameMode(fb, mode);
++		static uint32_t n;
++		if (n++ < 20)
++			LOG("gopfb: setDisplayMode(fb0, %x, %d) -> %s (current was %x)", static_cast<uint32_t>(mode), static_cast<int>(depth),
++			    ok ? "accepted, kept timing (no-op)" : "REFUSED (not the kept timing; Apple's setDisplayMode is step 4)", static_cast<uint32_t>(gCurE));
++		if (ok)
++			gCurE = mode;
++		return ok ? kIOReturnSuccess : kIOReturnUnsupportedMode;
++	}
+ 	if (dalQ(fb))  // 0140: the kept mode only (Apple's setDisplayMode is a later step)
+ 		return (mode == ModeApple && depth == 0) || mode == ModeOffline ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+ 	return (mode == ModeLit && depth == 0) || mode == ModeOffline || (mode == ModeHdmi && depth == 0) ? kIOReturnSuccess
+@@ -5219,8 +5315,8 @@ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInf
+ 	first(10, "getTimingInfoForDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	if (!t)
+ 		return kIOReturnBadArgument;
+-	if (dalQ(fb) && mode == ModeApple)  // 0140: Apple's detailed timing
+-		return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOTimingInformation *)>(gfbOrgTim)(fb, mode, t);
++	if (appleMode(fb, mode))  // 0140, 0141: Apple's detailed timing
++		return appleTiming(fb, mode, t);
+ 	if (mode == ModeOffline) {
+ 		t->appleTimingID = kIOTimingIDApple_0x0_0hz_Offline;  // updateOnline's offline mode (:7815)
+ 		t->flags = 0;
+@@ -5232,19 +5328,73 @@ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInf
+ 	t->flags = 0;
+ 	return kIOReturnSuccess;
+ }
+-IOReturn validateDetailedTiming(void *fb, void *, UInt64) {
++IOReturn appleValidate(void *fb, void *desc, UInt64 size, WinCount &c, bool &ran) {
++	IOReturn r = kIOReturnNotReady;
++	ran = inWindow([&] { r = reinterpret_cast<IOReturn (*)(void *, void *, UInt64)>(gfbOrgVal)(fb, desc, size); }, c);
++	return r;
++}
++IOReturn appleSetTimings(void *fb, OSArray *a, WinCount &c, bool &ran) {
++	IOReturn r = kIOReturnNotReady;
++	ran = inWindow([&] { r = reinterpret_cast<IOReturn (*)(void *, OSArray *)>(gfbOrgSetDt)(fb, a); }, c);
++	return r;
++}
++const IODetailedTimingInformationV2 *descTiming(const void *desc, UInt64 size) {
++	if (!desc)
++		return nullptr;
++	if (size == sizeof(IOFBDisplayModeDescription))
++		return reinterpret_cast<const IODetailedTimingInformationV2 *>(static_cast<const uint8_t *>(desc) + DescTimingOff);
++	return size >= sizeof(IODetailedTimingInformationV2) ? static_cast<const IODetailedTimingInformationV2 *>(desc) : nullptr;
++}
++IOReturn validateDetailedTiming(void *fb, void *desc, UInt64 size) {
+ 	first(11, "validateDetailedTiming", fb);
+-	return kIOReturnUnsupported;
++	if (!dalE(fb))
++		return kIOReturnUnsupported;
++	auto v = descTiming(desc, size);
++	bool same = v && keptTiming(fb) && sameTiming(*v, gKeptT), ran = false;
++	WinCount c {};
++	IOReturn r = same ? appleValidate(fb, desc, size, c, ran) : kIOReturnUnsupportedMode;
++	if (same && !ran)
++		r = kIOReturnNotReady;
++	static uint32_t n;
++	if (n++ < 40)
++		LOG("gopfb: validateDetailedTiming(fb0, size %llx): id %x %ux%u clock %llu scaled %ux%u flags %x -> %s %x (window: %u writes, %u IRI, "
++		    "%u DMUB, %u VBIOS, %u AUX)",
++		    size, v ? v->__reservedA[0] : 0, v ? v->horizontalActive : 0, v ? v->verticalActive : 0, v ? v->pixelClock : 0,
++		    v ? v->horizontalScaled : 0, v ? v->verticalScaled : 0, v ? v->scalerFlags : 0,
++		    !same ? "refused, not the kept timing" : ran ? "Apple's" : "window busy", r, c.writes, c.iri, c.cmds, c.tables, c.aux);
++	return r;
+ }
+-IOReturn setDetailedTimings(void *fb, OSArray *) {
++IOReturn setDetailedTimings(void *fb, OSArray *a) {
+ 	first(12, "setDetailedTimings", fb);
+-	return kIOReturnUnsupported;
++	if (!dalE(fb))
++		return kIOReturnUnsupported;
++	bool ran = false;
++	WinCount c {};
++	IOReturn r = appleSetTimings(fb, a, c, ran);
++	if (!ran)
++		r = kIOReturnNotReady;
++	static uint32_t n;
++	if (n++ < 20) {
++		unsigned cnt = a ? a->getCount() : 0;
++		LOG("gopfb: setDetailedTimings(fb0, %u timings) -> %s %x (window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX)", cnt,
++		    ran ? "Apple's" : "window busy", r, c.writes, c.iri, c.cmds, c.tables, c.aux);
++		for (unsigned i = 0; i < cnt && i < 16; i++) {
++			auto d = OSDynamicCast(OSData, a->getObject(i));
++			auto v = d ? descTiming(d->getBytesNoCopy(), d->getLength()) : nullptr;
++			LOG("gopfb:   timing %u: %u bytes, id %x %ux%u clock %llu%s", i, d ? d->getLength() : 0, v ? v->__reservedA[0] : 0,
++			    v ? v->horizontalActive : 0, v ? v->verticalActive : 0, v ? v->pixelClock : 0,
++			    v && keptTiming(fb) && sameTiming(*v, gKeptT) ? " (kept timing)" : "");
++		}
++	}
++	return r;
+ }
+ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *flags) {
+ 	first(13, "connectFlags", fb, static_cast<uint32_t>(mode));
+ 	if (flags)
+-		*flags = mode == ModeLit || (mode == ModeApple && dalQ(fb)) || (mode == ModeHdmi && gFb1Online) ? kDisplayModeValidFlag | kDisplayModeSafeFlag
+-		                                                                                                    : 0;  // 0140
++		*flags = mode == ModeLit || (mode == ModeApple && dalQ(fb)) || (mode == ModeHdmi && gFb1Online) ||
++		                 (appleMode(fb, mode) && sameMode(fb, mode))
++		             ? kDisplayModeValidFlag | kDisplayModeSafeFlag
++		             : 0;  // 0140, 0141
+ 	return kIOReturnSuccess;
+ }
+ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+@@ -5316,12 +5466,29 @@ IOReturn setAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ 	}
+ 	return kIOReturnSuccess;  // power, probe, sync: nothing to do on an inherited mode
+ }
+-bool hasDDCConnect(void *fb, IOIndex) {
++bool hasDDCConnect(void *fb, IOIndex conn) {
+ 	first(17, "hasDDCConnect", fb);
++	if (dalE(fb)) {  // 0141: Apple's (the DAL's sink EDID)
++		bool r = reinterpret_cast<bool (*)(void *, IOIndex)>(gfbOrgHasDdc)(fb, conn);
++		static uint32_t n;
++		if (n++ < 4)
++			LOG("gopfb: hasDDCConnect(fb0, %d) -> Apple's %d", static_cast<int>(conn), r);
++		return r;
++	}
+ 	return fb1(fb) && gFb1EdidLen >= 128;  // 0119: the HDMI monitor's EDID
+ }
+-IOReturn getDDCBlock(void *fb, IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length) {
++IOReturn getDDCBlock(void *fb, IOIndex conn, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *length) {
+ 	first(18, "getDDCBlock", fb, block);
++	if (dalE(fb)) {  // 0141
++		auto r = reinterpret_cast<IOReturn (*)(void *, IOIndex, UInt32, IOSelect, IOOptionBits, UInt8 *, IOByteCount *)>(gfbOrgDdc)(
++		    fb, conn, block, type, opt, data, length);
++		static uint32_t n;
++		if (n++ < 8)
++			LOG("gopfb: getDDCBlock(fb0, %d, block %u, type %x) -> Apple's %x, %llu bytes%s", static_cast<int>(conn), block, type, r,
++			    length ? static_cast<unsigned long long>(*length) : 0ULL,
++			    r == kIOReturnSuccess && data && length && *length >= 8 && data[0] == 0 && data[1] == 0xff ? " (EDID header)" : "");
++		return r;
++	}
+ 	if (!fb1(fb) || !data || !length || block < 1 || block * 128 > gFb1EdidLen)
+ 		return kIOReturnUnsupported;
+ 	IOByteCount n = *length < 128 ? *length : 128;
+@@ -8006,6 +8173,136 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ 	return kIOReturnSuccess;
+ }
+ 
++
++// Patch 0141 (rmb-dal=A on the kept state): gopfb off, step 3 checks. What Apple's framebuffer answers for fb 0's
++// EDID and detailed timings before user space is let at them (-rmbdalfbe): hasDDCConnect, getDDCBlock (blocks 1 and 2,
++// compared with the EDID the DAL read through the kext's AUX0), validateDetailedTiming on the kept timing and on
++// CEA 1280x720 at 60 Hz (as user space sends them: IOFBDisplayModeDescription, the ID in the timing's first word),
++// setDetailedTimings with both, then Apple's answers for the installed IDs and gopfb's same-timing test; the
++// timing list is put back after (setDetailedTimings(NULL) clears it; mode 0x2000 is added again as 0134 did).
++// Validation and installation run in the dry window, with the writes, IRI, DMUB, VBIOS and AUX they caused.
++void step3Probe(uint64_t fb0p, uint64_t act) {
++	void *fb0 = reinterpret_cast<void *>(fb0p);
++	if (!gfbOrgHasDdc || !gfbOrgDdc || !gfbOrgVal || !gfbOrgSetDt || !gWinLock) {
++		LOG("dalfb: step 3 checks refused: originals %d/%d/%d/%d lock %d", !!gfbOrgHasDdc, !!gfbOrgDdc, !!gfbOrgVal, !!gfbOrgSetDt, !!gWinLock);
++		return;
++	}
++	auto u32 = [](uint64_t a) { return a ? *reinterpret_cast<volatile uint32_t *>(a) : 0xdeadu; };
++	LOG("dalfb: step 3: active path +0xd0 %u +0xec %u; fb0 +0x1f8 %u; DAL's EDID read through AUX0: %u bytes", u32(act + 0xd0),
++	    act ? *reinterpret_cast<volatile uint8_t *>(act + 0xec) : 0xff, u32(fb0p + 0x1f8), daldry::gEdidOff);
++	bool ddc = reinterpret_cast<bool (*)(void *, IOIndex)>(gfbOrgHasDdc)(fb0, 0);
++	for (UInt32 blk = 1; blk <= 2; blk++) {
++		uint8_t e[128] = {};
++		IOByteCount len = sizeof(e);
++		auto r = reinterpret_cast<IOReturn (*)(void *, IOIndex, UInt32, IOSelect, IOOptionBits, UInt8 *, IOByteCount *)>(gfbOrgDdc)(
++		    fb0, 0, blk, 0 /* kIODDCBlockTypeEDID */, 0, e, &len);
++		uint8_t sum = 0;
++		for (unsigned i = 0; i < sizeof(e); i++)
++			sum = static_cast<uint8_t>(sum + e[i]);
++		uint32_t off = (blk - 1) * 128;
++		bool cmp = daldry::gEdidOff >= off + 128;
++		bool eq = cmp && !memcmp(e, daldry::gEdid + off, 128);
++		LOG("dalfb: step 3: hasDDCConnect %d; getDDCBlock(%u) %x, %llu bytes, sum %s, %02x%02x%02x%02x %02x%02x%02x%02x | %02x%02x%02x%02x, "
++		    "extensions %u; %s",
++		    ddc, blk, r, static_cast<unsigned long long>(len), sum ? "BAD" : "ok", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9],
++		    e[10], e[11], e[126], !cmp ? "the DAL's read has no such block" : eq ? "same as the DAL's AUX read" : "DIFFERS from the DAL's AUX read");
++		if (r != kIOReturnSuccess)
++			break;
++	}
++	gKeptOk = false;  // asked again here
++	if (!keptTiming(fb0)) {
++		LOG("dalfb: step 3: Apple has no detailed timing for mode %x, nothing validated", ModeApple);
++		return;
++	}
++	const auto &k = gKeptT;
++	LOG("dalfb: step 3: kept timing %ux%u clock %llu (min %llu max %llu), h blank %u sync %u+%u, v blank %u sync %u+%u, sync cfg %x/%x, "
++	    "signal %x/%x, links %u, encoding %u bpc %u",
++	    k.horizontalActive, k.verticalActive, k.pixelClock, k.minPixelClock, k.maxPixelClock, k.horizontalBlanking, k.horizontalSyncOffset,
++	    k.horizontalSyncPulseWidth, k.verticalBlanking, k.verticalSyncOffset, k.verticalSyncPulseWidth, k.horizontalSyncConfig,
++	    k.verticalSyncConfig, k.signalConfig, k.signalLevels, k.numLinks, k.pixelEncoding, k.bitsPerColorComponent);
++	IODetailedTimingInformationV2 t[2] = {k, k};
++	t[0].__reservedA[0] = 0x80000001;
++	t[1].__reservedA[0] = 0x80000002;
++	t[1].pixelClock = t[1].minPixelClock = t[1].maxPixelClock = 74250000;  // CEA-861 VIC 4
++	t[1].horizontalActive = 1280, t[1].horizontalBlanking = 370, t[1].horizontalSyncOffset = 110, t[1].horizontalSyncPulseWidth = 40;
++	t[1].verticalActive = 720, t[1].verticalBlanking = 30, t[1].verticalSyncOffset = 5, t[1].verticalSyncPulseWidth = 5;
++	t[1].horizontalSyncConfig = t[1].verticalSyncConfig = kIOSyncPositivePolarity;
++	for (int i = 0; i < 2; i++) {
++		IOFBDisplayModeDescription d {}, d0 {};
++		d.timingInfo.flags = kIODetailedTimingValid;
++		d.timingInfo.detailedInfo.v2 = t[i];
++		d0 = d;
++		WinCount c {};
++		bool ran = false;
++		IOReturn r = appleValidate(fb0, &d, sizeof(d), c, ran);
++		unsigned changed = 0, first = 0xffff;
++		for (unsigned b = 0; b < sizeof(d); b++)
++			if (reinterpret_cast<uint8_t *>(&d)[b] != reinterpret_cast<uint8_t *>(&d0)[b]) {
++				changed++;
++				if (first == 0xffff)
++					first = b;
++			}
++		const auto &o = d.timingInfo.detailedInfo.v2;
++		LOG("dalfb: step 3: validateDetailedTiming(%x, %ux%u clock %llu) %s %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX; "
++		    "%u bytes changed (first at +%x): info %ux%u flags %x, timing id %u flags %x, clock %llu min %llu max %llu",
++		    t[i].__reservedA[0], t[i].horizontalActive, t[i].verticalActive, t[i].pixelClock, ran ? "=" : "NOT RUN (window busy)", r, c.writes,
++		    c.iri, c.cmds, c.tables, c.aux, changed, first, d.info.nominalWidth, d.info.nominalHeight, d.info.flags, d.timingInfo.appleTimingID,
++		    d.timingInfo.flags, o.pixelClock, o.minPixelClock, o.maxPixelClock);
++		daldry::dsync(500);
++	}
++	auto arr = OSArray::withCapacity(2);
++	for (int i = 0; arr && i < 2; i++)
++		if (auto dt = OSData::withBytes(&t[i], sizeof(t[i]))) {
++			arr->setObject(dt);
++			dt->release();
++		}
++	if (!arr) {
++		LOG("dalfb: step 3: out of memory, nothing installed");
++		return;
++	}
++	WinCount c {};
++	bool ran = false;
++	IOReturn rs = appleSetTimings(fb0, arr, c, ran);
++	LOG("dalfb: step 3: setDetailedTimings(2) %s %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX", ran ? "=" : "NOT RUN (window busy)", rs,
++	    c.writes, c.iri, c.cmds, c.tables, c.aux);
++	const IODisplayModeID ids[] = {ModeApple, static_cast<IODisplayModeID>(0x80000001), static_cast<IODisplayModeID>(0x80000002)};
++	for (IODisplayModeID id : ids) {
++		IOTimingInformation ti {};
++		ti.flags = kIODetailedTimingValid;
++		IOReturn rt = appleTiming(fb0, id, &ti);
++		IODisplayModeInformation mi {};
++		IOReturn ri = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IODisplayModeInformation *)>(gfbOrgInfo)(fb0, id, &mi);
++		IOPixelInformation pi {};
++		IOReturn rp = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(
++		    fb0, id, 1, kIOFBSystemAperture, &pi);
++		IOOptionBits cf = 0xdead;
++		IOReturn rc = gfbOrgConn ? reinterpret_cast<IOReturn (*)(void *, IOIndex, IODisplayModeID, IOOptionBits *)>(gfbOrgConn)(fb0, 0, id, &cf) : 0xdead;
++		LOG("dalfb: step 3: mode %x: timing %x (id %u flags %x, %ux%u clock %llu, first word %x); information %x (%ux%u @ %u.%04u Hz, flags %x, "
++		    "max depth %d); pixel depth 1 %x (%ux%u, %u bytes/row, %u bpp); connectFlags %x (%x); gopfb same timing: %s",
++		    static_cast<uint32_t>(id), rt, ti.appleTimingID, ti.flags, ti.detailedInfo.v2.horizontalActive, ti.detailedInfo.v2.verticalActive,
++		    ti.detailedInfo.v2.pixelClock, ti.detailedInfo.v2.__reservedA[0], ri, mi.nominalWidth, mi.nominalHeight, mi.refreshRate >> 16,
++		    ((mi.refreshRate & 0xffff) * 10000) >> 16, mi.flags, mi.maxDepthIndex, rp, pi.activeWidth, pi.activeHeight, pi.bytesPerRow,
++		    pi.bitsPerPixel, rc, cf, sameMode(fb0, id) ? "yes" : "no");
++	}
++	IODisplayModeID cm = 0;
++	IOIndex cd = 0;
++	IOReturn rcur = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID *, IOIndex *)>(gfbOrgCur)(fb0, &cm, &cd);
++	// put the timing list back: cleared, then mode 0x2000 as 0134 added it
++	IOReturn rn = appleSetTimings(fb0, nullptr, c, ran);
++	uint64_t list = *reinterpret_cast<volatile uint64_t *>(fb0p + 0x8a10);
++	uint32_t ra = list && daldry::gAddMode ? reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(daldry::gAddMode)(list, act + 0x10) : 0xdead;
++	IOTimingInformation tb {};
++	tb.flags = kIODetailedTimingValid;
++	IOReturn rb = appleTiming(fb0, ModeApple, &tb), r1 = 0;
++	IOTimingInformation t1 {};
++	t1.flags = kIODetailedTimingValid;
++	r1 = appleTiming(fb0, static_cast<IODisplayModeID>(0x80000001), &t1);
++	arr->release();
++	LOG("dalfb: step 3: current mode after install %x (mode %x depth %d); put back: setDetailedTimings(NULL) %x, addMode(%x) %x; now mode %x "
++	    "timing %x (%ux%u), mode 80000001 timing %x",
++	    rcur, cm, cd, rn, ModeApple, ra, ModeApple, rb, tb.detailedInfo.v2.horizontalActive, tb.detailedInfo.v2.verticalActive, r1);
++	daldry::dsync(1000);
++}
+ }  // namespace gopfb
+ 
+ // Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
+@@ -8153,6 +8450,8 @@ void dalAppleFbProbe(int how) {
+ 	    gm, gd, gc, gmi.nominalWidth, gmi.nominalHeight, gmi.refreshRate >> 16, ((gmi.refreshRate & 0xffff) * 10000) >> 16, gmi.flags, gi,
+ 	    gpi.activeWidth, gpi.activeHeight, gpi.bytesPerRow, gpi.bitsPerPixel, gpi.pixelFormat, gp, gti.appleTimingID, gti.flags,
+ 	    gti.detailedInfo.v2.horizontalActive, gti.detailedInfo.v2.verticalActive, gti.detailedInfo.v2.pixelClock, gt);
++	if (how == 2)
++		step3Probe(fb0, act);  // 0141
+ 	if (how != 0) {  // 0136: kept
+ 		if (how == 1)
+ 			gAppleFb0 = rs == 0 && ra == 0 && rp0 == 0 && rc == 0 && m == Mode;
+@@ -8216,6 +8515,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	gBlCpuOnly = gBl;
+ 	LOG("gopfb: panel brightness %s", gBl ? "on ('bklt' + TFT AppleSense on fb0)" : "off (-rmbgopnobl)");
+ 	gIrqLock = IOSimpleLockAlloc();
++	gWinLock = IOLockAlloc();  // 0141
+ #define FBSYM(s) "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer" s
+ 	KernelPatcher::RouteRequest reqs[] {
+ 		{FBSYM("19getDisplayModeCountEv"), getDisplayModeCount},
+@@ -8229,14 +8529,14 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		{FBSYM("14setDisplayModeEii"), setDisplayMode},
+ 		{FBSYM("21setStartupDisplayModeEii"), setStartupDisplayMode},
+ 		{FBSYM("27getTimingInfoForDisplayModeEiP19IOTimingInformation"), getTimingInfoForDisplayMode, gfbOrgTim},
+-		{FBSYM("22validateDetailedTimingEPvy"), validateDetailedTiming},
+-		{FBSYM("18setDetailedTimingsEP7OSArray"), setDetailedTimings},
++		{FBSYM("22validateDetailedTimingEPvy"), validateDetailedTiming, gfbOrgVal},
++		{FBSYM("18setDetailedTimingsEP7OSArray"), setDetailedTimings, gfbOrgSetDt},
+ 		{FBSYM("12connectFlagsEiiPj"), connectFlags, gfbOrgConn},
+ 		{FBSYM("16getApertureRangeEi"), getApertureRange},
+ 		{FBSYM("25getAttributeForConnectionEijPm"), getAttributeForConnection},
+ 		{FBSYM("25setAttributeForConnectionEijm"), setAttributeForConnection},
+-		{FBSYM("13hasDDCConnectEi"), hasDDCConnect},
+-		{FBSYM("11getDDCBlockEijjjPhPy"), getDDCBlock},
++		{FBSYM("13hasDDCConnectEi"), hasDDCConnect, gfbOrgHasDdc},
++		{FBSYM("11getDDCBlockEijjjPhPy"), getDDCBlock, gfbOrgDdc},
+ 		{FBSYM("13getAppleSenseEiPjS0_S0_S0_"), getAppleSense},
+ 		{FBSYM("13setGammaTableEjjjPvb"), setGammaTable},
+ 		{FBSYM("14setCursorImageEPv"), setCursorImage},
+-- 
+2.50.1 (Apple Git-155)
+

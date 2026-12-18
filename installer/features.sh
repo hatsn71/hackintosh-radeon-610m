@@ -28,6 +28,13 @@
 #   dallive    -rmbdallive    0133  with daldry: Apple's DAL takes the panel over by itself ~30 s into every boot
 #                                   (seamless power-up and detection dry, mode set and flip live for the classes
 #                                   in NVRAM rmb-dal-live, default 3f; undo: sudo nvram rmb-dal=u)
+#   dalfb      -rmbdalfb      0136  with daldry + dallive: the DAL run happens inside fb 0's enableController (before
+#                                   macOS opens the display) and Apple's own fb 0 boot-display state is kept (gopfb off,
+#                                   step 1; gopfb still answers macOS)
+#   dalfbq     -rmbdalfbq     0140  with dalfb: fb 0's mode questions answered by Apple's own framebuffer (mode 0x2000,
+#                                   information, pixel information, detailed timing; one depth, 32 bpp) (gopfb off, step 2)
+#   dalfbe     -rmbdalfbe     0144  with dalfbq: fb 0's EDID and detailed timings go to Apple's framebuffer (macOS reads
+#                                   the panel's EDID; only timings equal to the boot mode are accepted) (gopfb off, step 3)
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -52,6 +59,9 @@ feature_arg() {
     hdmiout) echo "-rmbhdmiout 93" ;;
     daldry) echo "-rmbdaldry 95" ;;
     dallive) echo "-rmbdallive 133" ;;
+    dalfb) echo "-rmbdalfb 136" ;;
+    dalfbq) echo "-rmbdalfbq 140" ;;
+    dalfbe) echo "-rmbdalfbe 144" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -112,7 +122,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive agdctrace; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done
@@ -143,7 +153,7 @@ NEW=$(echo $NEW)
 INSTALL=
 if [ "$HAVE" -lt "$NEED" ]; then
   if [ -z "$NEWKEXT" ]; then
-    NEWKEXT=$(ls -1d "$STAGED"/00[0-9][0-9]/RembrandtGfx.kext 2>/dev/null | sort | tail -1 || true)
+    NEWKEXT=$(ls -1d "$STAGED"/0[0-9][0-9][0-9]/RembrandtGfx.kext 2>/dev/null | sort | tail -1 || true)
   fi
   [ -n "$NEWKEXT" ] && [ "$(label_num "$NEWKEXT")" -ge "$NEED" ] ||
     stop "these features need kext patch $(printf '%04d' "$NEED") or newer; installed: $(printf '%04d' "$HAVE"). Pass --kext."
