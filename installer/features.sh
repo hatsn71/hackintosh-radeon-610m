@@ -25,6 +25,9 @@
 #                                   panel's DPCD/EDID over AUX0, writes never sent; 0098: rmb-dal=s adds
 #                                   AmdDalHelper::setDisplayMode on the EDID timing; 0101: rmb-dal=f adds the
 #                                   plane and the flip path); reboot after it
+#   dallive    -rmbdallive    0133  with daldry: Apple's DAL takes the panel over by itself ~30 s into every boot
+#                                   (seamless power-up and detection dry, mode set and flip live for the classes
+#                                   in NVRAM rmb-dal-live, default 3f; undo: sudo nvram rmb-dal=u)
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -48,6 +51,7 @@ feature_arg() {
     hdmidiag) echo "-rmbhdmidiag 74" ;;
     hdmiout) echo "-rmbhdmiout 93" ;;
     daldry) echo "-rmbdaldry 95" ;;
+    dallive) echo "-rmbdallive 133" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -98,7 +102,7 @@ OC=$MP/EFI/OC; CONFIG=$OC/config.plist; KEXT=$OC/Kexts/RembrandtGfx.kext
 ok "OpenCore at $OC"
 
 label_num() {  # "kext patch 00NN" -> NN (0 if unknown)
-  local l; l=$(strings "$1/Contents/MacOS/RembrandtGfx" 2>/dev/null | grep -Eo 'kext patch 00[0-9]+' | head -1 | grep -Eo '[0-9]+$' || true)
+  local l; l=$(strings "$1/Contents/MacOS/RembrandtGfx" 2>/dev/null | grep -Eo 'kext patch 0[0-9]+' | head -1 | grep -Eo '[0-9]+$' || true)
   echo "$((10#${l:-0}))"
 }
 get_args() { /usr/libexec/PlistBuddy -c "Print :NVRAM:Add:$BOOTGUID:boot-args" "$CONFIG" 2>/dev/null || true; }
@@ -108,7 +112,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry agdctrace; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done

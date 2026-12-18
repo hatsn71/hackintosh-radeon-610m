@@ -1,0 +1,70 @@
+From d03a0524cbe61ad930d76abba66d330c1e931aa4 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:08:37 +0700
+Subject: [PATCH] RembrandtGfx: seamless dry run marks the display slot
+ seamless
+
+The 0129 run changed nothing: the DAL's setMode (0xbfce820) recomputes
+dc->config.allow_seamless_boot_optimization at every mode set as "every
+display of the request has bit 0 at slot +0x10" (0xbfdfa50, which then
+runs dc_validate_seamless_boot_timing). The request's slots are
+AmdFbDisplayPath's (+0xd8, stride 0x190) copied as they are, so the bit is
+path +0xe8 bit 0, which an EFI start-up path would carry. k now sets it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index e33e76e..2b207b6 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2412,6 +2412,14 @@ constexpr uint32_t IfacePowerDownOnBoot = 0x615;
+ // power_down_display_on_boot, +0x617 force_enum_edp = DalForceEnumEDP, +0x619 allow_lttpr_non_transparent_mode =
+ // !DalDisableLTTPR), so allow_seamless_boot_optimization is +0x614; Apple never sets it. b / k set it.
+ constexpr uint32_t IfaceAllowSeamless = 0x614, IfaceConfig = 0x60f;
++// 0130: the 0129 run changed nothing: the DAL's own setMode (0xbfce820) recomputes
++// dc->config.allow_seamless_boot_optimization (dc +0x1a4, copied from interface +0x614 by dc_create) at every
++// mode set, as "every display of the request has bit 0 of its slot +0x10" (0xbfdfa50, which then runs
++// dc_validate_seamless_boot_timing). The request's display slots are AmdFbDisplayPath's (+0xd8, stride 0x190)
++// copied as they are (slot +0x14 = path +0xec = link index), so the bit is path +0xe8 bit 0, which an EFI
++// start-up path would carry. mark_seamless_boot_stream (0xc009d24) then sets the stream's
++// apply_seamless_boot_optimization and init_pipes keeps its pipe.
++constexpr uint32_t PathSlot0SeamlessBit = 0xe8;
+ // Writes that take the GOP's pipe 0 down (DAL registers, DCN 3.0.2): OTG0 update lock, MPCC0 TOP_SEL,
+ // MPC_OUT0_MUX, HUBP0 DCHUBP_CNTL, DPG0 DPG_CONTROL, DOMAIN0/1 PG_CONFIG, DRAM_STATE_CNTL.
+ constexpr uint32_t TearRegs[] = {0x504b, 0x9000, 0x9580, 0x3ab3, 0x4d14, 0x3540, 0x3542, 0x39bc};
+@@ -2425,7 +2433,7 @@ void tearCount(const char *step, uint32_t w0, uint32_t w1) {
+ 	    "TOP_SEL %u, MPC_OUT0_MUX %u, HUBP0 CNTL %u, DPG0 %u, DOMAIN0 PG %u, DOMAIN1 PG %u, DRAM_STATE %u",
+ 	    step, w0, w1, all, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
+ }
+-void modeSet(uint64_t ctrl, uint64_t dal, bool plane) {
++void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	IODetailedTimingInformationV2 t;
+ 	if (!edidTimingV2(t)) {
+@@ -2477,7 +2485,10 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane) {
+ 		    fbBase && surf > fbBase ? "" : " (NOT set: the address is not above the FB base)");
+ 	}
+ 	uint32_t ru = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, const void *, const void *)>(gUpdateTiming)(fb0, path, &t, nullptr);
+-	LOG("daldry: display path: fb 0, 1 display on link 0 (connected %u), updateDisplayPathTiming = %x", conn, ru);
++	if (seamless)
++		path[PathSlot0SeamlessBit] |= 1;  // 0130
++	LOG("daldry: display path: fb 0, 1 display on link 0 (connected %u), updateDisplayPathTiming = %x%s", conn, ru,
++	    seamless ? "; display slot 0 marked seamless (+0xe8 bit 0)" : "");
+ 	auto pw = reinterpret_cast<const uint32_t *>(path);
+ 	for (uint32_t k = 0; k < 0x120 / 4; k += 8)
+ 		LOG("daldry: path +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, pw[k], pw[k + 1], pw[k + 2], pw[k + 3], pw[k + 4],
+@@ -2626,7 +2637,7 @@ void run(int v) {
+ 		step("establishBootDisplay", gBootDisplay);
+ 	}
+ 	if (mode && r == 0)
+-		modeSet(ctrl, dal, plane);
++		modeSet(ctrl, dal, plane, seamless);
+ 	gOn = false;
+ 	LOG("daldry: AmdDalHelper::powerUp = %x after %u ms; DAL state %x [+0x2a0] %x; %u writes (%u change a register, %u not "
+ 	    "kept), %u reads (%u from the shadow, %u PHY reads not done), %u VBIOS tables, %u DMUB commands, %u PowerPlay IRI calls "
+-- 
+2.50.1 (Apple Git-155)
+

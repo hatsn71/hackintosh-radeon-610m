@@ -1,0 +1,60 @@
+From 44afeb6cbd459150f96afdb9c152876a63994775 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:00:50 +0700
+Subject: [PATCH] RembrandtGfx: seamless dry run also allows seamless boot
+ optimization
+
+The 0128 run located the mode set's teardown: init_pipes, from
+enable_accelerated_mode under dc_commit_state_no_check (is_accelerated_mode
+reads 0x52 = 0). init_pipes keeps only a pipe whose stream has
+apply_seamless_boot_optimization, which mark_seamless_boot_stream sets only
+with dc_config.allow_seamless_boot_optimization. The DAL interface's
+dc_config bytes follow Linux 5.10's order (+0x615 power_down_display_on_boot,
++0x617 force_enum_edp, +0x619 allow_lttpr_non_transparent_mode), so that flag
+is +0x614, which Apple never sets. b / k now set it as well; the dc_config
+bytes are logged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 0b24667..e33e76e 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2404,6 +2404,14 @@ bool edidTimingV2(IODetailedTimingInformationV2 &t) {
+ // with is_accelerated_mode, decides init_pipes (every pipe torn down and power-gated, as the dry runs showed).
+ // No Apple EFI here, so it is always 1. b / k clear it before powerUp, as an EFI start-up mode would have.
+ constexpr uint32_t IfacePowerDownOnBoot = 0x615;
++// 0129: the 0128 run showed the mode set's own teardown is init_pipes, from enable_accelerated_mode under
++// dc_commit_state_no_check (is_accelerated_mode reads 0x52 = 0). init_pipes keeps a pipe only for a stream with
++// apply_seamless_boot_optimization, which mark_seamless_boot_stream sets only when
++// dc_config.allow_seamless_boot_optimization is on (and dc_validate_seamless_boot_timing passes). The interface's
++// dc_config bytes follow Linux 5.10's order exactly (+0x611 fbc_support = 1 from the ctor's word, +0x615
++// power_down_display_on_boot, +0x617 force_enum_edp = DalForceEnumEDP, +0x619 allow_lttpr_non_transparent_mode =
++// !DalDisableLTTPR), so allow_seamless_boot_optimization is +0x614; Apple never sets it. b / k set it.
++constexpr uint32_t IfaceAllowSeamless = 0x614, IfaceConfig = 0x60f;
+ // Writes that take the GOP's pipe 0 down (DAL registers, DCN 3.0.2): OTG0 update lock, MPCC0 TOP_SEL,
+ // MPC_OUT0_MUX, HUBP0 DCHUBP_CNTL, DPG0 DPG_CONTROL, DOMAIN0/1 PG_CONFIG, DRAM_STATE_CNTL.
+ constexpr uint32_t TearRegs[] = {0x504b, 0x9000, 0x9580, 0x3ab3, 0x4d14, 0x3540, 0x3542, 0x39bc};
+@@ -2580,8 +2588,15 @@ void run(int v) {
+ 		    feat ? (f11 ? "on" : "off") : "unknown (no AmdFeatures)", (b(bmp, 0x328) & 1) ? "there" : "not there",
+ 		    (b(bmp, 0x328) & 1) ? b(bmp, 0x330) : 0xffu, fl[0], fl[2], fl[4],
+ 		    seamless ? "; cleared for this run (the DAL is to keep the GOP's display)" : "");
+-		if (seamless)
++		auto cf = reinterpret_cast<volatile uint8_t *>(iface + IfaceConfig);
++		LOG("daldry: DAL dc_config bytes +0x60f..+0x61a: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
++		    "(+0x614 allow_seamless_boot_optimization %u)%s",
++		    cf[0], cf[1], cf[2], cf[3], cf[4], cf[5], cf[6], cf[7], cf[8], cf[9], cf[10], cf[11], cf[IfaceAllowSeamless - IfaceConfig],
++		    seamless ? "; set to 1 for this run" : "");
++		if (seamless) {
+ 			fl[0] = 0;
++			cf[IfaceAllowSeamless - IfaceConfig] = 1;  // 0129
++		}
+ 	}
+ 	LOG("daldry: calling AmdDalHelper::powerUp in a dry window (writes, VBIOS tables and DMUB commands recorded, none reach "
+ 	    "the hardware; if the log stops after this line, the DAL panicked or hung)");
+-- 
+2.50.1 (Apple Git-155)
+

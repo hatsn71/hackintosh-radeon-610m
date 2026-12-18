@@ -1,0 +1,44 @@
+From 7f32ccebbbc7a2a0ef822b1d945254e601f39162 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:18:53 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=a uses mode ID 0x2000, not Apple's
+ offline 0x3000
+
+0x3000 is Apple's offline mode: findDisplayMode answers it with a 1x1
+timing, appleTimingID 0x226 (kIOTimingIDApple_0x0_0hz_Offline), whatever
+the path holds; the 0134 run got exactly that. Any other ID is looked up in
+the active path, then in the timing list.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 4080243..896e985 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -7933,7 +7933,7 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ // Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
+ // framebuffer would answer for fb 0 once its boot display were set up as AmdRadeonFramebuffer::enableController
+ // and initializeBootDisplay (0xbf68fdc) do, without their side effects. Only software state, every piece saved
+-// first and put back after: AmdBootModeParser +0x330 gets the last mode set's path (mode ID 0x3000 at +8 and in
++// first and put back after: AmdBootModeParser +0x330 gets the last mode set's path (mode ID 0x2000, 0135, at +8 and in
+ // the timing's first word, the key AmdTimingList uses; fb index at +0) and +0x328 bit 0, as Apple's EFI leaves
+ // them; fb +0x81d0 / +0x81c8 = AmdRadeonController::getConnectedDisplayPath / getActiveDisplayPath (vt 0x908 /
+ // 0x900, as enableController sets them); getStartUpMode (parser vt 0x120) fills the connected path, copied to
+@@ -7974,7 +7974,10 @@ void dalAppleFbProbe() {
+ 	uint16_t sv89a4 = *reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4);
+ 	LOG("dalfb: fb0 index %u, +0x81c8 %llx +0x81d0 %llx +0x89a4 %x, timing list %llx; controller paths: connected %llx active %llx; parser +0x328 %x",
+ 	    fbIdx, sv81c8, sv81d0, sv89a4, list, con, act, sv328);
+-	constexpr uint32_t Mode = 0x3000;
++	// 0135: not 0x3000: that ID is Apple's offline mode (findDisplayMode 0xbf9bed4 answers it with a 1x1 timing,
++	// appleTimingID 0x226 = kIOTimingIDApple_0x0_0hz_Offline, whatever the path holds; the 0134 run got exactly
++	// that). Any other ID is looked up in the active path (+8 / +0x10), then in the timing list.
++	constexpr uint32_t Mode = 0x2000;
+ 	memcpy(bmpPath, gLastPath, PathN);
+ 	bmpPath[0] = fbIdx;
+ 	*reinterpret_cast<uint32_t *>(bmpPath + 8) = Mode;
+-- 
+2.50.1 (Apple Git-155)
+

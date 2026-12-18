@@ -1,0 +1,249 @@
+From 51f02621587fdc646626707faf9eb936f35733e7 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:17:43 +0700
+Subject: [PATCH] RembrandtGfx: first live DAL writes, by class (rmb-dal=L,
+ rmb-dal-live)
+
+rmb-dal=L runs k, and during setDisplayMode and updateSurfaceInfo lets the
+DAL's writes to pipe-0 registers of the classes in NVRAM rmb-dal-live (hex,
+default 7) reach the hardware: 1 FMT0, 2 MPC colour (MPCC0 without
+TOP/BOT/OPP, OGAM0, OUT0 CSC without the mux), 4 DPP0 (CNVC, DSCL, CM),
+8 DML (HUBP0, HUBPREQ0 without surface address / flip, HUBPRET0,
+watermarks without DRAM_STATE_CNTL), 10 OTG0/ODM0 (without OTG_CONTROL and
+OTG_CLOCK_CONTROL), 20 SDP. The OTG0 update lock passes with 2/4/8/10.
+Power-up, detection, DMCUB, power gating, DCCG, PHY/AUX, pipes 1-3, DPG,
+the cursor and the surface stay dry. The first value of every register
+written live is kept; rmb-dal=u writes them back under the OTG0 lock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 136 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 126 insertions(+), 10 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 2b207b6..f60fdf1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -733,7 +733,57 @@ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	return false;
+ }
+ void cmds(uint32_t from, uint32_t to);
+-// A write in the window: shadowed and recorded, never written.
++// Patch 0131 (rmb-dal=L): the first live DAL writes. While gLive is set (only around setDisplayMode and
++// updateSurfaceInfo of an L run, which is k otherwise), a DAL write to a pipe-0 register of a class named in
++// NVRAM rmb-dal-live (hex mask, default 7) also goes to the hardware (the value after the field remap), through
++// mmio.cpp with dalLiveMayWrite. Everything else stays in the shadow as in every dry run: power-up and
++// detection, DMCUB and DMUB commands, power gating, DCCG, PHY / AUX / HPD, pipes 1-3, MPCC0 TOP_SEL / BOT_SEL /
++// OPP_ID, MPC_OUT0_MUX, DPG0, OPP, the surface address and flip registers (the accelerator's flips own them),
++// the cursor, DRAM_STATE_CNTL, OTG0_OTG_CONTROL and OTG0_OTG_CLOCK_CONTROL. Classes (DCN 3.1.6 registers):
++//   1  FMT0                                  4cfc-4d09
++//   2  MPC colour: MPCC0 3-d, MPCC_OGAM0, MPC_OUT0 CSC   9003-900d, 9100-9157, 9581-95ad
++//   4  DPP0: CNVC_CFG0, DSCL0, CM0           418f-41ae, 41b9-41da, 41e0-42d8
++//   8  DML: HUBP0, HUBPREQ0 (not 3aca-3adc), HUBPRET0, DCHUBBUB_ARB (not 39bc)
++//   10 OTG0 (4fea-5062, not 5001 / 5046), ODM0 4f8a-4f91
++//   20 SDP: DIG0_DIG_FE_CNTL, DP0_DP_SEC_CNTL, VPG0 5528-5531
++// OTG0_OTG_MASTER_UPDATE_LOCK goes through with any of 2 / 4 / 8 / 10 (the DAL locks around double-buffered
++// writes and always unlocks). The first value of each register written live is kept; rmb-dal=u writes them
++// back (in reverse order, under the OTG0 lock; the OGAM LUT and VPG data ports are left as they are).
++uint32_t gLive;            // classes live right now (0 = dry)
++volatile uint32_t gLiveReg = ~0u;  // the register the kext is writing for the DAL at this moment
++volatile uint32_t gLiveN;
++constexpr uint32_t UndoN = 1024;
++struct Undo {
++	uint32_t hw, orig;
++};
++Undo gUndo[UndoN];
++uint32_t gUndoN;
++uint8_t gUndoSeen[0x20000 / 8];
++constexpr uint32_t Otg0Lock = 0x504b;
++uint32_t liveClass(uint32_t hw) {
++	auto in = [hw](uint32_t a, uint32_t b) { return hw >= a && hw <= b; };
++	if (in(0x4cfc, 0x4d09))
++		return 1;
++	if (in(0x9003, 0x900d) || in(0x9100, 0x9157) || in(0x9581, 0x95ad))
++		return 2;
++	if (in(0x418f, 0x41ae) || in(0x41b9, 0x41da) || in(0x41e0, 0x42d8))
++		return 4;
++	if (in(0x3aa5, 0x3abc) || (in(0x3ac7, 0x3b28) && !in(0x3aca, 0x3adc)) || in(0x3b2c, 0x3b35) || (in(0x39b9, 0x39e3) && hw != 0x39bc))
++		return 8;
++	if ((in(0x4fea, 0x5062) && hw != 0x5001 && hw != 0x5046 && hw != Otg0Lock) || in(0x4f8a, 0x4f91))
++		return 0x10;
++	if (hw == 0x554b || hw == 0x55eb || in(0x5528, 0x5531))
++		return 0x20;
++	if (hw == Otg0Lock)
++		return 0x1e;  // any of 2 / 4 / 8 / 10
++	return 0;
++}
++void liveWrite(uint32_t hw, uint32_t v) {
++	gLiveReg = hw;
++	mmioWrite(hw, v);
++	gLiveReg = ~0u;
++}
++// A write in the window: shadowed and recorded, never written (0131: unless live, see above).
+ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	if (gAuxEmu && hw >= Aux0 && hw <= AuxData)
+ 		auxWrite(hw, val);  // 0097
+@@ -752,6 +802,16 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	put(hw, sh);
+ 	if (hw == DmcubInbox1Wptr)
+ 		gWptr = val, gHaveWptr = true;
++	bool live = gLive && kind == KDal && (liveClass(hw) & gLive);  // 0131
++	if (live) {
++		bool data = hw == 0x9102 || hw == 0x5529;  // OGAM LUT / VPG data ports: no undo
++		if (!data && hw != Otg0Lock && hw < 0x20000 && !(gUndoSeen[hw / 8] & (1u << (hw % 8))) && gUndoN < UndoN) {
++			gUndoSeen[hw / 8] = static_cast<uint8_t>(gUndoSeen[hw / 8] | (1u << (hw % 8)));
++			gUndo[gUndoN++] = {hw, cur};
++		}
++		liveWrite(hw, out);
++		OSIncrementAtomic(&gLiveN);
++	}
+ 	OSIncrementAtomic(&gWrites);
+ 	if (cur != out)
+ 		OSIncrementAtomic(&gChanges);
+@@ -761,7 +821,8 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	if (gTrail) {
+ 		char c[64];  // 0128
+ 		chain(c, sizeof(c));
+-		LOG("daldry: s +%u ms w%u %s %x->%x: %x -> %x (%x) from%s", ms(), i, kind == KDal ? "DAL" : "raw", dal, hw, cur, val, callerOffFwd(ra), c);
++		LOG("daldry: s +%u ms w%u %s %x->%x: %x -> %x%s (%x) from%s", ms(), i, kind == KDal ? "DAL" : "raw", dal, hw, cur, val,
++		    live ? " LIVE" : "", callerOffFwd(ra), c);
+ 		trailNote();
+ 	}
+ 	else
+@@ -2433,6 +2494,7 @@ void tearCount(const char *step, uint32_t w0, uint32_t w1) {
+ 	    "TOP_SEL %u, MPC_OUT0_MUX %u, HUBP0 CNTL %u, DPG0 %u, DOMAIN0 PG %u, DOMAIN1 PG %u, DRAM_STATE %u",
+ 	    step, w0, w1, all, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
+ }
++uint32_t gLiveReq;  // 0131: classes for this run's mode set (0 = dry)
+ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	IODetailedTimingInformationV2 t;
+@@ -2505,8 +2567,12 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 	bzero(gReadSeen, sizeof(gReadSeen));
+ 	gTrail = true;
+ 	trailNote(true);
++	gLive = gLiveReq;  // 0131
+ 	uint32_t rs = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gSetMode)(dal, path, gamma);
++	gLive = 0;
+ 	gTrail = false;
++	if (gLiveReq)
++		LOG("daldry: LIVE: setDisplayMode wrote %u registers to the hardware (classes %x), %u kept for rmb-dal=u", gLiveN, gLiveReq, gUndoN);
+ 	LOG("daldry: deepest stack below the dry run's frame during setDisplayMode: %u bytes", gSpMax);
+ 	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
+ 	gModeW1 = gRecN;
+@@ -2529,7 +2595,9 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 			LOG("daldry: step updateSurfaceInfo from w%u at +%u ms", w1, t1);
+ 			gTrail = true;
+ 			trailNote(true);
++			gLive = gLiveReq;  // 0131
+ 			uint32_t ru = rp ? 0xdead : reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gUpdPlane)(dal, pl, path);
++			gLive = 0;
+ 			gTrail = false;
+ 			LOG("daldry: step updateSurfaceInfo = %x after %u ms, writes w%u..w%u, %u DMUB commands", ru, ms() - t1, w1, gRecN, gCmds - c1);
+ 			IOFree(pl, 0x200);
+@@ -2552,8 +2620,28 @@ void run(int v) {
+ 	    "PowerPlay %s (IRI %s, ready byte %x; _PP_IRI_Call %s)",
+ 	    v, ctrl ? "found" : "NOT seen", dal ? "found" : "NULL", slot && slot == gPowerUp ? "is" : "is NOT", iface ? "set" : "NULL",
+ 	    b(dal, 0x2cc), pp ? "found" : "NULL", iri ? "SET" : "NULL", b(pp, 0x28fa), gIriHook ? "hooked" : "not hooked");
+-	bool links = v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k', mode = v == 's' || v == 'f' || v == 'k',
+-	     plane = v == 'f' || v == 'k', seamless = v == 'b' || v == 'k';
++	bool links = v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k' || v == 'L', mode = v == 's' || v == 'f' || v == 'k' || v == 'L',
++	     plane = v == 'f' || v == 'k' || v == 'L', seamless = v == 'b' || v == 'k' || v == 'L';
++	if (v == 'L') {  // 0131
++		gLiveReq = 7;
++		auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
++		auto p = opts ? opts->copyProperty("rmb-dal-live") : nullptr;
++		char buf[12] = {};
++		if (auto d = OSDynamicCast(OSData, p))
++			memcpy(buf, d->getBytesNoCopy(), d->getLength() < sizeof(buf) - 1 ? d->getLength() : sizeof(buf) - 1);
++		else if (auto str = OSDynamicCast(OSString, p))
++			strlcpy(buf, str->getCStringNoCopy(), sizeof(buf));
++		OSSafeReleaseNULL(p);
++		OSSafeReleaseNULL(opts);
++		if (buf[0]) {
++			uint32_t m = 0;
++			for (char *c = buf; *c; c++)
++				m = m * 16 + static_cast<uint32_t>(*c >= 'a' ? *c - 'a' + 10 : *c >= 'A' ? *c - 'A' + 10 : *c - '0');
++			gLiveReq = m & 0x3f;
++		}
++		LOG("daldry: LIVE run: mode set and flip write classes %x to the hardware (1 FMT0, 2 MPC colour, 4 DPP0, 8 DML, "
++		    "10 OTG0/ODM0, 20 SDP); everything else stays dry; rmb-dal=u puts the old values back", gLiveReq);
++	}
+ 	if (!ctrl || !dal || !iface || !gPowerUp || slot != gPowerUp) {
+ 		LOG("daldry: refused: the controller, the DAL helper or its powerUp is not where this kext expects them");
+ 		return;
+@@ -2651,8 +2739,8 @@ void run(int v) {
+ 		tearCount("setDisplayMode", gModeW0, gModeW1);
+ 	if (links) {
+ 		// What the DAL and AmdLink concluded, and whether there is an EFI start-up mode to set later.
+-		uint32_t links = b(ctrl, 0x120);
+-		for (uint32_t i = 0; i < links && i < 8; i++) {
++		uint32_t nLinks = b(ctrl, 0x120);
++		for (uint32_t i = 0; i < nLinks && i < 8; i++) {
+ 			auto st = reinterpret_cast<const volatile uint32_t *>(ctrl + 0x5f38 + 0x440 * i);
+ 			LOG("daldry: link %u object %s, status %08x %08x %08x %08x %08x %08x %08x %08x", i, q(ctrl, 0x128 + 8 * i) ? "set" : "NULL",
+ 			    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
+@@ -2670,20 +2758,47 @@ void run(int v) {
+ 	diskLogSync(2000);
+ 	dump();
+ }
++// 0131: the GOP's values back, newest first, under the OTG0 lock.
++void undo() {
++	if (!gUndoN) {
++		LOG("daldry: undo: nothing was written live");
++		return;
++	}
++	LOG("daldry: undo: writing back %u registers", gUndoN);
++	liveWrite(Otg0Lock, 1);
++	for (uint32_t i = gUndoN; i-- > 0;) {
++		uint32_t now = mmioRead(gUndo[i].hw);
++		liveWrite(gUndo[i].hw, gUndo[i].orig);
++		LOG("daldry: undo %x: %x -> %x (reads %x)", gUndo[i].hw, now, gUndo[i].orig, mmioRead(gUndo[i].hw));
++		if ((gUndoN - i) % 40 == 0)
++			diskLogSync(1000);
++	}
++	liveWrite(Otg0Lock, 0);
++	gUndoN = 0;
++	bzero(gUndoSeen, sizeof(gUndoSeen));
++	LOG("daldry: undo done");
++	diskLogSync(2000);
++}
+ void watch(void *, wait_result_t) {
+ 	IOSleep(30000);  // after the desktop came up
+ 	int last = request();
+ 	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+-	for (uint32_t t = 0; t < 4 * 3600 && !gDone; t++) {
++	for (uint32_t t = 0; t < 4 * 3600 && (!gDone || gUndoN); t++) {
+ 		IOSleep(1000);
+ 		int v = request();
+ 		if (v == last)
+ 			continue;
+ 		last = v;
+-		if (v == 'p' || v == 'P' || v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k')
++		if (v == 'u') {  // 0131
++			undo();
++			continue;
++		}
++		if (gDone)
++			continue;
++		if (v == 'p' || v == 'P' || v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k' || v == 'L')
+ 			run(v);
+ 		else if (v >= 0)
+-			LOG("daldry: unknown request, nothing done (p, P, m, s, f, b or k)");
++			LOG("daldry: unknown request, nothing done (p, P, m, s, f, b, k, L or u)");
+ 	}
+ }
+ }  // namespace daldry
+@@ -2694,7 +2809,8 @@ void dalDryIriHooked(bool ok) { daldry::gIriHook = ok; }
+ // 0097: the kext's own AUX0 transaction during the dry run (SW_CONTROL, ARB_CONTROL, INTERRUPT_CONTROL, SW_DATA).
+ bool dalDryAuxMayWrite(uint32_t reg) {
+ 	using namespace daldry;
+-	return gAuxWrites && gOn && (reg == AuxSwCtl || reg == AuxArb || reg == AuxInt || reg == AuxData);
++	return (gAuxWrites && gOn && (reg == AuxSwCtl || reg == AuxArb || reg == AuxInt || reg == AuxData)) ||
++	       reg == gLiveReg;  // 0131: a live DAL write or its undo, one register at a time
+ }
+ 
+ bool dalDryIri(uint64_t handle, uint64_t in, uint64_t out) {
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,243 @@
+From 57ae06bf699fe18e39e4a08a5cd6ec9ca1fb4f15 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:15:29 +0700
+Subject: [PATCH] RembrandtGfx: Apple's own framebuffer answers for fb 0,
+ compared (rmb-dal=a)
+
+First step towards gopfb off. After a run that set a mode, rmb-dal=a sets
+up fb 0's boot display the way AmdRadeonFramebuffer::enableController and
+initializeBootDisplay do, without their side effects: AmdBootModeParser
+gets the last mode set's path as an EFI start-up mode (mode ID 0x3000),
+fb +0x81d0/+0x81c8 the controller's connected/active paths,
+getStartUpMode, AmdTimingList::addMode, populateAndSaveDisplayModeInformation.
+Apple's setDisplayMode, which sets up framebuffer memory of its own, is
+not called. Then Apple's getCurrentDisplayMode, getInformationForDisplayMode,
+getPixelInformation and getTimingInfoForDisplayMode (their originals kept
+by the gopfb routes now) are asked and logged next to gopfb's answers.
+Everything is put back afterwards; the dry window covers the calls. The
+watch thread keeps listening for u and a after a run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 144 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 139 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 8e53ba7..4080243 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2341,6 +2341,8 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ namespace {
+ namespace daldry {
+ mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify, gPrepPlane, gUpdPlane;
++mach_vm_address_t gAddMode, gPopSave;  // 0134: AmdTimingList::addMode, populateAndSaveDisplayModeInformation
++uint8_t *gLastPath;                    // 0134: the display path of this boot's last mode set
+ bool gArmed, gDone;
+ uint32_t gModeW0, gModeW1;  // 0127: the mode set's write range
+ int request() {
+@@ -2611,6 +2613,10 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 			IOFree(pl, 0x200);
+ 		}
+ 	}
++	if (!gLastPath)  // 0134: kept for rmb-dal=a
++		gLastPath = static_cast<uint8_t *>(IOMalloc(0x800));
++	if (gLastPath)
++		memcpy(gLastPath, path, 0x800);
+ 	IOFree(gamma, GammaBytes);
+ 	IOFree(path, 0x800);
+ }
+@@ -2768,6 +2774,11 @@ void run(int v) {
+ 	dump();
+ }
+ // 0131: the GOP's values back, newest first, under the OTG0 lock.
++}  // namespace daldry
++}  // namespace
++void dalAppleFbProbe();  // 0134, after gopfb
++namespace {
++namespace daldry {
+ void undo() {
+ 	if (!gUndoN) {
+ 		LOG("daldry: undo: nothing was written live");
+@@ -2801,7 +2812,7 @@ void watch(void *, wait_result_t) {
+ 		run('L');
+ 	}
+ 	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+-	for (uint32_t t = 0; t < 4 * 3600 && (!gDone || gUndoN); t++) {
++	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+ 		if (v == last)
+@@ -2811,6 +2822,10 @@ void watch(void *, wait_result_t) {
+ 			undo();
+ 			continue;
+ 		}
++		if (v == 'a') {  // 0134
++			dalAppleFbProbe();
++			continue;
++		}
+ 		if (gDone)
+ 			continue;
+ 		if (v == 'p' || v == 'P' || v == 'm' || v == 's' || v == 'f' || v == 'b' || v == 'k' || v == 'L')
+@@ -2876,6 +2891,12 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	daldry::gUpdPlane = patcher.solveSymbol(index,
+ 	    "__ZN27AMDRadeonX6000_AmdDalHelper17updateSurfaceInfoEPK20AmdFalconUpdatePlanePK16AmdFbDisplayPath", address, size);
+ 	patcher.clearError();
++	daldry::gAddMode = patcher.solveSymbol(index, "__ZN28AMDRadeonX6000_AmdTimingList7addModeEPK28AmdDetailedTimingInformation", address, size);
++	patcher.clearError();
++	daldry::gPopSave = patcher.solveSymbol(index,
++	    "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer37populateAndSaveDisplayModeInformationERK28AmdDetailedTimingInformationhbP24IODisplayModeInformation",
++	    address, size);
++	patcher.clearError();
+ 	KernelPatcher::RouteRequest nreq {"__ZN34AMDRadeonX6000_AmdRadeonController6notifyE19_AmdControllerEventPv", daldry::wrapNotify, daldry::gOrgNotify};
+ 	if (!patcher.routeMultiple(index, &nreq, 1, address, size))
+ 		daldry::gOrgNotify = 0;
+@@ -4939,6 +4960,7 @@ void tickThread(void *, wait_result_t) {
+ 
+ // --- the routed virtuals (signatures from the 15.8.1 AMDRadeonX6000_AmdRadeonFramebuffer symbols)
+ mach_vm_address_t gfbOrgGetAttr, gfbOrgSetAttr;
++mach_vm_address_t gfbOrgInfo, gfbOrgPix, gfbOrgCur, gfbOrgTim;  // 0134: Apple's own, for rmb-dal=a
+ // Patch 0028d: AmdRadeonFramebuffer::registerForInterruptType also carries the accelerator's own GPU
+ // interrupt sources (types below 0x20000000, cmpl at +0xc1/+0x186 of Apple's function: 0x6004,
+ // 0xff0152-0xff0155, 0xff033e/f, 0xff03de/f, 0xff03e8/9, 0xff13 on the boot of 26/11 00:37). The 0028
+@@ -7908,6 +7930,118 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ 
+ }  // namespace gopfb
+ 
++// Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
++// framebuffer would answer for fb 0 once its boot display were set up as AmdRadeonFramebuffer::enableController
++// and initializeBootDisplay (0xbf68fdc) do, without their side effects. Only software state, every piece saved
++// first and put back after: AmdBootModeParser +0x330 gets the last mode set's path (mode ID 0x3000 at +8 and in
++// the timing's first word, the key AmdTimingList uses; fb index at +0) and +0x328 bit 0, as Apple's EFI leaves
++// them; fb +0x81d0 / +0x81c8 = AmdRadeonController::getConnectedDisplayPath / getActiveDisplayPath (vt 0x908 /
++// 0x900, as enableController sets them); getStartUpMode (parser vt 0x120) fills the connected path, copied to
++// the active one; AmdTimingList::addMode (fb +0x8a10) and populateAndSaveDisplayModeInformation as
++// initializeBootDisplay; fb +0x89a4 |= 0x10. initializeBootDisplay's last step, Apple's setDisplayMode, is not
++// called: it sets up framebuffer memory of its own (updateResourceConfiguration). Then Apple's
++// getCurrentDisplayMode, getInformationForDisplayMode, getPixelInformation and getTimingInfoForDisplayMode
++// (gopfb routes them; 0134 keeps their originals) are asked and compared with gopfb's answers. Runs in the dry
++// window (a register write would be shadowed). The mode stays in fb 0's timing list.
++void dalAppleFbProbe() {
++	using namespace daldry;
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	uint64_t ctrl = rmbCtrl4a(), fb0 = q(ctrl, 0xc0), bmp = q(ctrl, 0x7910), list = q(fb0, 0x8a10);
++	using namespace gopfb;
++	if (!ctrl || !fb0 || !bmp || !gLastPath || !gAddMode || !gPopSave || !gfbOrgInfo || !gfbOrgPix || !gfbOrgCur || !gfbOrgTim || !gSh) {
++		LOG("dalfb: refused: controller %d fb0 %d parser %d path %d addMode %d populate %d originals %d/%d/%d/%d window %d", !!ctrl, !!fb0,
++		    !!bmp, !!gLastPath, !!gAddMode, !!gPopSave, !!gfbOrgInfo, !!gfbOrgPix, !!gfbOrgCur, !!gfbOrgTim, !!gSh);
++		return;
++	}
++	uint8_t fbIdx = *reinterpret_cast<volatile uint8_t *>(fb0 + 0x1e0);
++	auto vfn = [&](uint64_t o, uint32_t slot) { return q(q(o, 0), slot); };
++	uint64_t con = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(ctrl, 0x908))(ctrl, fbIdx);
++	uint64_t act = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(ctrl, 0x900))(ctrl, fbIdx);
++	constexpr uint32_t PathN = 0x7c8;
++	auto save = static_cast<uint8_t *>(IOMalloc(3 * PathN));
++	if (!con || !act || !save) {
++		LOG("dalfb: refused: connected path %llx active path %llx memory %d", con, act, !!save);
++		if (save)
++			IOFree(save, 3 * PathN);
++		return;
++	}
++	auto bmpPath = reinterpret_cast<uint8_t *>(bmp + 0x330);
++	memcpy(save, bmpPath, PathN);
++	memcpy(save + PathN, reinterpret_cast<void *>(con), PathN);
++	memcpy(save + 2 * PathN, reinterpret_cast<void *>(act), PathN);
++	uint8_t sv328 = *reinterpret_cast<volatile uint8_t *>(bmp + 0x328);
++	uint64_t sv81c8 = q(fb0, 0x81c8), sv81d0 = q(fb0, 0x81d0);
++	uint16_t sv89a4 = *reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4);
++	LOG("dalfb: fb0 index %u, +0x81c8 %llx +0x81d0 %llx +0x89a4 %x, timing list %llx; controller paths: connected %llx active %llx; parser +0x328 %x",
++	    fbIdx, sv81c8, sv81d0, sv89a4, list, con, act, sv328);
++	constexpr uint32_t Mode = 0x3000;
++	memcpy(bmpPath, gLastPath, PathN);
++	bmpPath[0] = fbIdx;
++	*reinterpret_cast<uint32_t *>(bmpPath + 8) = Mode;
++	*reinterpret_cast<uint32_t *>(bmpPath + 0x10) = Mode;
++	*reinterpret_cast<volatile uint8_t *>(bmp + 0x328) = static_cast<uint8_t>(sv328 | 1);
++	gThr = current_thread();
++	daldry::gOn = true;
++	*reinterpret_cast<uint64_t *>(fb0 + 0x81d0) = con;
++	*reinterpret_cast<uint64_t *>(fb0 + 0x81c8) = act;
++	uint32_t rs = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(vfn(bmp, 0x120))(bmp, con);
++	memcpy(reinterpret_cast<void *>(act), reinterpret_cast<void *>(con), PathN);
++	uint32_t ra = list ? reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(gAddMode)(list, act + 0x10) : 0xdead;
++	IODisplayModeInformation mi0 = {};
++	uint32_t rp0 = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t, uint32_t, bool, IODisplayModeInformation *)>(gPopSave)(
++	    fb0, act + 0x10, *reinterpret_cast<uint8_t *>(act + 0xc), false, &mi0);
++	*reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4) = static_cast<uint16_t>(sv89a4 | 0x10);
++	IODisplayModeID m = 0;
++	IOIndex d = 0;
++	uint32_t rc = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID *, IOIndex *)>(gfbOrgCur)(fb0, &m, &d);
++	IODisplayModeInformation mi = {};
++	uint32_t ri = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID, IODisplayModeInformation *)>(gfbOrgInfo)(fb0, m, &mi);
++	IOPixelInformation pi = {};
++	uint32_t rpx = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(
++	    fb0, m, d, kIOFBSystemAperture, &pi);
++	IOTimingInformation ti = {};
++	ti.flags = kIODetailedTimingValid;
++	uint32_t rt = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID, IOTimingInformation *)>(gfbOrgTim)(fb0, m, &ti);
++	daldry::gOn = false;
++	LOG("dalfb: Apple: getStartUpMode %x, addMode %x, populateAndSave %x (%ux%u @ %u.%04u Hz, flags %x)", rs, ra, rp0, mi0.nominalWidth,
++	    mi0.nominalHeight, mi0.refreshRate >> 16, ((mi0.refreshRate & 0xffff) * 10000) >> 16, mi0.flags);
++	LOG("dalfb: Apple: getCurrentDisplayMode %x: mode %x depth %d", rc, m, d);
++	LOG("dalfb: Apple: getInformationForDisplayMode %x: %ux%u @ %u.%04u Hz, max depth %d, flags %x", ri, mi.nominalWidth, mi.nominalHeight,
++	    mi.refreshRate >> 16, ((mi.refreshRate & 0xffff) * 10000) >> 16, mi.maxDepthIndex, mi.flags);
++	LOG("dalfb: Apple: getPixelInformation %x: %ux%u, %u bytes/row, %u bits/pixel, %u components x %u bits, format %s",
++	    rpx, pi.activeWidth, pi.activeHeight, pi.bytesPerRow, pi.bitsPerPixel, pi.componentCount, pi.bitsPerComponent, pi.pixelFormat);
++	LOG("dalfb: Apple: getTimingInfoForDisplayMode %x: appleTimingID %u flags %x, %ux%u clock %llu, h blank %u, v blank %u", rt,
++	    ti.appleTimingID, ti.flags, ti.detailedInfo.v2.horizontalActive, ti.detailedInfo.v2.verticalActive, ti.detailedInfo.v2.pixelClock,
++	    ti.detailedInfo.v2.horizontalBlanking, ti.detailedInfo.v2.verticalBlanking);
++	// gopfb's answers for the same questions (its own mode ID)
++	IODisplayModeID gm = 0;
++	IOIndex gd = 0;
++	uint32_t gc = getCurrentDisplayMode(reinterpret_cast<void *>(fb0), &gm, &gd);
++	IODisplayModeInformation gmi = {};
++	uint32_t gi = getInformationForDisplayMode(reinterpret_cast<void *>(fb0), gm, &gmi);
++	IOPixelInformation gpi = {};
++	uint32_t gp = getPixelInformation(reinterpret_cast<void *>(fb0), gm, gd, kIOFBSystemAperture, &gpi);
++	IOTimingInformation gti = {};
++	gti.flags = kIODetailedTimingValid;
++	uint32_t gt = getTimingInfoForDisplayMode(reinterpret_cast<void *>(fb0), gm, &gti);
++	LOG("dalfb: gopfb: mode %x depth %d (%x); %ux%u @ %u.%04u Hz flags %x (%x); pixel %ux%u %u bytes/row %u bpp %s (%x); timing id %u flags %x "
++	    "%ux%u clock %llu (%x)",
++	    gm, gd, gc, gmi.nominalWidth, gmi.nominalHeight, gmi.refreshRate >> 16, ((gmi.refreshRate & 0xffff) * 10000) >> 16, gmi.flags, gi,
++	    gpi.activeWidth, gpi.activeHeight, gpi.bytesPerRow, gpi.bitsPerPixel, gpi.pixelFormat, gp, gti.appleTimingID, gti.flags,
++	    gti.detailedInfo.v2.horizontalActive, gti.detailedInfo.v2.verticalActive, gti.detailedInfo.v2.pixelClock, gt);
++	// put everything back (the timing list keeps the mode)
++	*reinterpret_cast<uint64_t *>(fb0 + 0x81c8) = sv81c8;
++	*reinterpret_cast<uint64_t *>(fb0 + 0x81d0) = sv81d0;
++	*reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4) = sv89a4;
++	memcpy(reinterpret_cast<void *>(act), save + 2 * PathN, PathN);
++	memcpy(reinterpret_cast<void *>(con), save + PathN, PathN);
++	memcpy(bmpPath, save, PathN);
++	*reinterpret_cast<volatile uint8_t *>(bmp + 0x328) = sv328;
++	IOFree(save, 3 * PathN);
++	LOG("dalfb: done, fb 0 / controller paths / boot mode parser put back");
++	diskLogSync(2000);
++}
++
+ bool displayGopFbOn() { return gopfb::gOn; }
+ // Patch 0051: from the boot arguments only, so kern_start can decide on the AppleBacklight hook
+ // whatever order the framebuffer and AppleBacklight kexts are found in.
+@@ -7934,15 +8068,15 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	KernelPatcher::RouteRequest reqs[] {
+ 		{FBSYM("19getDisplayModeCountEv"), getDisplayModeCount},
+ 		{FBSYM("15getDisplayModesEPi"), getDisplayModes},
+-		{FBSYM("28getInformationForDisplayModeEiP24IODisplayModeInformation"), getInformationForDisplayMode},
++		{FBSYM("28getInformationForDisplayModeEiP24IODisplayModeInformation"), getInformationForDisplayMode, gfbOrgInfo},
+ 		{FBSYM("29getPixelFormatsForDisplayModeEii"), getPixelFormatsForDisplayMode},
+ 		{FBSYM("15getPixelFormatsEv"), getPixelFormats},
+-		{FBSYM("19getPixelInformationEiiiP18IOPixelInformation"), getPixelInformation},
+-		{FBSYM("21getCurrentDisplayModeEPiS0_"), getCurrentDisplayMode},
++		{FBSYM("19getPixelInformationEiiiP18IOPixelInformation"), getPixelInformation, gfbOrgPix},
++		{FBSYM("21getCurrentDisplayModeEPiS0_"), getCurrentDisplayMode, gfbOrgCur},
+ 		{FBSYM("21getStartupDisplayModeEPiS0_"), getStartupDisplayMode},
+ 		{FBSYM("14setDisplayModeEii"), setDisplayMode},
+ 		{FBSYM("21setStartupDisplayModeEii"), setStartupDisplayMode},
+-		{FBSYM("27getTimingInfoForDisplayModeEiP19IOTimingInformation"), getTimingInfoForDisplayMode},
++		{FBSYM("27getTimingInfoForDisplayModeEiP19IOTimingInformation"), getTimingInfoForDisplayMode, gfbOrgTim},
+ 		{FBSYM("22validateDetailedTimingEPvy"), validateDetailedTiming},
+ 		{FBSYM("18setDetailedTimingsEP7OSArray"), setDetailedTimings},
+ 		{FBSYM("12connectFlagsEiiPj"), connectFlags},
+-- 
+2.50.1 (Apple Git-155)
+
