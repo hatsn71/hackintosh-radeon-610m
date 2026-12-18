@@ -1,0 +1,130 @@
+From 183bce11939de8a58c9d976b59412f44a6cd3a51 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 00:14:09 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalagdc, fb 0's AGDC answers are Apple's
+
+AGDC 0x711 (fb 0's scaler) and 0x921 (its link configuration) go to
+Apple's AmdAgdcServices again: 0163 found the scaler entry the same word
+for word and 0x921 the same picture with the DAL's own pixel clock, the
+link flag and a stream. Scaled modes keep gopfb's scaler and put the
+scaled size into Apple's 0x921; a failed answer falls back to gopfb's.
+NVRAM rmb-agdc-try guards the boot until WindowServer sent 60
+transactions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 81 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f71c0b1..feb6e29 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -9118,9 +9118,68 @@ IOReturn setInterruptState(void *fb, void *ref, UInt32 state) {
+ // "no scaler" branch (getFbCapabilityForScaler +0x14c..+0x1ae), sized from the inherited mode;
+ // every other fb and type goes to Apple's function (fb1/fb2 offline, no hardware cursor).
+ mach_vm_address_t gfbOrgAgdcExtCap;
++// Patch 0164 (-rmbdalagdc, with -rmbdalfb): gopfb off, step 5: AGDC 0x711 (fb 0's scaler) and 0x921 (fb 0's link
++// configuration) are Apple's AmdAgdcServices' answers again. 0163 found the scaler entry the same word for word, and Apple's
++// 0x921 the same picture with the DAL's own pixel clock, the link flag (+8 bit 0: IOPresentment then asks 0x925 / 0x988)
++// and a stream (+0xa4 1). In a scaled mode the scaler stays gopfb's (Apple's path keeps the panel's size) and Apple's 0x921
++// gets the scaled size gopfb puts in. An answer that fails or has another width falls back to gopfb's. NVRAM rmb-agdc-try is
++// set with the first answer and removed once WindowServer has sent 60 transactions; found at boot, gopfb answers once.
++bool gDalAgdc;
++volatile UInt32 gAgdcGuard;
++uint32_t gAgdcApple, gAgdcBack;
++bool agdcTry(int how) {  // as presTry
++	auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
++	if (!opts)
++		return false;
++	bool there = false;
++	if (how) {
++		uint8_t one = '1';
++		if (auto d = OSData::withBytes(&one, 1)) {
++			there = opts->setProperty("rmb-agdc-try", d);
++			d->release();
++		}
++	} else if (auto p = opts->copyProperty("rmb-agdc-try")) {
++		there = true;
++		p->release();
++		opts->removeProperty("rmb-agdc-try");
++	}
++	opts->release();
++	return there;
++}
++void agdcGuardArm() {
++	if (!OSCompareAndSwap(0, 1, &gAgdcGuard))
++		return;
++	bool set = agdcTry(1);
++	LOG("dalagdc: -rmbdalagdc: Apple answers fb 0's 0x711 scaler and 0x921; NVRAM guard %s", set ? "set" : "NOT set");
++	thread_t t;
++	if (kernel_thread_start([](void *, wait_result_t) {
++			uint32_t i = 0;
++			for (; gTxnSeen < 60 && i < 1200; i++)
++				IOSleep(100);
++			if (gTxnSeen >= 60) {
++				agdcTry(0);
++				LOG("dalagdc: -rmbdalagdc: %d transactions after %u ms: guard removed (Apple %u answers, gopfb's %u times)", gTxnSeen, i * 100, gAgdcApple, gAgdcBack);
++			} else {
++				LOG("dalagdc: -rmbdalagdc: only %d transactions in 120 s: guard LEFT SET, gopfb answers at the next boot", gTxnSeen);
++			}
++		}, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++}
+ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+ 	static uint32_t calls, fb1Calls;
+ 	uint32_t c = ++calls;
++	if (gDalAgdc && req && size >= 0x338 && req[0] == 0 && *reinterpret_cast<uint32_t *>(req + 4) == 0x10 && !(gScOn && gScTgt)) {  // 0164
++		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(agdc, req, size);
++		uint32_t w = *reinterpret_cast<uint32_t *>(req + 0xc + 0x28);
++		if (r == kIOReturnSuccess && w == gMode.w) {
++			agdcGuardArm();
++			if (gAgdcApple++ < 8)
++				LOG("dalagdc: 0x711 fb 0 type 10 -> Apple's (%ux%u)", w, *reinterpret_cast<uint32_t *>(req + 0xc + 0x24));
++			return r;
++		}
++		gAgdcBack++;
++		LOG("dalagdc: 0x711 fb 0 type 10: Apple's %x, width %u: gopfb's", r, w);
++	}
+ 	// 0124: fb1 (HDMI, rmb-hdmi=X) too. Without it IOPresentment has no device for the second display:
+ 	// CoreDisplay::LoadCapabilities "capabilities with no devices", DisplayPipe::Commit "No plane indices",
+ 	// and WindowServer composites the display but never sends a transaction for it (0121-0123).
+@@ -9239,6 +9298,23 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ 		if (gV2Err)
+ 			LOG("gopfb: timing for AGDC 0x921 refused (check %d): Apple's getLinkConfig answers", gV2Err);
+ 	}
++	if (gDalAgdc && cfg && size == 0xb0 && *reinterpret_cast<uint32_t *>(cfg) == 0) {  // 0164
++		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcLinkCfg)(agdc, cfg, size);
++		uint32_t w = *reinterpret_cast<uint32_t *>(cfg + 4 + 0x40);
++		if (r == kIOReturnSuccess && w == gMode.w && *reinterpret_cast<uint32_t *>(cfg) == 0) {
++			if (gScOn && gScTgt) {  // as gopfb's (0148)
++				*reinterpret_cast<uint32_t *>(cfg + 4 + 0x18) = scW();
++				*reinterpret_cast<uint32_t *>(cfg + 4 + 0x1c) = scH();
++			}
++			agdcGuardArm();
++			if (gAgdcApple++ < 8)
++				LOG("dalagdc: 0x921 fb 0 -> Apple's (%ux%u, flags %x, stream %x)%s", w, *reinterpret_cast<uint32_t *>(cfg + 4 + 0x50),
++				    *reinterpret_cast<uint32_t *>(cfg + 8), *reinterpret_cast<uint32_t *>(cfg + 0xa4), gScOn && gScTgt ? ", scaled size put in" : "");
++			return r;
++		}
++		gAgdcBack++;
++		LOG("dalagdc: 0x921 fb 0: Apple's %x, width %u: gopfb's", r, w);
++	}
+ 	if (cfg && size == 0xb0 && *reinterpret_cast<uint32_t *>(cfg) == 1 && gFb1Online && gFb1V2Ok) {  // 0124: fb1 (HDMI)
+ 		static uint32_t fb1Calls;
+ 		memset(cfg, 0, 0xb0);
+@@ -11927,6 +12003,11 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 			gfbOrgAgdcLinkCfg};
+ 		if (patcher.routeMultiple(index, &linkReq, 1, address, size))
+ 			LOG("gopfb: AGDC getLinkConfig routed (fb 0 timing answered from OTG0, 0039)");
++		if (checkKernelArgument("-rmbdalagdc") && checkKernelArgument("-rmbdalfb")) {  // 0164
++			gDalAgdc = !agdcTry(0);
++			LOG("dalagdc: -rmbdalagdc: %s", gDalAgdc ? "fb 0's 0x711 scaler and 0x921 go to Apple's AGDC services"
++			                                         : "the last boot never reached 60 transactions (rmb-agdc-try was set): gopfb answers this time");
++		}
+ 		else
+ 			LOG("gopfb: failed to route getLinkConfig (err %d)", patcher.getError());
+ 		patcher.clearError();
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,145 @@
+From 46c35a279bd7e29f08de6f95f0e37751351a2514 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 00:08:59 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=G, AGDC answers compared
+
+For every type IOPresentment asks with AGDC 0x711 and for 0x921, Apple's
+AmdAgdcServices and gopfb's answers are made on two buffers in the dry
+window and compared word by word: since -rmbdalfb fb 0's path is online
+with the DAL's timing, the reason for gopfb's answers (0038, 0039) may be
+gone. Nothing changes for macOS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 87 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 86 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 1aa1767..f71c0b1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2930,6 +2930,7 @@ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
+ void dalCursorProbe();  // 0158
+ void dalAperProbe();  // 0161
++void dalAgdcProbe();  // 0163
+ void dalCursorTest();  // 0159
+ bool dalCursorBusy();  // 0160
+ void dalCursorOff();
+@@ -2979,7 +2980,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161), G = AGDC answers compared, read only (0163)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2999,6 +3000,10 @@ void watch(void *, wait_result_t) {
+ 			dalCursorProbe();
+ 			continue;
+ 		}
++		if (v == 'G') {  // 0163: read only
++			dalAgdcProbe();
++			continue;
++		}
+ 		if (v == 'W') {  // 0161: read only
+ 			dalAperProbe();
+ 			continue;
+@@ -9271,6 +9276,85 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ 	return kIOReturnSuccess;
+ }
+ 
++// Patch 0163 (rmb-dal=G): gopfb off, step 5: AGDC, read only. gopfb answers AGDC 0x711 (getFbExtendedCapability) for fb 0's
++// scaler (0038: Apple's refused with the path not programmed, +0x719 0) and 0x921 (getLinkConfig, 0039: Apple's path had no
++// timing). Since -rmbdalfb the path is online with the DAL's timing, and since -rmbdalcur Apple's cursor is initialized. For
++// every type IOPresentment asks (1 .. 8000) Apple's and gopfb's answers are made on two buffers in the dry window and compared
++// word by word; the same for 0x921. Nothing is answered to macOS differently.
++void agdcProbe() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	uint64_t ctrl = rmbCtrl4a(), agdc = q(ctrl, 0x7940), f = q(ctrl, 0xc0), path = q(f, 0x81c8);
++	if (!agdc || !gfbOrgAgdcExtCap || !gfbOrgAgdcLinkCfg || !gWinLock) {
++		LOG("dalagdc: refused: AGDC %d, getFbExtendedCapability %d, getLinkConfig %d, lock %d", !!agdc, !!gfbOrgAgdcExtCap, !!gfbOrgAgdcLinkCfg, !!gWinLock);
++		return;
++	}
++	LOG("dalagdc: AGDC services %s; fb0 path online %u, source %ux%u, link (+0x412) %x; gopfb answers %ux%u%s", "there",
++	    path ? *reinterpret_cast<volatile uint8_t *>(path + 0x719) & 1 : 0, path ? *reinterpret_cast<volatile uint32_t *>(path + 0x71c) : 0,
++	    path ? *reinterpret_cast<volatile uint32_t *>(path + 0x720) : 0, path ? *reinterpret_cast<volatile uint8_t *>(path + 0x412) : 0, scW(), scH(),
++	    gScOn && gScTgt ? " (scaled)" : "");
++	constexpr size_t N = 0x196c;
++	auto a = static_cast<uint8_t *>(IOMalloc(N)), o = static_cast<uint8_t *>(IOMalloc(N));
++	if (!a || !o) {
++		LOG("dalagdc: out of memory");
++		if (a)
++			IOFree(a, N);
++		if (o)
++			IOFree(o, N);
++		return;
++	}
++	auto diff = [&](const char *what, size_t len) {
++		uint32_t n = 0;
++		char line[400];
++		size_t k = 0;
++		line[0] = 0;
++		for (size_t i = 0; i + 4 <= len; i += 4) {
++			uint32_t x = *reinterpret_cast<uint32_t *>(a + i), y = *reinterpret_cast<uint32_t *>(o + i);
++			if (x == y)
++				continue;
++			if (n++ < 16 && k + 40 < sizeof(line))
++				k += static_cast<size_t>(snprintf(line + k, sizeof(line) - k, " +%zx %x/%x", i, x, y));
++		}
++		LOG("dalagdc: %s: %u words differ (Apple/gopfb)%s", what, n, line);
++	};
++	const uint32_t types[] = {1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x8000};
++	for (uint32_t t : types) {
++		IOReturn ra = 0xdead, ro = 0xdead;
++		WinCount c {};
++		bzero(a, N), bzero(o, N);
++		*reinterpret_cast<uint32_t *>(a + 4) = t, *reinterpret_cast<uint32_t *>(o + 4) = t;
++		bool ran = inWindow([&] {
++			ra = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(reinterpret_cast<void *>(agdc), a, N);
++			ro = agdcExtCap(reinterpret_cast<void *>(agdc), o, N);
++		}, c);
++		char what[80];
++		snprintf(what, sizeof(what), "0x711 fb 0 type %x: Apple's %x (%u entries), gopfb's %x (%u entries), %u writes%s", t, ra, *reinterpret_cast<uint32_t *>(a + 8),
++		         ro, *reinterpret_cast<uint32_t *>(o + 8), c.writes, ran ? "" : " NOT RUN");
++		diff(what, 0x338);
++		if (ra == kIOReturnSuccess)
++			LOG("dalagdc:   type %x Apple's entry: %x %x %x %x %x %x %x %x %x %x %x %x %x %x", t, *reinterpret_cast<uint32_t *>(a + 0xc), *reinterpret_cast<uint32_t *>(a + 0x10),
++			    *reinterpret_cast<uint32_t *>(a + 0x14), *reinterpret_cast<uint32_t *>(a + 0x18), *reinterpret_cast<uint32_t *>(a + 0x1c), *reinterpret_cast<uint32_t *>(a + 0x20),
++			    *reinterpret_cast<uint32_t *>(a + 0x24), *reinterpret_cast<uint32_t *>(a + 0x28), *reinterpret_cast<uint32_t *>(a + 0x2c), *reinterpret_cast<uint32_t *>(a + 0x30),
++			    *reinterpret_cast<uint32_t *>(a + 0x34), *reinterpret_cast<uint32_t *>(a + 0x38), *reinterpret_cast<uint32_t *>(a + 0x3c), *reinterpret_cast<uint32_t *>(a + 0x40));
++	}
++	{
++		IOReturn ra = 0xdead, ro = 0xdead;
++		WinCount c {};
++		bzero(a, 0xb0), bzero(o, 0xb0);
++		bool ran = inWindow([&] {
++			ra = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcLinkCfg)(reinterpret_cast<void *>(agdc), a, 0xb0);
++			ro = agdcLinkCfg(reinterpret_cast<void *>(agdc), o, 0xb0);
++		}, c);
++		char what[120];
++		snprintf(what, sizeof(what), "0x921 fb 0: Apple's %x (%ux%u), gopfb's %x (%ux%u), %u writes%s", ra, *reinterpret_cast<uint32_t *>(a + 4 + 0x40),
++		         *reinterpret_cast<uint32_t *>(a + 4 + 0x50), ro, *reinterpret_cast<uint32_t *>(o + 4 + 0x40), *reinterpret_cast<uint32_t *>(o + 4 + 0x50), c.writes,
++		         ran ? "" : " NOT RUN");
++		diff(what, 0xb0);
++	}
++	IOFree(a, N);
++	IOFree(o, N);
++	LOG("dalagdc: done");
++	daldry::dsync(2000);
++}
+ 
+ // Patch 0141 (rmb-dal=A on the kept state): gopfb off, step 3 checks. What Apple's framebuffer answers for fb 0's
+ // EDID and detailed timings before user space is let at them (-rmbdalfbe): hasDDCConnect, getDDCBlock (blocks 1 and 2,
+@@ -11521,6 +11605,7 @@ void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+ void dalCursorProbe() { gopfb::cursorProbe(); }  // 0158
+ void dalAperProbe() { gopfb::apertureProbe(); }  // 0161
++void dalAgdcProbe() { gopfb::agdcProbe(); }  // 0163
+ void dalCursorTest() {  // 0159; 0160: for good with the boot-arg, on its own thread
+ 	if (checkKernelArgument("-rmbdalcur"))
+ 		gopfb::curStart(false);
+-- 
+2.50.1 (Apple Git-155)
+

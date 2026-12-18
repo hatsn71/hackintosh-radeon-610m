@@ -46,6 +46,12 @@
 #                                   taken, instead of the kext's timer thread (gopfb off, step 5)
 #   dalcur     -rmbdalcur     0160  with dalfb: the hardware cursor through Apple's framebuffer and DAL (unscaled, no HDMI mirror;
 #                                   otherwise the kext's own cursor, as off) (gopfb off, step 5)
+#   dalapt     -rmbdalapt     0162  with dalfb: fb 0's aperture (IOFramebuffer's drawing memory) is Apple's, macOS' screen at
+#                                   +16 MB instead of the GOP picture at VRAM +0 (gopfb off, step 5)
+#   dalagdc    -rmbdalagdc    0164  with dalfb: AGDC 0x711 (fb 0's scaler) and 0x921 (fb 0's link configuration) answered by
+#                                   Apple's AGDC services again (gopfb's when scaled; NVRAM guard) (gopfb off, step 5)
+#   dalen      -rmbdalen      0167  with dalfb: the rest of Apple's enableController that is safe: fb 0's AGDC pointer, its
+#                                   flags, reportCapabilities' properties (gopfb's IOFBScalerInfo kept) (gopfb off, last step)
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -78,6 +84,9 @@ feature_arg() {
     dalpres) echo "-rmbdalpres 156" ;;
     daltxni) echo "-rmbdaltxni 157" ;;
     dalcur) echo "-rmbdalcur 160" ;;
+    dalapt) echo "-rmbdalapt 162" ;;
+    dalagdc) echo "-rmbdalagdc 164" ;;
+    dalen) echo "-rmbdalen 167" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -90,13 +99,13 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,57p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,51p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,57p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
@@ -138,7 +147,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur agdctrace; do
+for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur dalapt dalagdc dalen agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done

@@ -187,7 +187,33 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
      at most one frame after the transaction; smooth movement (sleep/wake, HDMI not tested). Cursor: 0158
      (`rmb-dal=K`) read Apple's `AmdCursor` (never initialized here: `setupCursors` is in the controller's `powerUp`) and its
      buffers (Apple's reserved VRAM from +0), and ran the DAL's cursor calls dry; 0159 (`rmb-dal=X`) ran it live for 60 s:
-     right on the panel; 0160 (`-rmbdalcur`) for good, unscaled and without the HDMI mirror: works from the login window. Next: the aperture.
+     right on the panel; 0160 (`-rmbdalcur`) for good, unscaled and without the HDMI mirror: works from the login window. Aperture:
+     0161 (`rmb-dal=W`) found Apple's path without framebuffer memory (+0x740 / +0x748 0, no AGDC configuration sets);
+     0162 (`-rmbdalapt`) gives it macOS' screen at `ATY,fb_offset` (+16 MB) and answers the aperture as Apple's does: works.
+     Brightness: Apple's framebuffer has no `'bklt'` / `'brgt'` (the DAL's backlight code is only for its own panel power
+     sequence), so gopfb's PWRSEQ0 PWM stays. AGDC: 0163 (`rmb-dal=G`) found Apple's 0x711 the same as gopfb's and
+     0x921 the same picture with a link and a stream; 0164 (`-rmbdalagdc`) gives fb 0's 0x711 scaler and 0x921 back to
+     Apple's (gopfb's scaler when scaled): works. Next: Apple's `enableController`, read in 2026-12-19:
+     `AmdRadeonFramebuffer::enableController` (`0xbf68d94`), in order: fb lock (vt 0x278); controller `isHwValid` and
+     **`powerUp` (controller vt 0x858: the whole power-up, `createAgdc`, `setupCursors`, the DAL's `powerUp`, which in
+     the 0095 dry run restarted the DMCUB, sent `ENABLE_DISP_POWER_GATING` and tore pipe 0 down)**; fb `+0x8a38` =
+     `getAgdc`; `+0x81d0` / `+0x81c8` = connected / active path; `+0x89a4` bits from `getFeatures` (vt 0x920); the
+     presenter: `createWithInfo` (fb, controller, active path, work loop vt 0x688, the `'txni'` event from the interrupt
+     manager +0x8a58 vt 0x150, gamma +0x8a08) -> `+0x8a28`; `initializeBootDisplay` (ends in Apple's `setDisplayMode`);
+     `initializeFixedDisplayBinding`; `initializeHdcpUpstream` (an event source on the work loop);
+     `reportCapabilities` (+ `_LinkInfo`, `_I2cInfo`: properties such as `IOFBScalerInfo`);
+     `registerPowerManagementCapabilities` (power states with IOPM: cannot be undone); AGDC `waitForAGDCReady`,
+     `notifyFramebufferReady(fb)`; unlock; `+0x89a4 |= 4`. So it cannot run as it is: the controller's `powerUp` is
+     what this driver replaces piece by piece (the DAL run of -rmbdalfb, `createAgdc`, `initializeCursor`). What is
+     done already: the paths, the boot display without `setDisplayMode` (0134/0136), a presenter (but a separate
+     object, not in `+0x8a28`), the scaler properties (0148), the cursor, AGDC answers. Left: `+0x8a38` for good,
+     `+0x89a4` from `getFeatures`, Apple's presenter in `+0x8a28` with the `'txni'` event, fixed display binding,
+     HDCP upstream, `reportCapabilities`, power management, `notifyFramebufferReady`; then Apple's
+     `enableController` itself with the controller's `powerUp` answered by the kext.
+     0166 (`rmb-dal=E`) read the rest: the fixed display binding binds nothing on Apple's side either, `reportCapabilities`
+     writes no register; 0167 (`-rmbdalen`) sets `+0x8a38`, `+0x89a4 |= 0x200 | 4` and runs `reportCapabilities`
+     (gopfb's `IOFBScalerInfo` kept): works. Left: variable refresh (0x80), the presenter in `+0x8a28`, power
+     management (cannot be undone), HDCP upstream, `notifyFramebufferReady`.
      Night Shift needs linearization, matrix and gamma together. `rmb-dal=I` refuses
      while `-rmbdalvbl` is on (0153): it would unregister the live interrupts. Do not route a function with a RIP-relative instruction in its first bytes when its original is needed.
 

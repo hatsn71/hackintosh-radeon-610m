@@ -1,0 +1,84 @@
+From c014558b5c64045db415df1eebb49e625b85a393 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 00:31:53 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalen, the safe rest of Apple's
+ enableController
+
+fb 0 gets what Apple's enableController sets after the parts the kext
+replaces, as far as 0166 showed it safe: +0x8a38 = getAgdc, +0x89a4 bits
+0x200 and 4, and reportCapabilities' properties (connector-type,
+av-signal-type, audio-codec-info, port-number, IOFBProbeOptions,
+display-type, IOFBI2CInterfaceInfo), gopfb's IOFBScalerInfo kept.
+Variable refresh, the presenter in +0x8a28, power management and HDCP
+are left out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 37 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 634f899..2e0705e 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4807,7 +4807,6 @@ mach_vm_address_t gfbPresCreate, gfbPresHandle;    // 0153
+ mach_vm_address_t gfbSelName;                      // 0158: AmdDeviceMemoryManager::stringifySelector (static)
+ void curDeferred(void *owner, void *src, int count);  // 0159: AmdCursor::deferredCursorUpdate
+ mach_vm_address_t gfbOrgVramRange;  // 0161: Apple's getVRAMRange (not routed)
+-mach_vm_address_t gfbReportCaps;    // 0166: AmdRadeonFramebuffer::reportCapabilities (not routed)
+ void recSummary(const char *what, uint32_t w0, uint32_t w1, uint32_t maxLines);
+ bool gCurDeferRouted;
+ // Patch 0151: Apple's vblank and vupdate handlers, counted with the time between two and OTG0's scan line. A source that
+@@ -5774,6 +5773,40 @@ void publishFbProps(void *fb) {
+ 	    size, line, NdrvReserve, off >= NdrvReserve && off + size <= NdrvReserve + 0xa000000 ? "yes" : "NO");
+ }
+ 
++// Patch 0167 (-rmbdalen, with -rmbdalfb): gopfb off, the last step, first part: what Apple's enableController does after its
++// controller powerUp and the boot display, as far as 0166 showed it safe: fb +0x8a38 = getAgdc (0143 set it only around
++// validateDetailedTiming), +0x89a4 |= 0x200 (getFeatures 0x10) and 4 (enabled; doSleep / doWake test it), and
++// reportCapabilities (no register write in 0166: connector-type, av-signal-type, audio-codec-info, port-number,
++// IOFBProbeOptions, display-type, IOFBI2CInterfaceInfo), with gopfb's IOFBScalerInfo kept. Not set: bit 0x80 (variable
++// refresh, from getFeatures 0x14: the panel's is not known), the presenter in +0x8a28, power management, HDCP.
++mach_vm_address_t gfbReportCaps;  // 0166: AmdRadeonFramebuffer::reportCapabilities (not routed)
++void dalEnableRest(void *fb) {
++	static bool done;
++	if (done || !checkKernelArgument("-rmbdalen") || !gAppleFb0Fwd() || !gfbReportCaps)
++		return;
++	done = true;
++	auto f = reinterpret_cast<uint64_t>(fb);
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	uint64_t ctrl = q(f, 0x8a40);
++	uint64_t agdc = ctrl ? reinterpret_cast<uint64_t (*)(uint64_t)>(q(q(ctrl, 0), 0x958))(ctrl) : 0;
++	if (agdc && !q(f, 0x8a38))
++		*reinterpret_cast<volatile uint64_t *>(f + 0x8a38) = agdc;
++	auto fl = reinterpret_cast<volatile uint16_t *>(f + 0x89a4);
++	uint16_t was = *fl;
++	*fl = static_cast<uint16_t>(was | 0x200 | 4);
++	auto svc = reinterpret_cast<IOService *>(fb);
++	OSObject *scaler = svc->copyProperty("IOFBScalerInfo");
++	bool hadScaler = scaler != nullptr;
++	uint32_t rr = reinterpret_cast<uint32_t (*)(void *)>(gfbReportCaps)(fb);
++	if (scaler) {
++		svc->setProperty("IOFBScalerInfo", scaler);
++		scaler->release();
++	} else {
++		svc->removeProperty("IOFBScalerInfo");
++	}
++	LOG("dalen: -rmbdalen: fb0 +0x8a38 %s, +0x89a4 %x -> %x, reportCapabilities = %x (connector-type %s), IOFBScalerInfo %s", q(f, 0x8a38) == agdc && agdc ? "= getAgdc" : "NOT set",
++	    was, *fl, rr, svc->getProperty("connector-type") ? "published" : "missing", hadScaler ? "gopfb's kept" : "none, as before");
++}
+ IOReturn enable(void *fb) {
+ 	static bool sampled;
+ 	if (gOn && gRouted && !gMode.ok && !sampled) {
+@@ -5786,6 +5819,8 @@ IOReturn enable(void *fb) {
+ 		publishFbProps(fb);  // before IOFramebuffer::open delivers the mode change (after enableController)
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+ 		publishScalerInfo(fb);  // 0148: nothing without -rmbdalscale
++	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
++		dalEnableRest(fb);  // 0167: nothing without -rmbdalen
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+ 		vblLive(fb), presBoot(), curBoot();  // 0160: -rmbdalcur. 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '. 0156: -rmbdalpres
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+-- 
+2.50.1 (Apple Git-155)
+
