@@ -1,0 +1,52 @@
+From 301f845ba696af4db6d22369e8f875ef5c369520 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 15:40:10 +0700
+Subject: [PATCH] RembrandtGfx: the dry window tests daldry::gOn, not gopfb's
+ own switch
+
+inWindow (0141) tested and set a plain gOn. Inside namespace gopfb that is
+gopfb::gOn, on whenever -rmbgopfb is, so the window always looked busy and
+Apple's validateDetailedTiming / setDetailedTimings never ran. The flag is
+named in full now. Run with rmb-dal=A: Apple's validateDetailedTiming runs
+and panics on fb +0x8a38 (AGDC), fixed in the next patch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index ff861a4..ffb226a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4611,22 +4611,23 @@ struct WinCount {
+ 	uint32_t writes, iri, cmds, tables, aux;
+ };
+ // fn runs in the DAL's dry window on this thread (only this thread is in it); false if the window is not
+-// available (no shadow table) or busy.
++// available (no shadow table) or busy. Patch 0142: the window's flag is daldry::gOn, named in full: here a plain
++// gOn is gopfb's own switch (on whenever -rmbgopfb is), so in 0141 the window was always "busy" and fn never ran.
+ template <typename F>
+ bool inWindow(F fn, WinCount &c) {
+ 	using namespace daldry;
+ 	if (!gWinLock || !gSh)
+ 		return false;
+ 	IOLockLock(gWinLock);
+-	if (gOn) {
++	if (daldry::gOn) {
+ 		IOLockUnlock(gWinLock);
+ 		return false;
+ 	}
+ 	uint32_t w = gWrites, i = gIri, d = gCmds, t = gTables, a = gAux;
+ 	gThr = current_thread();
+-	gOn = true;
++	daldry::gOn = true;
+ 	fn();
+-	gOn = false;
++	daldry::gOn = false;
+ 	c = {gWrites - w, gIri - i, gCmds - d, gTables - t, gAux - a};
+ 	IOLockUnlock(gWinLock);
+ 	return true;
+-- 
+2.50.1 (Apple Git-155)
+

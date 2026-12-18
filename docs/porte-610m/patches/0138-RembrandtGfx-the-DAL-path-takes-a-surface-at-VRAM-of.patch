@@ -1,0 +1,41 @@
+From f5e4a656b81b9cd8d91abf6c066c3ce3ee54906f Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:34:44 +0700
+Subject: [PATCH] RembrandtGfx: the DAL path takes a surface at VRAM offset 0
+
+At enableController time (-rmbdalfb) HUBP0 still scans the GOP console out
+of VRAM +0, the FB base itself, and the path's surface was only set for an
+address above the base: the 0137 summary showed the early mode set ran
+without a plane (3 ms, 51 live writes, no updateSurfaceInfo).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 5f6e4b4..b3c9f69 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2564,14 +2564,16 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 		fbBase = asic ? reinterpret_cast<uint64_t (*)(uint64_t)>(q(q(asic, 0), 0x178))(asic) : 0;
+ 		surf = (uint64_t)(mmioRead(Seg2 + 0x60b) & 0xffff) << 32 | mmioRead(Seg2 + 0x60a);
+ 		pitch = (mmioRead(Seg2 + 0x607) & 0x3fff) + 1;
+-		if (fbBase && surf > fbBase) {
++		// 0138: offset 0 is a surface too: at enableController time (-rmbdalfb) HUBP0 still scans the GOP console
++		// out of VRAM +0 (f4_00000000 = the FB base), and 0137 showed the mode set then had no plane (3 ms, 51 writes)
++		if (fbBase && surf >= fbBase) {
+ 			*reinterpret_cast<uint64_t *>(path + 0x740) = surf - fbBase;
+ 			*reinterpret_cast<uint32_t *>(path + 0x750) = pitch * 4;
+ 			*reinterpret_cast<uint16_t *>(path + 0x754) = 32;
+ 		}
+ 		LOG("daldry: surface: HUBP0 shows %llx, pitch %u px; AmdAsicInfo::getFbLocationBase %llx -> path offset %llx%s", surf, pitch,
+ 		    fbBase, *reinterpret_cast<uint64_t *>(path + 0x740),
+-		    fbBase && surf > fbBase ? "" : " (NOT set: the address is not above the FB base)");
++		    fbBase && surf >= fbBase ? "" : " (NOT set: the address is below the FB base)");
+ 	}
+ 	uint32_t ru = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, const void *, const void *)>(gUpdateTiming)(fb0, path, &t, nullptr);
+ 	if (seamless)
+-- 
+2.50.1 (Apple Git-155)
+

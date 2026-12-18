@@ -1,0 +1,146 @@
+From 6dc91cffb3c2b40d375c5398910d7f4d231c881d Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 15:40:11 +0700
+Subject: [PATCH] RembrandtGfx: validateDetailedTiming gets the controller's
+ AGDC
+
+Given a whole IOFBDisplayModeDescription, Apple's validateDetailedTiming
+calls AmdAgdcServices::notifyModeValidation through fb +0x8a38 without a
+NULL check. Only Apple's enableController sets that field (the controller's
+getAgdc, [ctrl+0x7940]) and gopfb replaces it: page fault at 0 in 0142.
+The field is set the same way for the duration of the call and put back;
+the other objects the function dereferences are checked first.
+
+rmb-dal=A logs the AGDC client state and validates each timing twice, alone
+and as a whole description, with a line on disk before each call. Run:
+validation and installation 0, no writes, IRI, DMUB, VBIOS or AUX.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 67 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 59 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index ffb226a..5258683 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5329,9 +5329,38 @@ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInf
+ 	t->flags = 0;
+ 	return kIOReturnSuccess;
+ }
+-IOReturn appleValidate(void *fb, void *desc, UInt64 size, WinCount &c, bool &ran) {
++// Patch 0143: Apple's validateDetailedTiming calls AmdAgdcServices::notifyModeValidation through fb +0x8a38 without a
++// NULL check when it gets a whole IOFBDisplayModeDescription. Only Apple's enableController sets that field (the
++// controller's getAgdc(), [ctrl+0x7940]), and gopfb replaces it: 0142 panicked there (page fault at 0). The field
++// is set the same way for the duration of the call, under gWinLock, and put back after. Every other object the
++// function dereferences is checked first; `missing` (when given) says which one stopped the call, 0 = none.
++IOReturn appleValidate(void *fb, void *desc, UInt64 size, WinCount &c, bool &ran, uint32_t *missing = nullptr) {
++	auto f = reinterpret_cast<uint64_t>(fb);
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	uint64_t ctrl = q(f, 0x8a40), agdc = q(ctrl, 0x7940);
++	ran = false;
++	uint32_t miss = 0;
++	const uint32_t need[] = {0x81c8, 0x8a18, 0x8a30, 0x8a40, 0x8a50};  // active path, validated timings, logger, controller, DAL helper
++	for (uint32_t o : need)
++		if (!miss && !q(f, o))
++			miss = o;
++	if (!miss && !q(ctrl, 0x7900))  // AsicInfo
++		miss = 0x7900;
++	if (!miss && size == sizeof(IOFBDisplayModeDescription) && (!agdc || !q(agdc, 0x120)))  // AGDC, its logger
++		miss = 0x7940;
++	if (missing)
++		*missing = miss;
++	if (miss)
++		return kIOReturnNoResources;
+ 	IOReturn r = kIOReturnNotReady;
+-	ran = inWindow([&] { r = reinterpret_cast<IOReturn (*)(void *, void *, UInt64)>(gfbOrgVal)(fb, desc, size); }, c);
++	ran = inWindow([&] {
++		auto field = reinterpret_cast<volatile uint64_t *>(f + 0x8a38);
++		uint64_t was = *field;
++		if (!was)
++			*field = agdc;
++		r = reinterpret_cast<IOReturn (*)(void *, void *, UInt64)>(gfbOrgVal)(fb, desc, size);
++		*field = was;
++	}, c);
+ 	return r;
+ }
+ IOReturn appleSetTimings(void *fb, OSArray *a, WinCount &c, bool &ran) {
+@@ -5354,7 +5383,7 @@ IOReturn validateDetailedTiming(void *fb, void *desc, UInt64 size) {
+ 	bool same = v && keptTiming(fb) && sameTiming(*v, gKeptT), ran = false;
+ 	WinCount c {};
+ 	IOReturn r = same ? appleValidate(fb, desc, size, c, ran) : kIOReturnUnsupportedMode;
+-	if (same && !ran)
++	if (same && !ran && r == kIOReturnSuccess)
+ 		r = kIOReturnNotReady;
+ 	static uint32_t n;
+ 	if (n++ < 40)
+@@ -5362,7 +5391,7 @@ IOReturn validateDetailedTiming(void *fb, void *desc, UInt64 size) {
+ 		    "%u DMUB, %u VBIOS, %u AUX)",
+ 		    size, v ? v->__reservedA[0] : 0, v ? v->horizontalActive : 0, v ? v->verticalActive : 0, v ? v->pixelClock : 0,
+ 		    v ? v->horizontalScaled : 0, v ? v->verticalScaled : 0, v ? v->scalerFlags : 0,
+-		    !same ? "refused, not the kept timing" : ran ? "Apple's" : "window busy", r, c.writes, c.iri, c.cmds, c.tables, c.aux);
++		    !same ? "refused, not the kept timing" : ran ? "Apple's" : "not run (window busy or an object missing)", r, c.writes, c.iri, c.cmds, c.tables, c.aux);
+ 	return r;
+ }
+ IOReturn setDetailedTimings(void *fb, OSArray *a) {
+@@ -8228,14 +8257,33 @@ void step3Probe(uint64_t fb0p, uint64_t act) {
+ 	t[1].horizontalActive = 1280, t[1].horizontalBlanking = 370, t[1].horizontalSyncOffset = 110, t[1].horizontalSyncPulseWidth = 40;
+ 	t[1].verticalActive = 720, t[1].verticalBlanking = 30, t[1].verticalSyncOffset = 5, t[1].verticalSyncPulseWidth = 5;
+ 	t[1].horizontalSyncConfig = t[1].verticalSyncConfig = kIOSyncPositivePolarity;
+-	for (int i = 0; i < 2; i++) {
++	{
++		// 0143: the AGDC object validateDetailedTiming asks (fb +0x8a38). With no client callback it answers
++		// e00002c9 for a whole description, whatever the DAL thinks of the timing.
++		auto p64 = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++		uint64_t agdc = p64(p64(fb0p, 0x8a40), 0x7940);
++		LOG("dalfb: step 3: fb0 +0x8a38 (AGDC) %s; the controller's AGDC %s, client flag %u, callback %s", p64(fb0p, 0x8a38) ? "set" : "NULL",
++		    agdc ? "set" : "NULL", agdc ? *reinterpret_cast<volatile uint8_t *>(agdc + 0x129) : 0u, p64(agdc, 0x234) ? "set" : "NULL");
++	}
++	// 0143: each timing twice: alone (0xa0 bytes: Apple skips AGDC and stores nothing), then as a whole description
++	// (0xcc bytes, as user space sends it). One line reaches the disk before each call: the last one names a panic.
++	for (int k2 = 0; k2 < 4; k2++) {
++		int i = k2 / 2;
++		bool bare = !(k2 & 1);
++		LOG("dalfb: step 3: calling Apple's validateDetailedTiming(%x, %s); if the log stops here, it panicked or hung", t[i].__reservedA[0],
++		    bare ? "timing alone, no AGDC" : "whole description, AGDC asked");
++		daldry::dsync(2000);
+ 		IOFBDisplayModeDescription d {}, d0 {};
+ 		d.timingInfo.flags = kIODetailedTimingValid;
+ 		d.timingInfo.detailedInfo.v2 = t[i];
+ 		d0 = d;
+ 		WinCount c {};
+ 		bool ran = false;
+-		IOReturn r = appleValidate(fb0, &d, sizeof(d), c, ran);
++		uint32_t miss = 0;
++		IOReturn r = bare ? appleValidate(fb0, &d.timingInfo.detailedInfo.v2, sizeof(d.timingInfo.detailedInfo.v2), c, ran, &miss)
++		                  : appleValidate(fb0, &d, sizeof(d), c, ran, &miss);
++		if (miss)
++			LOG("dalfb: step 3: validateDetailedTiming not called: object +%x is NULL", miss);
+ 		unsigned changed = 0, first = 0xffff;
+ 		for (unsigned b = 0; b < sizeof(d); b++)
+ 			if (reinterpret_cast<uint8_t *>(&d)[b] != reinterpret_cast<uint8_t *>(&d0)[b]) {
+@@ -8244,9 +8292,10 @@ void step3Probe(uint64_t fb0p, uint64_t act) {
+ 					first = b;
+ 			}
+ 		const auto &o = d.timingInfo.detailedInfo.v2;
+-		LOG("dalfb: step 3: validateDetailedTiming(%x, %ux%u clock %llu) %s %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX; "
++		LOG("dalfb: step 3: validateDetailedTiming(%x, %s, %ux%u clock %llu) %s %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX; "
+ 		    "%u bytes changed (first at +%x): info %ux%u flags %x, timing id %u flags %x, clock %llu min %llu max %llu",
+-		    t[i].__reservedA[0], t[i].horizontalActive, t[i].verticalActive, t[i].pixelClock, ran ? "=" : "NOT RUN (window busy)", r, c.writes,
++		    t[i].__reservedA[0], bare ? "alone" : "description", t[i].horizontalActive, t[i].verticalActive, t[i].pixelClock,
++		    ran ? "=" : miss ? "NOT RUN (object missing)" : "NOT RUN (window busy)", r, c.writes,
+ 		    c.iri, c.cmds, c.tables, c.aux, changed, first, d.info.nominalWidth, d.info.nominalHeight, d.info.flags, d.timingInfo.appleTimingID,
+ 		    d.timingInfo.flags, o.pixelClock, o.minPixelClock, o.maxPixelClock);
+ 		daldry::dsync(500);
+@@ -8263,6 +8312,8 @@ void step3Probe(uint64_t fb0p, uint64_t act) {
+ 	}
+ 	WinCount c {};
+ 	bool ran = false;
++	LOG("dalfb: step 3: calling Apple's setDetailedTimings(2); if the log stops here, it panicked or hung");
++	daldry::dsync(2000);
+ 	IOReturn rs = appleSetTimings(fb0, arr, c, ran);
+ 	LOG("dalfb: step 3: setDetailedTimings(2) %s %x; window: %u writes, %u IRI, %u DMUB, %u VBIOS, %u AUX", ran ? "=" : "NOT RUN (window busy)", rs,
+ 	    c.writes, c.iri, c.cmds, c.tables, c.aux);
+-- 
+2.50.1 (Apple Git-155)
+

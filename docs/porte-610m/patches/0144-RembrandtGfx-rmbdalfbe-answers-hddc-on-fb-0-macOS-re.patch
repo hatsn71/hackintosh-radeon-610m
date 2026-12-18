@@ -1,0 +1,38 @@
+From be4f6fc789326f267fa5fd3eec8695aa2d7d53bf Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 15:40:11 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalfbe answers 'hddc' on fb 0, macOS reads
+ the EDID
+
+IODisplay::readFramebufferEDID asks getAttributeForConnection('hddc') first
+and reads no EDID unless it succeeds; gopfb refused it, so with -rmbdalfbe
+hasDDCConnect and getDDCBlock were never asked. fb 0 answers success when
+Apple's hasDDCConnect does, as Apple's framebuffer answers it. Boot: macOS
+publishes the panel's EDID, 1080p at 60 Hz as before. User space sent no
+detailed timings (the EDID's only one is the boot mode).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 5258683..7a1d19b 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5482,6 +5482,12 @@ IOReturn getAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ 				return kIOReturnUnsupported;
+ 			bkltGet(value);
+ 			return kIOReturnSuccess;
++		case kConnectionSupportsHLDDCSense:
++			// Patch 0144: IODisplay::readFramebufferEDID asks 'hddc' first and reads no EDID unless it succeeds, so with
++			// 0141-0143 -rmbdalfbe was on and hasDDCConnect / getDDCBlock / the detailed timings were never asked.
++			if (dalE(fb) && conn == 0 && reinterpret_cast<bool (*)(void *, IOIndex)>(gfbOrgHasDdc)(fb, 0))
++				return kIOReturnSuccess;
++			return kIOReturnUnsupported;
+ 		default:
+ 			return kIOReturnUnsupported;  // 'lddc', 'hddc', 'parm', ...: no DDC, no parameters
+ 	}
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,143 @@
+From db33f149073ae9c62194e928b9e4f1bf82e8ccb8 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:44:38 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalfbq, fb 0's mode questions answered by
+ Apple's framebuffer
+
+gopfb off, step 2. With -rmbdalfb's kept boot-display state, fb 0's mode
+list, current and startup mode, mode information, pixel information and
+detailed timing come from Apple's own AmdRadeonFramebuffer (mode 0x2000).
+Translated where 0139 showed Apple's answers do not fit the surface gopfb's
+flips scan out: Apple's depth 0 is 16 bpp and depth 1 the 32 bpp 8 bpc
+surface, so IOFramebuffer sees one depth, 0, served by Apple's depth 1;
+Apple's mode flags are 0 and its connectFlags sets none, so Valid, Safe,
+Default and Native are added. setDisplayMode accepts the kept mode only.
+Aperture, flips, cursor, interrupts, DDC and AGDC stay gopfb's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 46 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 013ded1..25734c9 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4582,6 +4582,17 @@ bool gOn, gRouted;
+ bool gBl;
+ constexpr IODisplayModeID ModeLit = 100, ModeOffline = 200;  // 100 = IOBootNDRV's kIOBootNDRVDisplayMode
+ constexpr IODisplayModeID ModeHdmi = 300;  // 0119: fb1's one mode, the HDMI monitor's preferred timing
++// Patch 0140 (-rmbdalfbq, with -rmbdalfb): gopfb off, step 2. fb 0's mode questions are answered by Apple's own
++// AmdRadeonFramebuffer on the boot-display state -rmbdalfb kept: mode 0x2000 (Apple's offline mode is 0x3000),
++// its information, pixel information and detailed timing. Translated where 0139 showed Apple's answers do not
++// fit what gopfb's flips scan out: Apple's depth 0 is 16 bpp (5 bits a component) and depth 1 the 32 bpp
++// 8 bpc surface, so IOFramebuffer sees one depth, 0, served by Apple's depth 1; Apple's mode flags are 0 and
++// its connectFlags sets none, so Valid | Safe | Default | Native are added as gopfb gives them. The aperture,
++// flips, cursor, interrupts, DDC and AGDC stay gopfb's. Without the boot-arg, or when the state was not kept,
++// gopfb answers as before.
++constexpr IODisplayModeID ModeApple = 0x2000;
++int gDalQ = -1;  // plain int, set on first use (no guarded static in the kext)
++bool dalQ(void *fb);
+ 
+ // Framebuffer index from its location ("0".."2"), cached: 'amtr' arrives on the accelerator's
+ // thread with its locks held, where a registry lookup (getLocation) is better avoided.
+@@ -5079,6 +5090,11 @@ IOReturn enable(void *fb) {
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+ }
+ 
++bool dalQ(void *fb) {
++	if (gDalQ < 0)
++		gDalQ = checkKernelArgument("-rmbdalfbq") && checkKernelArgument("-rmbdalfb");
++	return gDalQ && fbIndex(fb) == 0 && gAppleFb0Fwd() && gfbOrgInfo && gfbOrgPix && gfbOrgCur && gfbOrgTim;
++}
+ IOItemCount getDisplayModeCount(void *fb) {
+ 	first(0, "getDisplayModeCount", fb);
+ 	return 1;
+@@ -5087,13 +5103,20 @@ IOReturn getDisplayModes(void *fb, IODisplayModeID *ids) {
+ 	first(1, "getDisplayModes", fb);
+ 	if (!ids)
+ 		return kIOReturnBadArgument;
+-	*ids = fbIndex(fb) == 0 ? ModeLit : fb1(fb) ? ModeHdmi : ModeOffline;
++	*ids = dalQ(fb) ? ModeApple : fbIndex(fb) == 0 ? ModeLit : fb1(fb) ? ModeHdmi : ModeOffline;  // 0140
+ 	return kIOReturnSuccess;
+ }
+ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info) {
+ 	first(2, "getInformationForDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	if (!info)
+ 		return kIOReturnBadArgument;
++	if (dalQ(fb) && mode == ModeApple) {  // 0140
++		auto r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IODisplayModeInformation *)>(gfbOrgInfo)(fb, mode, info);
++		info->maxDepthIndex = 0;
++		if (!info->flags)
++			info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
++		return r;
++	}
+ 	bzero(info, sizeof(*info));
+ 	if (mode == ModeOffline)
+ 		return kIOReturnSuccess;  // 0x0, flags 0
+@@ -5125,6 +5148,11 @@ const char *getPixelFormats(void *fb) {
+ }
+ IOReturn getPixelInformation(void *fb, IODisplayModeID mode, IOIndex depth, IOPixelAperture ap, IOPixelInformation *pi) {
+ 	first(5, "getPixelInformation", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
++	if (dalQ(fb) && mode == ModeApple) {  // 0140: depth 0 = Apple's depth 1 (32 bpp, 8 bpc)
++		if (!pi || depth != 0 || ap != kIOFBSystemAperture)
++			return kIOReturnUnsupportedMode;
++		return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(fb, mode, 1, ap, pi);
++	}
+ 	bool hdmi = mode == ModeHdmi && gFb1Online;  // 0119: fb1 shares fb0's rows (same width, checked by X)
+ 	if (!pi || (mode != ModeLit && !hdmi) || depth != 0 || ap != kIOFBSystemAperture)
+ 		return kIOReturnUnsupportedMode;
+@@ -5153,6 +5181,13 @@ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth)
+ 	}
+ 	if (fbIndex(fb) != 0)
+ 		return kIOReturnUnsupported;  // offline: initFB skips (IOFramebuffer.cpp:9694)
++	if (dalQ(fb)) {  // 0140
++		IOIndex d = 0;
++		auto r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID *, IOIndex *)>(gfbOrgCur)(fb, mode, &d);
++		if (depth)
++			*depth = 0;
++		return r;
++	}
+ 	if (mode)
+ 		*mode = ModeLit;
+ 	if (depth)
+@@ -5162,7 +5197,7 @@ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth)
+ IOReturn getStartupDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth) {
+ 	first(7, "getStartupDisplayMode", fb);
+ 	if (mode)
+-		*mode = fbIndex(fb) == 0 ? ModeLit : fb1(fb) ? ModeHdmi : ModeOffline;
++		*mode = dalQ(fb) ? ModeApple : fbIndex(fb) == 0 ? ModeLit : fb1(fb) ? ModeHdmi : ModeOffline;  // 0140
+ 	if (depth)
+ 		*depth = 0;
+ 	return kIOReturnSuccess;
+@@ -5171,6 +5206,8 @@ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	first(8, "setDisplayMode", fb, static_cast<uint32_t>(mode), static_cast<uint32_t>(depth));
+ 	if (fbIndex(fb) == 1)
+ 		LOG("gopfb: setDisplayMode(fb1, %d, %d)%s", static_cast<int>(mode), static_cast<int>(depth), gFb1Online ? " (HDMI online)" : "");
++	if (dalQ(fb))  // 0140: the kept mode only (Apple's setDisplayMode is a later step)
++		return (mode == ModeApple && depth == 0) || mode == ModeOffline ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+ 	return (mode == ModeLit && depth == 0) || mode == ModeOffline || (mode == ModeHdmi && depth == 0) ? kIOReturnSuccess
+ 	                                                                                                   : kIOReturnUnsupportedMode;
+ }
+@@ -5182,6 +5219,8 @@ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInf
+ 	first(10, "getTimingInfoForDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	if (!t)
+ 		return kIOReturnBadArgument;
++	if (dalQ(fb) && mode == ModeApple)  // 0140: Apple's detailed timing
++		return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOTimingInformation *)>(gfbOrgTim)(fb, mode, t);
+ 	if (mode == ModeOffline) {
+ 		t->appleTimingID = kIOTimingIDApple_0x0_0hz_Offline;  // updateOnline's offline mode (:7815)
+ 		t->flags = 0;
+@@ -5204,7 +5243,8 @@ IOReturn setDetailedTimings(void *fb, OSArray *) {
+ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *flags) {
+ 	first(13, "connectFlags", fb, static_cast<uint32_t>(mode));
+ 	if (flags)
+-		*flags = mode == ModeLit || (mode == ModeHdmi && gFb1Online) ? kDisplayModeValidFlag | kDisplayModeSafeFlag : 0;
++		*flags = mode == ModeLit || (mode == ModeApple && dalQ(fb)) || (mode == ModeHdmi && gFb1Online) ? kDisplayModeValidFlag | kDisplayModeSafeFlag
++		                                                                                                    : 0;  // 0140
+ 	return kIOReturnSuccess;
+ }
+ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+-- 
+2.50.1 (Apple Git-155)
+

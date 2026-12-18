@@ -1,0 +1,252 @@
+From b0164a45d1294fcf9d20a730be146f19465258cc Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:28:21 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalfb runs the DAL in fb 0's
+ enableController, keeps Apple's fb 0 state
+
+gopfb off, step 1. With -rmbdaldry, -rmbdallive and -rmbdalfb the L run
+happens inside AmdRadeonFramebuffer::enableController for fb 0 (gopfb's
+enable), before IOFramebuffer opens it, instead of 30 s later; then fb 0's
+Apple boot-display state (rmb-dal=a's setup, mode 0x2000) is set up and
+kept. gopfb still answers every question; rmb-dal=A asks Apple's originals
+on the kept state. The DAL code waits for the disk log writer only outside
+that early run (dsync): inside enableController it cannot run yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 111 ++++++++++++++++++++++++++---------
+ 1 file changed, 82 insertions(+), 29 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 896e985..cb96c5f 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -454,6 +454,13 @@ uint8_t gLowSeen[0x100 / 8];
+ volatile uint32_t gLowReads;
+ void trailNote(bool force = false);
+ uint32_t ms();
++// 0136: the -rmbdalfb run happens inside enableController, before the disk log writer can run: waiting for it
++// there (dump: 1 s per 40 lines) would hold the boot for a minute. dsync only waits outside that run.
++bool gEarly;
++void dsync(unsigned msec) {
++	if (!gEarly)
++		diskLogSync(msec);
++}
+ void lowRead(uint32_t dal, uint32_t hw, uint32_t v) {
+ 	if (hw >= 0x100 || (gLowSeen[hw / 8] & (1u << (hw % 8))))
+ 		return;
+@@ -466,7 +473,7 @@ void trailNote(bool force) {
+ 	if (d > gSpMax && d < 0x10000)
+ 		gSpMax = d;
+ 	if ((force || ++gTrailLines % 8 == 0) && gPreemptOn && gIntrOn && gPreemptOn() && gIntrOn())
+-		diskLogSync(300);
++		dsync(300);
+ }
+ // Only the dry run's own thread is in the window. The first run (2026-12-16 23:02) also caught Apple's IH
+ // handler on another thread: its IH_RB_RPTR write (0x1123, inside the 0xc0-0x1260 "display" range) was
+@@ -2369,7 +2376,7 @@ void dump() {
+ 		LOG("daldry: w%u +%u %s %x->%x%s%s: %x -> %x%s%s (%x)", i, e.ms, e.kind == KDal ? "DAL" : "raw", e.dal, e.hw, m ? " " : "",
+ 		    m ? m->name : "", e.cur, e.val, after, e.cur == e.out ? " same" : "", e.caller);
+ 		if ((i + 1) % 40 == 0)
+-			diskLogSync(1000);
++			dsync(1000);
+ 	}
+ 	// The end state: every register the DAL left different from the hardware now, in register order.
+ 	uint32_t *d = static_cast<uint32_t *>(IOMalloc(ShN * sizeof(uint32_t)));
+@@ -2393,12 +2400,12 @@ void dump() {
+ 		uint32_t hw = gSh[d[i]].key - 1;
+ 		LOG("daldry: end %x: now %x, DAL %x", hw, inPhy(hw) ? 0xdeadu : mmioRead(hw), gSh[d[i]].val);
+ 		if ((i + 1) % 40 == 0)
+-			diskLogSync(1000);
++			dsync(1000);
+ 	}
+ 	if (d)
+ 		IOFree(d, ShN * sizeof(uint32_t));
+ 	LOG("daldry: done");
+-	diskLogSync(2000);
++	dsync(2000);
+ }
+ // 0098 (rmb-dal=s): AmdDalHelper::setDisplayMode on a display path built here, in the window. There is
+ // no EFI start-up mode and gopfb serves the framebuffer side, so the path is made the way Apple's own
+@@ -2567,8 +2574,9 @@ void modeSet(uint64_t ctrl, uint64_t dal, bool plane, bool seamless) {
+ 		    pw[k + 5], pw[k + 6], pw[k + 7]);
+ 	LOG("daldry: setDisplayMode in 2 s, in trail mode (every access logged and written out; preemption check %s)",
+ 	    gPreemptOn && gIntrOn ? "resolved" : "MISSING: lines are written out only by the disk log's own timer");
+-	diskLogSync(3000);
+-	IOSleep(2000);
++	dsync(3000);
++	if (!gEarly)  // 0136
++		IOSleep(2000);
+ 	uint32_t w0 = gRecN, c0 = gCmds, t0 = ms();
+ 	LOG("daldry: step setDisplayMode from w%u at +%u ms", w0, t0);
+ 	gModeW0 = w0;
+@@ -2714,7 +2722,7 @@ void run(int v) {
+ 	}
+ 	LOG("daldry: calling AmdDalHelper::powerUp in a dry window (writes, VBIOS tables and DMUB commands recorded, none reach "
+ 	    "the hardware; if the log stops after this line, the DAL panicked or hung)");
+-	diskLogSync(2000);
++	dsync(2000);
+ 	gT0 = mach_absolute_time();
+ 	gThr = current_thread();
+ 	gAuxEmu = links && !checkKernelArgument("-rmbdalnoaux");  // 0097
+@@ -2770,13 +2778,14 @@ void run(int v) {
+ 				    m[k + 4], m[k + 5], m[k + 6], m[k + 7]);
+ 		}
+ 	}
+-	diskLogSync(2000);
++	dsync(2000);
+ 	dump();
+ }
+ // 0131: the GOP's values back, newest first, under the OTG0 lock.
+ }  // namespace daldry
+ }  // namespace
+-void dalAppleFbProbe();  // 0134, after gopfb
++void dalAppleFbProbe(int how);  // 0134, after gopfb (0136: 0 = a, 1 = set up and keep, 2 = A, ask only)
++void dalFbEarly();  // 0136, after gopfb
+ namespace {
+ namespace daldry {
+ void undo() {
+@@ -2791,13 +2800,13 @@ void undo() {
+ 		liveWrite(gUndo[i].hw, gUndo[i].orig);
+ 		LOG("daldry: undo %x: %x -> %x (reads %x)", gUndo[i].hw, now, gUndo[i].orig, mmioRead(gUndo[i].hw));
+ 		if ((gUndoN - i) % 40 == 0)
+-			diskLogSync(1000);
++			dsync(1000);
+ 	}
+ 	liveWrite(Otg0Lock, 0);
+ 	gUndoN = 0;
+ 	bzero(gUndoSeen, sizeof(gUndoSeen));
+ 	LOG("daldry: undo done");
+-	diskLogSync(2000);
++	dsync(2000);
+ }
+ void watch(void *, wait_result_t) {
+ 	IOSleep(30000);  // after the desktop came up
+@@ -2822,8 +2831,8 @@ void watch(void *, wait_result_t) {
+ 			undo();
+ 			continue;
+ 		}
+-		if (v == 'a') {  // 0134
+-			dalAppleFbProbe();
++		if (v == 'a' || v == 'A') {  // 0134, 0136
++			dalAppleFbProbe(v == 'a' ? 0 : 2);
+ 			continue;
+ 		}
+ 		if (gDone)
+@@ -5036,6 +5045,8 @@ IOReturn enable(void *fb) {
+ 		sampled = true;
+ 		sample(true);
+ 	}
++	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
++		dalFbEarly();  // 0136: nothing without -rmbdalfb
+ 	if (gOn && gRouted && gMode.ok)
+ 		publishFbProps(fb);  // before IOFramebuffer::open delivers the mode change (after enableController)
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+@@ -7943,8 +7954,19 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ // getCurrentDisplayMode, getInformationForDisplayMode, getPixelInformation and getTimingInfoForDisplayMode
+ // (gopfb routes them; 0134 keeps their originals) are asked and compared with gopfb's answers. Runs in the dry
+ // window (a register write would be shadowed). The mode stays in fb 0's timing list.
+-void dalAppleFbProbe() {
++// 0136: how = 0 (rmb-dal=a): set up, ask, put back; 1 (-rmbdalfb boot run): set up, ask, keep; 2 (rmb-dal=A): ask
++// only, on the state 1 kept.
++bool gAppleFb0;  // 0136: fb 0's Apple boot-display state is set up and kept
++void dalAppleFbProbe(int how) {
+ 	using namespace daldry;
++	if (how == 2 && !gAppleFb0) {
++		LOG("dalfb: A refused: fb 0's Apple state was not kept this boot (-rmbdalfb)");
++		return;
++	}
++	if (how != 2 && gAppleFb0) {
++		LOG("dalfb: refused: fb 0's Apple state is already set up and kept (use A)");
++		return;
++	}
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	uint64_t ctrl = rmbCtrl4a(), fb0 = q(ctrl, 0xc0), bmp = q(ctrl, 0x7910), list = q(fb0, 0x8a10);
+ 	using namespace gopfb;
+@@ -7978,22 +8000,25 @@ void dalAppleFbProbe() {
+ 	// appleTimingID 0x226 = kIOTimingIDApple_0x0_0hz_Offline, whatever the path holds; the 0134 run got exactly
+ 	// that). Any other ID is looked up in the active path (+8 / +0x10), then in the timing list.
+ 	constexpr uint32_t Mode = 0x2000;
+-	memcpy(bmpPath, gLastPath, PathN);
+-	bmpPath[0] = fbIdx;
+-	*reinterpret_cast<uint32_t *>(bmpPath + 8) = Mode;
+-	*reinterpret_cast<uint32_t *>(bmpPath + 0x10) = Mode;
+-	*reinterpret_cast<volatile uint8_t *>(bmp + 0x328) = static_cast<uint8_t>(sv328 | 1);
++	uint32_t rs = 0, ra = 0, rp0 = 0;
++	IODisplayModeInformation mi0 = {};
+ 	gThr = current_thread();
+ 	daldry::gOn = true;
+-	*reinterpret_cast<uint64_t *>(fb0 + 0x81d0) = con;
+-	*reinterpret_cast<uint64_t *>(fb0 + 0x81c8) = act;
+-	uint32_t rs = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(vfn(bmp, 0x120))(bmp, con);
+-	memcpy(reinterpret_cast<void *>(act), reinterpret_cast<void *>(con), PathN);
+-	uint32_t ra = list ? reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(gAddMode)(list, act + 0x10) : 0xdead;
+-	IODisplayModeInformation mi0 = {};
+-	uint32_t rp0 = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t, uint32_t, bool, IODisplayModeInformation *)>(gPopSave)(
+-	    fb0, act + 0x10, *reinterpret_cast<uint8_t *>(act + 0xc), false, &mi0);
+-	*reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4) = static_cast<uint16_t>(sv89a4 | 0x10);
++	if (how != 2) {
++		memcpy(bmpPath, gLastPath, PathN);
++		bmpPath[0] = fbIdx;
++		*reinterpret_cast<uint32_t *>(bmpPath + 8) = Mode;
++		*reinterpret_cast<uint32_t *>(bmpPath + 0x10) = Mode;
++		*reinterpret_cast<volatile uint8_t *>(bmp + 0x328) = static_cast<uint8_t>(sv328 | 1);
++		*reinterpret_cast<uint64_t *>(fb0 + 0x81d0) = con;
++		*reinterpret_cast<uint64_t *>(fb0 + 0x81c8) = act;
++		rs = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(vfn(bmp, 0x120))(bmp, con);
++		memcpy(reinterpret_cast<void *>(act), reinterpret_cast<void *>(con), PathN);
++		ra = list ? reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(gAddMode)(list, act + 0x10) : 0xdead;
++		rp0 = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t, uint32_t, bool, IODisplayModeInformation *)>(gPopSave)(
++		    fb0, act + 0x10, *reinterpret_cast<uint8_t *>(act + 0xc), false, &mi0);
++		*reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4) = static_cast<uint16_t>(sv89a4 | 0x10);
++	}
+ 	IODisplayModeID m = 0;
+ 	IOIndex d = 0;
+ 	uint32_t rc = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID *, IOIndex *)>(gfbOrgCur)(fb0, &m, &d);
+@@ -8032,6 +8057,14 @@ void dalAppleFbProbe() {
+ 	    gm, gd, gc, gmi.nominalWidth, gmi.nominalHeight, gmi.refreshRate >> 16, ((gmi.refreshRate & 0xffff) * 10000) >> 16, gmi.flags, gi,
+ 	    gpi.activeWidth, gpi.activeHeight, gpi.bytesPerRow, gpi.bitsPerPixel, gpi.pixelFormat, gp, gti.appleTimingID, gti.flags,
+ 	    gti.detailedInfo.v2.horizontalActive, gti.detailedInfo.v2.verticalActive, gti.detailedInfo.v2.pixelClock, gt);
++	if (how != 0) {  // 0136: kept
++		if (how == 1)
++			gAppleFb0 = rs == 0 && ra == 0 && rp0 == 0 && rc == 0 && m == Mode;
++		IOFree(save, 3 * PathN);
++		LOG("dalfb: %s", how == 2 ? "asked only" : gAppleFb0 ? "fb 0's Apple boot-display state KEPT" : "setup did not check out: state left as set, NOT marked kept");
++		dsync(2000);
++		return;
++	}
+ 	// put everything back (the timing list keeps the mode)
+ 	*reinterpret_cast<uint64_t *>(fb0 + 0x81c8) = sv81c8;
+ 	*reinterpret_cast<uint64_t *>(fb0 + 0x81d0) = sv81d0;
+@@ -8042,7 +8075,27 @@ void dalAppleFbProbe() {
+ 	*reinterpret_cast<volatile uint8_t *>(bmp + 0x328) = sv328;
+ 	IOFree(save, 3 * PathN);
+ 	LOG("dalfb: done, fb 0 / controller paths / boot mode parser put back");
+-	diskLogSync(2000);
++	dsync(2000);
++}
++
++// Patch 0136 (-rmbdalfb, with -rmbdaldry and -rmbdallive): gopfb off, step 1. The DAL run of -rmbdallive happens
++// in AmdRadeonFramebuffer::enableController for fb 0 (gopfb::enable), before IOFramebuffer opens it, instead of
++// 30 s later, and fb 0's Apple boot-display state (rmb-dal=a's setup, mode 0x2000) is then kept. gopfb still
++// answers every question; rmb-dal=A asks Apple's originals on the kept state. No disk log waits in that run.
++void dalFbEarly() {
++	using namespace daldry;
++	static bool tried;
++	if (tried || gDone || !checkKernelArgument("-rmbdalfb") || !checkKernelArgument("-rmbdallive") || !checkKernelArgument("-rmbdaldry"))
++		return;
++	tried = true;
++	gEarly = true;
++	gAutoLive = true;
++	LOG("daldry: -rmbdalfb: running L inside fb 0's enableController (before IOFramebuffer opens it)");
++	run('L');
++	if (gLastPath)
++		dalAppleFbProbe(1);
++	gEarly = false;
++	LOG("daldry: -rmbdalfb: early run over, fb 0 Apple state %s", gAppleFb0 ? "kept" : "NOT kept");
+ }
+ 
+ bool displayGopFbOn() { return gopfb::gOn; }
+-- 
+2.50.1 (Apple Git-155)
+
