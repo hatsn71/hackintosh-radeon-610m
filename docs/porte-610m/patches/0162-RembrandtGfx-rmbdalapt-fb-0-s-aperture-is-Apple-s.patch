@@ -1,0 +1,78 @@
+From 778bb26d43d985c38cd8eb5ef984593718b88b38 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:02:17 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalapt, fb 0's aperture is Apple's
+
+Apple's path was online with fb +0x89a4 bit 6 set but no framebuffer
+memory (+0x740 / +0x748 0). They get macOS' screen at ATY,fb_offset
+(+16 MB) and the aperture is what Apple's getApertureRange answers from
+them, so IOFramebuffer no longer draws over Apple's reserved VRAM at +0
+(the cursor buffers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 39 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c5a84e1..1aa1767 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -6343,8 +6343,46 @@ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *fla
+ 		             : 0;  // 0140, 0141
+ 	return kIOReturnSuccess;
+ }
++// Patch 0162 (-rmbdalapt, with -rmbdalfb): gopfb off, step 5: fb 0's aperture is Apple's. 0161 found Apple's path online and
++// fb +0x89a4 bit 6 set, but no framebuffer memory (path +0x740 / +0x748 0: updateResourceConfiguration returns before it with
++// no AGDC configuration sets). They are filled with macOS' screen, where "ATY,fb_offset" puts it (+16 MB, reserved by the
++// accelerator), and the aperture is then what Apple's getApertureRange answers: getVRAMRange from +0x740, +0x748 + 0x80 bytes.
++// VRAM +0 .. +7 MB (Apple's reserved VRAM, the cursor buffers at its start) is no longer IOFramebuffer's to draw in. Until
++// WindowServer's first flip the panel still shows the GOP's picture at VRAM +0.
++bool gDalApt;
++IODeviceMemory *appleAperture(void *fb) {
++	auto f = reinterpret_cast<uint64_t>(fb);
++	auto path = *reinterpret_cast<volatile uint64_t *>(f + 0x81c8);
++	static bool logged;
++	if (!path || !(*reinterpret_cast<volatile uint8_t *>(path + 0x719) & 1) || !(*reinterpret_cast<volatile uint32_t *>(f + 0x89a4) & 0x40) || !gfbOrgVramRange) {
++		if (!logged)
++			logged = true, LOG("dalapt: -rmbdalapt: Apple's path %s, +0x89a4 %x, getVRAMRange %d: gopfb's aperture", path ? "there" : "NULL",
++			                   *reinterpret_cast<volatile uint32_t *>(f + 0x89a4), !!gfbOrgVramRange);
++		return nullptr;
++	}
++	auto off = reinterpret_cast<volatile uint64_t *>(path + 0x740), len = reinterpret_cast<volatile uint64_t *>(path + 0x748);
++	uint64_t bytes = (static_cast<uint64_t>(gMode.rowBytes) * gMode.h + PAGE_MASK) & ~static_cast<uint64_t>(PAGE_MASK);
++	if (!*off) {
++		*len = bytes - 0x80;
++		*off = FbOffset;
++		LOG("dalapt: -rmbdalapt: Apple's path given macOS' screen: offset (+0x740) %llx, length (+0x748) %llx", *off, *len);
++	}
++	auto vram = reinterpret_cast<IODeviceMemory *(*)(void *)>(gfbOrgVramRange)(fb);  // retained
++	if (!vram)
++		return nullptr;
++	auto m = IODeviceMemory::withSubRange(vram, *off, *len + 0x80);
++	static uint32_t n;
++	if (n++ < 4 || !m)
++		LOG("dalapt: -rmbdalapt: aperture = Apple's: VRAM +%llx length %llx (phys %llx)%s", *off, *len + 0x80, m ? m->getPhysicalAddress() : 0ULL,
++		    m ? "" : ": NOT made, gopfb's");
++	vram->release();
++	return m;
++}
+ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+ 	first(14, "getApertureRange", fb, static_cast<uint32_t>(ap));
++	if (gDalApt && ap == kIOFBSystemAperture && fbIndex(fb) == 0 && gMode.ok && gAppleFb0Fwd())  // 0162
++		if (auto m = appleAperture(fb))
++			return m;
+ 	if (ap != kIOFBSystemAperture || (fbIndex(fb) != 0 && !fb1(fb)) || !gMode.ok)
+ 		return nullptr;  // 0119: fb1 gets fb0's aperture (first picture until its own flips arrive)
+ 	// IOBootNDRV: the console's physical address inside one of the device's memory ranges.
+@@ -11810,6 +11848,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
++	gDalApt = gRouted && checkKernelArgument("-rmbdalapt") && checkKernelArgument("-rmbdalfb");  // 0162
+ 	gCurLock = !checkKernelArgument("-rmbhwcurnolock");                           // patch 0094
+ 	gCur64 = checkKernelArgument("-rmbhwcur64");
+ 	hdmiout::gOn = checkKernelArgument("-rmbhdmiout");  // patch 0075: pipe-1 HDMI bring-up on request (rmb-hdmi)
+-- 
+2.50.1 (Apple Git-155)
+

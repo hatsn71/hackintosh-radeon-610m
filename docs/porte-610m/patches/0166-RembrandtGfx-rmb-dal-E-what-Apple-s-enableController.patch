@@ -1,0 +1,187 @@
+From 272c30a7368bb750b26dc1c14eb10be19b9ba3ce Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:26:51 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=E, what Apple's enableController would
+ still do
+
+Apple's enableController cannot run as it is (its controller powerUp is
+what the kext replaces). The rest is compared with fb 0's state, read
+only: AGDC and presenter fields, the +0x89a4 bits from getFeatures, the
+fixed display binding's link against the paths, the power state.
+reportCapabilities runs in the dry window with fb 0's properties saved
+and put back; what it adds or changes is listed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 113 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 112 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f222bf0..634f899 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2931,6 +2931,7 @@ void dalPipeProbe();  // 0150, after gopfb
+ void dalCursorProbe();  // 0158
+ void dalAperProbe();  // 0161
+ void dalAgdcProbe();  // 0163
++void dalEnableProbe();  // 0166
+ void dalCursorTest();  // 0159
+ bool dalCursorBusy();  // 0160
+ void dalCursorOff();
+@@ -2980,7 +2981,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161), G = AGDC answers compared, read only (0163)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161), G = AGDC answers compared, read only (0163), E = what Apple's enableController would still do, read only (0166)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -3000,6 +3001,10 @@ void watch(void *, wait_result_t) {
+ 			dalCursorProbe();
+ 			continue;
+ 		}
++		if (v == 'E') {  // 0166: read only (reportCapabilities dry, its properties put back)
++			dalEnableProbe();
++			continue;
++		}
+ 		if (v == 'G') {  // 0163: read only
+ 			dalAgdcProbe();
+ 			continue;
+@@ -4802,6 +4807,8 @@ mach_vm_address_t gfbPresCreate, gfbPresHandle;    // 0153
+ mach_vm_address_t gfbSelName;                      // 0158: AmdDeviceMemoryManager::stringifySelector (static)
+ void curDeferred(void *owner, void *src, int count);  // 0159: AmdCursor::deferredCursorUpdate
+ mach_vm_address_t gfbOrgVramRange;  // 0161: Apple's getVRAMRange (not routed)
++mach_vm_address_t gfbReportCaps;    // 0166: AmdRadeonFramebuffer::reportCapabilities (not routed)
++void recSummary(const char *what, uint32_t w0, uint32_t w1, uint32_t maxLines);
+ bool gCurDeferRouted;
+ // Patch 0151: Apple's vblank and vupdate handlers, counted with the time between two and OTG0's scan line. A source that
+ // is not acknowledged (no pause between interrupts) is switched off here.
+@@ -9437,6 +9444,107 @@ void agdcProbe() {
+ 	daldry::dsync(2000);
+ }
+ 
++// Patch 0166 (rmb-dal=E): gopfb off, the last step: what Apple's enableController (0xbf68d94) would still do, read only. Its
++// controller powerUp cannot run (the kext replaces it piece by piece); the rest is compared with fb 0's state: +0x8a38 (AGDC)
++// with getAgdc, +0x8a28 (presenter), +0x89a4 with the bits enableController takes from getFeatures (0x14 -> bit 7, 9 -> bit 3,
++// 0x10 -> bit 9), initializeFixedDisplayBinding's link (controller attribute 1, getLink, isConnected) with the paths' +0x719 /
++// +0xd0 / +0xec, fb 0's power state. reportCapabilities runs in the dry window with fb 0's properties saved before and put
++// back after; the keys it adds or changes are listed. setStreamState, HDCP, power management and notifyFramebufferReady are
++// not called.
++void enableProbe() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	auto b = [](uint64_t p, uint32_t o) { return p ? static_cast<uint32_t>(*reinterpret_cast<volatile uint8_t *>(p + o)) : 0xdeu; };
++	auto vfn = [&](uint64_t o, uint32_t slot) { return q(q(o, 0), slot); };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0);
++	if (!gAppleFb0Fwd() || !f || !gWinLock || !gfbReportCaps) {
++		LOG("dalen: refused: fb 0 state kept %d, fb0 %d, lock %d, reportCapabilities %d", gAppleFb0Fwd(), !!f, !!gWinLock, !!gfbReportCaps);
++		return;
++	}
++	uint64_t agdc = reinterpret_cast<uint64_t (*)(uint64_t)>(vfn(ctrl, 0x958))(ctrl);
++	uint64_t feat = reinterpret_cast<uint64_t (*)(uint64_t)>(vfn(ctrl, 0x920))(ctrl);
++	uint32_t f14 = 0xde, f9 = 0xde, f10 = 0xde;
++	if (feat) {
++		auto has = reinterpret_cast<bool (*)(uint64_t, uint32_t)>(vfn(feat, 0x118));
++		f14 = has(feat, 0x14), f9 = has(feat, 9), f10 = has(feat, 0x10);
++	}
++	uint32_t fl = u(f, 0x89a4) & 0xffff;
++	uint32_t want = (fl & ~0x288u) | (f14 & 1) << 7 | (f9 & 1) << 3 | (f10 & 1) << 9;
++	LOG("dalen: fb0 +0x8a38 (AGDC) %s (getAgdc %s), +0x8a28 (presenter) %s, +0x8a58 (interrupt manager) %s, +0x8a08 (gamma) %s", q(f, 0x8a38) ? "set" : "NULL",
++	    agdc ? "there" : "NULL", q(f, 0x8a28) ? "set" : "NULL", q(f, 0x8a58) ? "there" : "NULL", q(f, 0x8a08) ? "there" : "NULL");
++	LOG("dalen: +0x89a4 now %x: bits 4 (enabled) %u, 10 (boot display) %u, 20 (fixed binding) %u, 40 (aperture) %u; getFeatures 14 %u, 9 %u, 10 %u -> "
++	    "bits 80 / 8 / 200 would make %x",
++	    fl, fl >> 2 & 1, fl >> 4 & 1, fl >> 5 & 1, fl >> 6 & 1, f14, f9, f10, want);
++	uint64_t idx = 0xff;
++	uint32_t ra = reinterpret_cast<uint32_t (*)(uint64_t, uint32_t, uint64_t *)>(vfn(ctrl, 0x880))(ctrl, 1, &idx);
++	uint64_t link = ra ? 0 : reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(ctrl, 0x8e8))(ctrl, static_cast<uint32_t>(idx & 0xff));
++	uint32_t conn = link ? reinterpret_cast<bool (*)(uint64_t)>(vfn(link, 0x188))(link) : 0xde;
++	uint64_t con = q(f, 0x81d0), act = q(f, 0x81c8);
++	LOG("dalen: fixed display binding: controller attribute 1 = %x (link %llu), getLink %s, isConnected %u; connected path online %u +0xd0 %u +0xec %u, "
++	    "active path online %u +0xd0 %u +0xec %u",
++	    ra, idx, link ? "there" : "NULL", conn, b(con, 0x719) & 1, u(con, 0xd0), u(con, 0xec), b(act, 0x719) & 1, u(act, 0xd0), u(act, 0xec));
++	auto svc = reinterpret_cast<IOService *>(f);
++	LOG("dalen: fb0 power state %lu, in the power plane %s", static_cast<unsigned long>(svc->getPowerState()), svc->getParentEntry(gIOPowerPlane) ? "yes" : "no");
++	// reportCapabilities, dry, its properties put back
++	OSDictionary *before = svc->dictionaryWithProperties();
++	WinCount c {};
++	uint32_t rr = 0xdead;
++	LOG("dalen: calling Apple's reportCapabilities in the dry window; if the log stops here, it panicked or hung");
++	daldry::dsync(2000);
++	uint32_t w0 = daldry::gRecN;
++	bool ran = inWindow([&] { rr = reinterpret_cast<uint32_t (*)(void *)>(gfbReportCaps)(svc); }, c);
++	OSDictionary *after = svc->dictionaryWithProperties();
++	uint32_t added = 0, changed = 0;
++	if (before && after) {
++		if (auto it = OSCollectionIterator::withCollection(after)) {
++			while (auto key = OSDynamicCast(OSSymbol, it->getNextObject())) {
++				OSObject *nv = after->getObject(key), *ov = before->getObject(key);
++				if (ov && ov->isEqualTo(nv))
++					continue;
++				char val[96] = "";
++				if (auto n = OSDynamicCast(OSNumber, nv))
++					snprintf(val, sizeof(val), "%llx", n->unsigned64BitValue());
++				else if (auto d = OSDynamicCast(OSData, nv)) {
++					size_t k = 0;
++					auto p = static_cast<const uint8_t *>(d->getBytesNoCopy());
++					for (unsigned i = 0; i < d->getLength() && k + 3 < sizeof(val); i++)
++						k += static_cast<size_t>(snprintf(val + k, sizeof(val) - k, "%02x", p[i]));
++				} else if (OSDynamicCast(OSDictionary, nv))
++					snprintf(val, sizeof(val), "dictionary of %u", OSDynamicCast(OSDictionary, nv)->getCount());
++				else if (auto bo = OSDynamicCast(OSBoolean, nv))
++					snprintf(val, sizeof(val), "%s", bo->isTrue() ? "true" : "false");
++				LOG("dalen: reportCapabilities %s %s = %s", ov ? "changes" : "adds", key->getCStringNoCopy(), val);
++				(ov ? changed : added)++;
++				if (ov)
++					svc->setProperty(key, ov);
++				else
++					svc->removeProperty(key);
++			}
++			it->release();
++		}
++		if (auto it = OSCollectionIterator::withCollection(before)) {  // removed by it: back
++			while (auto key = OSDynamicCast(OSSymbol, it->getNextObject()))
++				if (!after->getObject(key)) {
++					LOG("dalen: reportCapabilities removes %s", key->getCStringNoCopy());
++					svc->setProperty(key, before->getObject(key));
++					changed++;
++				}
++			it->release();
++		}
++	}
++	LOG("dalen: reportCapabilities %s %x: %u properties added, %u changed or removed (all put back); window: %u writes, %u IRI, %u DMUB, %u AUX", ran ? "=" : "NOT RUN", rr,
++	    added, changed, c.writes, c.iri, c.cmds, c.aux);
++	if (ran)
++		recSummary("reportCapabilities", w0, daldry::gRecN, 60);
++	daldry::gRecN = w0;
++	if (before)
++		before->release();
++	if (after)
++		after->release();
++	LOG("dalen: done");
++	daldry::dsync(2000);
++}
++
+ // Patch 0141 (rmb-dal=A on the kept state): gopfb off, step 3 checks. What Apple's framebuffer answers for fb 0's
+ // EDID and detailed timings before user space is let at them (-rmbdalfbe): hasDDCConnect, getDDCBlock (blocks 1 and 2,
+ // compared with the EDID the DAL read through the kext's AUX0), validateDetailedTiming on the kept timing and on
+@@ -11687,6 +11795,7 @@ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+ void dalCursorProbe() { gopfb::cursorProbe(); }  // 0158
+ void dalAperProbe() { gopfb::apertureProbe(); }  // 0161
+ void dalAgdcProbe() { gopfb::agdcProbe(); }  // 0163
++void dalEnableProbe() { gopfb::enableProbe(); }  // 0166
+ void dalCursorTest() {  // 0159; 0160: for good with the boot-arg, on its own thread
+ 	if (checkKernelArgument("-rmbdalcur"))
+ 		gopfb::curStart(false);
+@@ -11968,6 +12077,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	patcher.clearError();
+ 	gfbOrgVramRange = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer12getVRAMRangeEv", address, size);  // 0161
+ 	patcher.clearError();
++	gfbReportCaps = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer18reportCapabilitiesEv", address, size);  // 0166
++	patcher.clearError();
+ 	{  // 0159: Apple's cursor positions through the cursor window (not run itself: a RIP-relative load in its first bytes)
+ 		KernelPatcher::RouteRequest cq {"__ZN24AMDRadeonX6000_AmdCursor20deferredCursorUpdateEP8OSObjectP22IOInterruptEventSourcei", curDeferred};
+ 		gCurDeferRouted = patcher.routeMultiple(index, &cq, 1, address, size);
+-- 
+2.50.1 (Apple Git-155)
+

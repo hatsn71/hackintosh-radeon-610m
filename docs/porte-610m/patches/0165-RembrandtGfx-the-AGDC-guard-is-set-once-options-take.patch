@@ -1,0 +1,39 @@
+From 498e1bb66ea244c5872c457f5542b5b70a7f1602 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:17:37 +0700
+Subject: [PATCH] RembrandtGfx: the AGDC guard is set once /options takes it
+
+The first AGDC answers come at about 13 s, before /options takes a
+variable: 0164 logged the guard as not set. It is now tried every 0.5 s
+for up to 30 s, on the guard's own thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index feb6e29..f222bf0 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -9149,10 +9149,15 @@ bool agdcTry(int how) {  // as presTry
+ void agdcGuardArm() {
+ 	if (!OSCompareAndSwap(0, 1, &gAgdcGuard))
+ 		return;
+-	bool set = agdcTry(1);
+-	LOG("dalagdc: -rmbdalagdc: Apple answers fb 0's 0x711 scaler and 0x921; NVRAM guard %s", set ? "set" : "NOT set");
++	LOG("dalagdc: -rmbdalagdc: Apple answers fb 0's 0x711 scaler and 0x921");
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
++			// 0165: the first answers come at about 13 s, before /options takes a variable (0164: "NOT set"): try every 0.5 s
++			uint32_t k = 0;
++			bool set = false;
++			for (; !(set = agdcTry(1)) && k < 60; k++)
++				IOSleep(500);
++			LOG("dalagdc: -rmbdalagdc: NVRAM guard %s after %u tries", set ? "set" : "NOT set", k + 1);
+ 			uint32_t i = 0;
+ 			for (; gTxnSeen < 60 && i < 1200; i++)
+ 				IOSleep(100);
+-- 
+2.50.1 (Apple Git-155)
+

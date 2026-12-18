@@ -1,0 +1,152 @@
+From f8bbf1d9184bc9618615f468626132ef7538f2df Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:54:08 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=W, the aperture read only
+
+Apple's getApertureRange answers a sub-range of the controller's VRAM
+range from the path's +0x740 (length +0x748 + 0x80) when the path is
+online and fb +0x89a4 bit 6 is set. The probe logs those fields, what
+Apple's would answer (its logic redone: a short branch in its first bytes
+rules out a trampoline), getVRAMRange, gopfb's aperture (the GOP console
+at VRAM +0), the ATY,fb_* properties and what VRAM +0..+80000 holds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 79 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 78 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 3bbe516..c5a84e1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2929,6 +2929,7 @@ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
+ void dalCursorProbe();  // 0158
++void dalAperProbe();  // 0161
+ void dalCursorTest();  // 0159
+ bool dalCursorBusy();  // 0160
+ void dalCursorOff();
+@@ -2978,7 +2979,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s, or for good with -rmbdalcur (0159, 0160), W = the aperture, read only (0161)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2998,6 +2999,10 @@ void watch(void *, wait_result_t) {
+ 			dalCursorProbe();
+ 			continue;
+ 		}
++		if (v == 'W') {  // 0161: read only
++			dalAperProbe();
++			continue;
++		}
+ 		if (v == 'X') {  // 0159
+ 			dalCursorTest();
+ 			continue;
+@@ -4791,6 +4796,7 @@ mach_vm_address_t gfbRegPipeIrq, gfbUnregPipeIrq;  // 0150
+ mach_vm_address_t gfbPresCreate, gfbPresHandle;    // 0153
+ mach_vm_address_t gfbSelName;                      // 0158: AmdDeviceMemoryManager::stringifySelector (static)
+ void curDeferred(void *owner, void *src, int count);  // 0159: AmdCursor::deferredCursorUpdate
++mach_vm_address_t gfbOrgVramRange;  // 0161: Apple's getVRAMRange (not routed)
+ bool gCurDeferRouted;
+ // Patch 0151: Apple's vblank and vupdate handlers, counted with the time between two and OTG0's scan line. A source that
+ // is not acknowledged (no pause between interrupts) is switched off here.
+@@ -10066,6 +10072,74 @@ void cursorProbe() {
+ 	    mmioRead(D + 0x67c), mmioRead(D + 0x678) == ctl && mmioRead(D + 0x67b) == size ? "yes" : "NO");
+ 	daldry::dsync(2000);
+ }
++// Patch 0161 (rmb-dal=W): gopfb off, step 5: the aperture, read only. Apple's getApertureRange (0xbf61f40) answers only for the
++// system aperture with the path online (+0x719 bit 0) and fb +0x89a4 bit 6: a sub-range of the controller's VRAM range (vt
++// 0x8c0) from the path's +0x740 (offset), length +0x748 + 0x80. setOffline clears both. Logged: those fields, Apple's own
++// getApertureRange and getVRAMRange, gopfb's aperture (the GOP console at VRAM +0) and what lies in it (Apple's reserved VRAM
++// with the cursor buffers, macOS' screen at "ATY,fb_offset"). Nothing is written.
++void apertureProbe() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	auto b = [](uint64_t p, uint32_t o) { return p ? static_cast<uint32_t>(*reinterpret_cast<volatile uint8_t *>(p + o)) : 0xdeu; };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0);
++	if (!gAppleFb0Fwd() || !f || !gfbOrgVramRange) {
++		LOG("dalapt: refused: fb 0 state kept %d, fb0 %d, Apple's getVRAMRange %d", gAppleFb0Fwd(), !!f, !!gfbOrgVramRange);
++		return;
++	}
++	uint64_t path = q(f, 0x81c8);
++	LOG("dalapt: fb0 +0x89a4 %x (bit 6 %u), AGDC configuration sets %u, current %llx (first %llx); path %s: online %u, +0x71a %x, offset (+0x740) %llx, "
++	    "length (+0x748) %llx, +0x750 %llx, +0x758 %x",
++	    u(f, 0x89a4), u(f, 0x89a4) >> 6 & 1, u(f, 0x5fc), q(f, 0x8188), f + 0x608 + 4, path ? "there" : "NULL", b(path, 0x719) & 1, b(path, 0x71a), q(path, 0x740),
++	    q(path, 0x748), q(path, 0x750), u(path, 0x758));
++	auto show = [&](const char *what, IODeviceMemory *m) {
++		if (!m) {
++			LOG("dalapt: %s: NULL", what);
++			return;
++		}
++		uint64_t pa = m->getPhysicalAddress(), len = m->getLength();
++		LOG("dalapt: %s: phys %llx length %llx = VRAM +%llx .. +%llx", what, pa, len, pa - gMode.consolePhys, pa - gMode.consolePhys + len);
++		m->release();
++	};
++	// Apple's getApertureRange, as it is (its first bytes hold a short branch: not routed with a trampoline)
++	auto vram = reinterpret_cast<IODeviceMemory *(*)(void *)>(gfbOrgVramRange)(reinterpret_cast<void *>(f));  // retained
++	bool would = path && (b(path, 0x719) & 1) && (u(f, 0x89a4) & 0x40) && q(path, 0x740);
++	LOG("dalapt: Apple's getApertureRange(system) would %s", would ? "answer" : "answer NULL (path offline, +0x89a4 bit 6 clear or no offset)");
++	if (vram && q(path, 0x740))
++		show("Apple's aperture (VRAM range + path offset)", IODeviceMemory::withSubRange(vram, q(path, 0x740), q(path, 0x748) + 0x80));
++	if (vram) {
++		vram->retain();
++		show("Apple's getVRAMRange", vram);
++	}
++	if (vram)
++		vram->release();
++	show("gopfb's getApertureRange(system)", getApertureRange(reinterpret_cast<void *>(f), kIOFBSystemAperture));
++	auto svc = reinterpret_cast<IOService *>(f);
++	auto num = [&](const char *key) -> uint64_t {
++		uint64_t v = 0;
++		if (auto d = OSDynamicCast(OSData, svc->getProperty(key)))
++			memcpy(&v, d->getBytesNoCopy(), d->getLength() < 8 ? d->getLength() : 8);
++		return v;
++	};
++	LOG("dalapt: fb0 ATY,fb_offset %llx ATY,fb_size %llx ATY,fb_linebytes %llx; gopfb: console (aperture) VRAM +0 .. +%llx, Apple's reserved VRAM +0 .. +700000 "
++	    "(cursor buffers +0 .. +80000%s)",
++	    num("ATY,fb_offset"), num("ATY,fb_size"), num("ATY,fb_linebytes") & 0xffffffff, static_cast<uint64_t>(gMode.rowBytes) * gMode.h,
++	    gCurApple ? ", Apple's cursor live" : "");
++	// what the aperture's first words hold now (Apple's cursor image when it is live)
++	uint32_t nz = 0;
++	if (gCurMap || gMode.consolePhys) {
++		if (auto md = IOMemoryDescriptor::withPhysicalAddress(gMode.consolePhys, 0x80000, kIODirectionIn)) {
++			if (auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache)) {
++				auto p = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++				for (uint32_t i = 0; i < 0x80000 / 4; i++)
++					nz += p[i] != 0;
++				map->release();
++			}
++			md->release();
++		}
++	}
++	LOG("dalapt: VRAM +0 .. +80000 (in gopfb's aperture): %u words not 0; done", nz);
++	daldry::dsync(2000);
++}
+ // Patch 0151 (rmb-dal=V): gopfb off, step 5, first live part: Apple's registerPipeInterrupts with its four writes let through
+ // (HUBPRET0_HUBPRET_INTERRUPT 0x3b33 and OTG0_OTG_GLOBAL_SYNC_STATUS 0x504a, enable and acknowledge), for 10 s. The GPU then
+ // sends pipe 0's vblank and vupdate through the IH ring to Apple's handlers; gopfb's timer thread still serves macOS.
+@@ -11408,6 +11482,7 @@ void dalPresenterProbe(bool show) { gopfb::step5Presenter(show); }  // 0153
+ void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+ void dalCursorProbe() { gopfb::cursorProbe(); }  // 0158
++void dalAperProbe() { gopfb::apertureProbe(); }  // 0161
+ void dalCursorTest() {  // 0159; 0160: for good with the boot-arg, on its own thread
+ 	if (checkKernelArgument("-rmbdalcur"))
+ 		gopfb::curStart(false);
+@@ -11687,6 +11762,8 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	patcher.clearError();
+ 	gfbSelName = patcher.solveSymbol(index, "__ZN37AMDRadeonX6000_AmdDeviceMemoryManager17stringifySelectorE25AmdReservedMemorySelector", address, size);  // 0158
+ 	patcher.clearError();
++	gfbOrgVramRange = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer12getVRAMRangeEv", address, size);  // 0161
++	patcher.clearError();
+ 	{  // 0159: Apple's cursor positions through the cursor window (not run itself: a RIP-relative load in its first bytes)
+ 		KernelPatcher::RouteRequest cq {"__ZN24AMDRadeonX6000_AmdCursor20deferredCursorUpdateEP8OSObjectP22IOInterruptEventSourcei", curDeferred};
+ 		gCurDeferRouted = patcher.routeMultiple(index, &cq, 1, address, size);
+-- 
+2.50.1 (Apple Git-155)
+
