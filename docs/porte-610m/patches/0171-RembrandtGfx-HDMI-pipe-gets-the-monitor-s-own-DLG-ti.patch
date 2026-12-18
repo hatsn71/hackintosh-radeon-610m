@@ -1,0 +1,131 @@
+From 1b732511d4da0db58d00eec502fc3f989ed6f944 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 01:24:35 +0700
+Subject: [PATCH] RembrandtGfx: HDMI pipe gets the monitor's own DLG timing
+
+The first lines of the HDMI picture were black (the menu bar cut off at
+the top): since 0117 pipe 1 ran on a copy of the eDP's DLG / TTU values,
+whose picture starts at line 46, the monitor's at line 41. They now follow
+from pipe 0's: blank ends and starts from OTG1, per-line times scaled by
+the line time, per-request and per-pixel times by the pixel clock. The
+result is what Linux programs with both displays lit. NVRAM
+rmb-hdmi-dlg=0 brings the copy back.
+
+OTG1's VUPDATE and VREADY are pipe 0's unscaled ones when HDMI is plugged
+in while the panel is scaled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 61 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 9b23242..a48f507 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -7404,6 +7404,7 @@ uint8_t *cleanVbios(uint32_t &len) {
+ }
+ 
+ int nvramHex(const char *key, uint32_t *out, int max);  // 0105, defined below
++uint32_t mirVal(uint32_t a);  // 0170, below
+ void dmubLoad() {
+ 	if (gLinuxDmub && !gDmubStuck) {
+ 		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
+@@ -8003,8 +8004,8 @@ void enable(bool hdmi) {
+ 		upd(OtgHTiming, 3, 0);
+ 		upd(OdmFormat, 3, 0);  // RGB
+ 		w(OtgVStartup, vstartup);
+-		w(OtgVUpdate, r(OtgVUpdate - Otg0Offset));
+-		w(OtgVReady, r(OtgVReady - Otg0Offset));
++		w(OtgVUpdate, mirVal(OtgVUpdate - Otg0Offset));  // 0171: the unscaled ones, also while the panel is scaled
++		w(OtgVReady, mirVal(OtgVReady - Otg0Offset));
+ 		upd(Vtg1, 0x7FFFFFFF, vBs << 16);  // VTG1_FP2 0 (vstartup <= blank end), VCOUNT_INIT = blank start
+ 		LOG("hdmiout: 3 OTG1 timing: H_TOTAL %x BLANK %x SYNC %x/%x V_TOTAL %x BLANK %x SYNC %x/%x; VSTARTUP %x VUPDATE %x VREADY %x VTG1 %x",
+ 		    r(OtgHTotal), r(OtgHBlank), r(OtgHSync), r(OtgHSyncCntl), r(OtgVTotal), r(OtgVBlank), r(OtgVSync), r(OtgVSyncCntl),
+@@ -8147,6 +8148,43 @@ void unmirror(const char *why) {
+ 	gMirrorWrites = false;
+ 	LOG("hdmiout: mirror off (%s)", why);
+ }
++// Patch 0171: pipe 1's own DLG / TTU timing. HUBPREQ counts the lines itself, from the timing it is told, and 0117 copied
++// the eDP's: its picture starts at line 46, the monitor's at line 41, so the first lines came too late and stayed black (the
++// menu bar cut off at the top). Linux (linux-capture C3, both displays lit) has the monitor's own values in pipe 1, and they
++// follow from pipe 0's: the blank ends and starts are OTG1's, times per line scale with the line time, times per request and
++// per pixel with the pixel clock. VSTARTUP and the prefetch, counted in lines, stay pipe 0's. rmb-hdmi-dlg=0: the copy again.
++struct DlgTiming {
++	bool ok;
++	uint32_t hT0, hT1, hBe1, vBs1, vBe1, p0, p1, dim0;
++};
++uint32_t dlgPipe1(const DlgTiming &t, uint32_t a, uint32_t v) {
++	if (!t.ok)
++		return v;
++	auto pix = [&](uint32_t x) { return static_cast<uint32_t>((static_cast<uint64_t>(x) * t.p0 + t.p1 / 2) / t.p1); };
++	auto line = [&](uint32_t x) {
++		uint64_t d = static_cast<uint64_t>(t.hT0) * t.p1;
++		return static_cast<uint32_t>((static_cast<uint64_t>(x) * t.hT1 * t.p0 + d / 2) / d);
++	};
++	switch (a) {
++		case 0x3b04:  // BLANK_OFFSET_0: REFCYC_H_BLANK_END 12:0 (reference clocks), DLG_V_BLANK_END 30:16
++			return t.vBe1 << 16 | (pix(static_cast<uint32_t>(static_cast<uint64_t>(t.hBe1) * t.dim0 / t.hT0)) >> 8 & 0x1fff);
++		case 0x3b05:  // BLANK_OFFSET_1: MIN_DST_Y_NEXT_START, quarter lines
++			return t.vBs1 << 2;
++		case 0x3b06:  // DST_DIMENSIONS: REFCYC_PER_HTOTAL
++		case 0x3b0b: case 0x3b0c: case 0x3b0d: case 0x3b0e:  // VBLANK_PARAMETERS_1-4: per PTE / meta chunk group
++		case 0x3b13: case 0x3b15: case 0x3b17: case 0x3b19:  // NOM_PARAMETERS_1/3/5/7
++			return line(v);
++		case 0x3aea:  // DCN_TTU_QOS_WM: the high level is four lines
++			return line(v >> 16) << 16 | (v & 0xffff);
++		case 0x3aec: case 0x3aed: case 0x3aee: case 0x3aef: case 0x3af0: case 0x3af1:  // TTU: REFCYC_PER_REQ_DELIVERY(_PRE) 22:0
++			return (v & ~0x7fffffu) | (pix(v & 0x7fffff) & 0x7fffff);
++		case 0x3b1a: case 0x3b1b:  // PER_LINE_DELIVERY(_PRE): luma 12:0, chroma 28:16
++			return pix(v >> 16 & 0x1fff) << 16 | pix(v & 0x1fff);
++		case 0x3b1d:  // REF_FREQ_TO_PIX_FREQ
++			return pix(v);
++	}
++	return v;
++}
+ // 0170: what pipe 1 gets for pipe 0's register a (gScLock held): the unscaled value while the panel is scaled.
+ uint32_t mirVal(uint32_t a) {
+ 	if (gScOn && gScCur) {
+@@ -8186,6 +8224,20 @@ void mirror(bool ext = false) {
+ 	    (r(0x398b) >> 31) ? ", CONFIG_ERROR" : "");
+ 	// DPP1: clock as DPP0's, then DPP0's registers
+ 	w(0x42f0, r(0x4185));
++	DlgTiming dt {};  // 0171
++	{
++		uint32_t off[1] = {}, hb = r(OtgHBlank), vb = r(OtgVBlank);
++		dt.hT0 = r(OtgHTotal - Otg0Offset) + 1, dt.hT1 = r(OtgHTotal) + 1;
++		dt.hBe1 = hb >> 16 & 0x7fff, dt.vBe1 = vb >> 16 & 0x7fff, dt.vBs1 = vb & 0x7fff;
++		dt.p0 = r(Rate0 + 1), dt.p1 = r(Rate1 + 1), dt.dim0 = r(0x3b06);
++		bool wanted = !(nvramHex("rmb-hdmi-dlg", off, 1) == 1 && off[0] == 0);
++		auto clk = [](uint32_t p) { return p >= 25000000 && p <= 700000000; };
++		dt.ok = wanted && clk(dt.p0) && clk(dt.p1) && r(Rate0 + 2) == r(Rate1 + 2) && dt.hT0 > 800 && dt.hT0 < 8192 && dt.hT1 > 800 && dt.hT1 < 8192 && dt.dim0 &&
++		        dt.vBe1 && dt.vBe1 < dt.vBs1 && (r(OtgVStartup) & 0x3ff) <= dt.vBe1;
++		LOG("hdmiout: M: pipe 1's DLG timing %s: H_TOTAL %u / %u, blank end %u, lines %u-%u, pixel clock %u / %u Hz, modulo %u / %u, VSTARTUP %u",
++		    dt.ok ? "from OTG1 (0171)" : wanted ? "copied from pipe 0: OTG0 / OTG1 not as expected" : "copied from pipe 0 (rmb-hdmi-dlg=0)", dt.hT0, dt.hT1, dt.hBe1, dt.vBe1, dt.vBs1,
++		    dt.p0, dt.p1, r(Rate0 + 2), r(Rate1 + 2), r(OtgVStartup) & 0x3ff);
++	}
+ 	bool lk = gScOn && gScLock && scHdmi();  // 0170: no switch of pipe 0 in the middle of the copy
+ 	IOInterruptState is {};
+ 	if (lk)
+@@ -8196,7 +8248,7 @@ void mirror(bool ext = false) {
+ 	// HUBP1: clock as HUBP0's, then HUBP0/HUBPREQ0/HUBPRET0's registers (surface, pitch, tiling, viewport, DLG/TTU)
+ 	w(0x3b90, r(0x3ab4));
+ 	for (uint16_t a : MirHubp)
+-		w(a + 0xdc, mirVal(a));
++		w(a + 0xdc, dlgPipe1(dt, a, mirVal(a)));
+ 	uint64_t own = scaled && gopfb::gMode.fbBaseMc ? gopfb::gMode.fbBaseMc + gopfb::Fb1Offset : 0;  // 0170: fb1's own (black) screen
+ 	w(0x3ba7, own ? static_cast<uint32_t>(own >> 32) & 0xffff : r(0x3acb));
+ 	w(0x3ba6, own ? static_cast<uint32_t>(own) : r(0x3aca));
+@@ -8216,6 +8268,9 @@ void mirror(bool ext = false) {
+ 	upd(DpgControl, 1, 0);
+ 	// HUBP1 on, timed by OTG1 (VTG_SEL 1), unblanked
+ 	uint32_t c = (r(0x3ab3) & ~(0xf0u | 1u | (1u << 26) | (1u << 31))) | (1u << 4);
++	LOG("hdmiout: M: pipe 0 / 1: BLANK_OFFSET %x %x / %x %x, DST_DIMENSIONS %x / %x, REF_FREQ %x / %x, DELIVERY %x / %x, TTU %x / %x, PREFETCH %x / %x", r(0x3b04), r(0x3b05),
++	    r(0x3b04 + 0xdc), r(0x3b05 + 0xdc), r(0x3b06), r(0x3b06 + 0xdc), r(0x3b1d), r(0x3b1d + 0xdc), r(0x3b1b), r(0x3b1b + 0xdc), r(0x3aec), r(0x3aec + 0xdc), r(0x3b08),
++	    r(0x3b08 + 0xdc));  // 0171
+ 	w(0x3b8f, c | (1u << 31));  // + UNDERFLOW_CLEAR
+ 	w(0x3b8f, c);
+ 	// 0117b: the cursor as pipe 0 has it now (later changes go to both through curW)
+-- 
+2.50.1 (Apple Git-155)
+

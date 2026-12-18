@@ -1,0 +1,45 @@
+From 63224d55a5b40e8ea062f540cc11c8b60003e68f Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 00:52:47 +0700
+Subject: [PATCH] RembrandtGfx: no Apple error line for every transaction
+
+Since 0155 each call of the presenter printed "getVUpdateVBlankInterval()
+!!! Invalid TG (-1)", half of all log lines: while its +0xf0 (the time
+from vblank to vupdate) is 0 it asks the controller with the path's
+timing generator, which is -1 here. +0xf0 gets the length of the vertical
+blank when the presenter is made; it only goes into a time stamp that
+nothing reads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 2e0705e..8eecc50 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -11212,7 +11212,19 @@ bool presLive(bool forever) {
+ 		} info {f, q(f, 0x8a40), act, 0, 0, gamma};
+ 		gPresIface = iface;
+ 		gPresObj = reinterpret_cast<uint64_t (*)(void *)>(gfbPresCreate)(&info);
+-		LOG("preslive: createWithInfo = %s", gPresObj ? "a presenter" : "NULL");
++		// Patch 0168: +0xf0, the time from vblank to vupdate. While it is 0 every transaction asks the controller for it with the
++		// path's timing generator, which is -1 here, and that prints "getVUpdateVBlankInterval() !!! Invalid TG (-1)" each time.
++		// It only goes into a time stamp (+0x58) that nothing reads: the length of the vertical blank is near enough.
++		uint64_t blank = 0;
++		if (gPresObj) {
++			uint32_t a = gMode.vBlank & 0x7fff, b = (gMode.vBlank >> 16) & 0x7fff, act = a > b ? a - b : b - a, tot = gMode.vtot;
++			uint64_t ns = 1000000000000ULL / (gMode.milliHz ? gMode.milliHz : 60000);
++			ns = tot && act && act < tot ? ns * (tot - act) / tot : 500000;
++			nanoseconds_to_absolutetime(ns, &blank);
++			*reinterpret_cast<volatile uint64_t *>(gPresObj + 0xf0) = blank ? blank : 1;
++			blank = ns / 1000;
++		}
++		LOG("preslive: createWithInfo = %s; vblank to vupdate set to %llu us (0168)", gPresObj ? "a presenter" : "NULL", blank);
+ 	}
+ 	if (gPresObj) {
+ 		made = true;
+-- 
+2.50.1 (Apple Git-155)
+

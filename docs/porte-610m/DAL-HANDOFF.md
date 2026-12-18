@@ -214,6 +214,11 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
      writes no register; 0167 (`-rmbdalen`) sets `+0x8a38`, `+0x89a4 |= 0x200 | 4` and runs `reportCapabilities`
      (gopfb's `IOFBScalerInfo` kept): works. Left: variable refresh (0x80), the presenter in `+0x8a28`, power
      management (cannot be undone), HDCP upstream, `notifyFramebufferReady`.
+     0168: the presenter's `+0xf0` is set, so Apple no longer prints `Invalid TG (-1)` for every transaction. HDMI works
+     with all of these on (0167, 0168); scaled resolutions were refused while HDMI is connected until 0170. The scaled flips by Apple (0169,
+     `-rmbdalscflip`): work at 1600x900 and 1344x756. Scaled with HDMI connected, and HDMI plugged in while scaled (0170,
+     `-rmbdalschdmi`): works. 0171: the HDMI pipe has the monitor's own DLG timing (the first lines were black before).
+     `0172` (`-rmbdalcursc`): Apple's cursor while scaled too; the DAL wants positions in the panel's pixels and turns them into the surface's, so they are rounded up to come back exactly, checked dry before each takeover. Works at 1600x900 and 1344x756, with HDMI connected. Next: HDMI's (fb 1) flips and cursor.
      Night Shift needs linearization, matrix and gamma together. `rmb-dal=I` refuses
      while `-rmbdalvbl` is on (0153): it would unregister the live interrupts. Do not route a function with a RIP-relative instruction in its first bytes when its original is needed.
 

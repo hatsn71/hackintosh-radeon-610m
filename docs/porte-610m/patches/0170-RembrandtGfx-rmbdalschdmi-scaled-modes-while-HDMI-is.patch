@@ -1,0 +1,120 @@
+From 87bed6b19c1a236953f68568dec5f205bc573df3 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 01:14:59 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalschdmi, scaled modes while HDMI is
+ connected
+
+The refusal of a scaled mode with HDMI connected (0148) came after macOS
+had moved the HDMI display, so the two displays overlapped and macOS'
+display services could crash. A switch writes pipe 0 only, so it is
+accepted now while fb 1 is the HDMI display. HDMI plugged in while the
+panel is scaled gets pipe 0's unscaled values and fb 1's own cleared
+screen; the copy runs under the scaler's lock. Without the switch nothing
+changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 54 ++++++++++++++++++++++++++++++------
+ 1 file changed, 46 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 0763589..9b23242 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5307,6 +5307,16 @@ ScaleProg gScProg[ScProgMax];
+ volatile uint32_t gScProgN, gScCur, gScTgt, gScPitch, gScSkipped, gScSwitches, gScWatch;
+ volatile bool gScForce;
+ uint32_t gScLogged, gScUf, gScUfLast;
++// Patch 0170 (-rmbdalschdmi, with -rmbdalscale and -rmbhdmiout): the panel scaled while HDMI is a display of its own (X).
++// The refusal of 0148 reached macOS too late: it had already put the HDMI display next to a panel of the smaller width,
++// and the two overlapped. Pipe 1 has registers, surface and cursor of its own, so a switch of pipe 0 does not touch it;
++// plugged in while the panel is scaled, pipe 1 gets pipe 0's unscaled values (gScProg[0]) in place of the current ones.
++bool scHdmi() {
++	static int on = -1;
++	if (on < 0)
++		on = checkKernelArgument("-rmbdalschdmi") ? 1 : 0;
++	return on == 1;
++}
+ uint32_t scW() { return gScOn && gScTgt ? gScProg[gScTgt].w : gMode.w; }
+ uint32_t scH() { return gScOn && gScTgt ? gScProg[gScTgt].h : gMode.h; }
+ uint32_t floatInt(uint32_t b) {  // a positive float's integer part, without the FPU
+@@ -5961,7 +5971,9 @@ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	if (dalE(fb) && mode != ModeOffline) {  // 0141: any mode with the kept timing, as a no-op
+ 		bool same = sameMode(fb, mode);
+ 		uint32_t sc = same || !dalS(fb) ? 0 : scaleIndex(fb, mode);
+-		bool ok = depth == 0 && (same || (sc && !gHdmiMirror && !gFb1Online));  // 0148: scaled only without HDMI
++		for (int i = 0; sc && scHdmi() && gHdmiMirror && i < 150; i++)  // 0170: HDMI is being set up (about 0.2 s)
++			IOSleep(10);
++		bool ok = depth == 0 && (same || (sc && !gHdmiMirror && (scHdmi() || !gFb1Online)));  // 0148: scaled only without HDMI; 0170
+ 		if (dalS(fb) && (sc || gScTgt)) {
+ 			static uint32_t sn;
+ 			if (sn++ < 40)
+@@ -8135,8 +8147,21 @@ void unmirror(const char *why) {
+ 	gMirrorWrites = false;
+ 	LOG("hdmiout: mirror off (%s)", why);
+ }
+-void mirror() {
+-	if (gScOn && (gScCur || gScTgt)) {  // 0148: pipe 1 is set up as a copy of pipe 0
++// 0170: what pipe 1 gets for pipe 0's register a (gScLock held): the unscaled value while the panel is scaled.
++uint32_t mirVal(uint32_t a) {
++	if (gScOn && gScCur) {
++		if (a == 0x41bb)  // SCL_MODE: bypass
++			return 0;
++		if (a == 0x3ac7)  // the pitch of fb1's surfaces
++			return gopfb::gMode.rowBytes / 4 - 1;
++		for (uint32_t k = 0; k < gScRegN; k++)
++			if (gScReg[k] == a)
++				return gScProg[0].v[k];
++	}
++	return r(a);
++}
++void mirror(bool ext = false) {
++	if (gScOn && (gScCur || gScTgt) && !(ext && scHdmi())) {  // 0148: pipe 1 is set up as a copy of pipe 0
+ 		LOG("hdmiout: refused: the panel is on a scaled resolution; choose 1920x1080 first");
+ 		return;
+ 	}
+@@ -8161,14 +8186,25 @@ void mirror() {
+ 	    (r(0x398b) >> 31) ? ", CONFIG_ERROR" : "");
+ 	// DPP1: clock as DPP0's, then DPP0's registers
+ 	w(0x42f0, r(0x4185));
++	bool lk = gScOn && gScLock && scHdmi();  // 0170: no switch of pipe 0 in the middle of the copy
++	IOInterruptState is {};
++	if (lk)
++		is = IOSimpleLockLockDisableInterrupt(gScLock);
++	uint32_t scaled = gScOn ? gScCur : 0;
+ 	for (uint16_t a : MirDpp)
+-		w(a + 0x16b, r(a));
++		w(a + 0x16b, mirVal(a));
+ 	// HUBP1: clock as HUBP0's, then HUBP0/HUBPREQ0/HUBPRET0's registers (surface, pitch, tiling, viewport, DLG/TTU)
+ 	w(0x3b90, r(0x3ab4));
+ 	for (uint16_t a : MirHubp)
+-		w(a + 0xdc, r(a));
+-	w(0x3ba7, r(0x3acb));
+-	w(0x3ba6, r(0x3aca));
++		w(a + 0xdc, mirVal(a));
++	uint64_t own = scaled && gopfb::gMode.fbBaseMc ? gopfb::gMode.fbBaseMc + gopfb::Fb1Offset : 0;  // 0170: fb1's own (black) screen
++	w(0x3ba7, own ? static_cast<uint32_t>(own >> 32) & 0xffff : r(0x3acb));
++	w(0x3ba6, own ? static_cast<uint32_t>(own) : r(0x3aca));
++	if (lk)
++		IOSimpleLockUnlockEnableInterrupt(gScLock, is);
++	if (scaled)
++		LOG("hdmiout: M: the panel is scaled (%ux%u): pipe 1 set up unscaled: viewport %x, ratio %x, SCL_MODE %x, pitch %x", gScProg[scaled].w, gScProg[scaled].h,
++		    r(0x3aaa + 0xdc), r(0x41c0 + 0x16b), r(0x41bb + 0x16b), r(0x3ac7 + 0xdc));
+ 	// MPCC1: DPP1 alone -> OPP1; MPC_OUT1 from MPCC1
+ 	w(0x9021, 0xf);
+ 	w(0x9023, r(0x9003));
+@@ -8230,8 +8266,10 @@ void extend() {
+ 		    t.vA, gopfb::gMode.rowBytes, gopfb::gMode.h);
+ 		return;
+ 	}
++	if (gScOn && scHdmi() && (gScCur || gScTgt))  // 0170: pipe 1 starts on it
++		zeroVram(static_cast<uint32_t>(gopfb::Fb1Offset), t.hA * 4 * t.vA);
+ 	if (!gHdmiMirror)
+-		mirror();
++		mirror(true);
+ 	if (!gHdmiMirror) {
+ 		LOG("hdmiout: X refused: pipe 1 not set up");
+ 		return;
+-- 
+2.50.1 (Apple Git-155)
+
