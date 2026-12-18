@@ -1,0 +1,282 @@
+From 1ff83307082603c62e00ea3688e9dfe6521c6072 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:10:57 +0700
+Subject: [PATCH 154/157] RembrandtGfx: rmb-dal=C, Apple's colours on the panel
+ for 15 s
+
+Only the colour values of the dry presenter run go to the hardware: OGAM
+RAM A written in bypass with an index per word and read back, gamut remap
+and PRE_DEGAM. daldry::write() no longer reads MPCC_OGAM_LUT_DATA, whose
+read moves the index (the cause of 0131's wrong colours). Run: 0 of 155
+words wrong, Night Shift orange on the panel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 186 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 172 insertions(+), 14 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 99fad65..1b33a43 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -817,7 +817,9 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	}
+ 	if (gAuxEmu && hw >= Aux0 && hw <= AuxData)
+ 		auxWrite(hw, val);  // 0097
+-	uint32_t cur = inPhy(hw) ? 0xdeadu : mmioRead(hw), out = val;
++	// 0154: MPCC_OGAM_LUT_DATA moves LUT_INDEX on a read too: read before every live write in 0131, each word landed two
++	// places further and the colours went wrong
++	uint32_t cur = inPhy(hw) || hw == 0x9102 ? 0xdeadu : mmioRead(hw), out = val;
+ 	if (auto k = fieldKind(hw); k != Fields::None)
+ 		out = fieldsToHw(k, hw, val, cur);
+ 	if (hw == DmcubInbox1Wptr)
+@@ -2819,7 +2821,7 @@ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
+ void dalVblTest();  // 0151
+-void dalPresenterProbe();  // 0153
++void dalPresenterProbe(bool show);  // 0153, 0154
+ void dalSetModeProbe(bool show);  // 0145, after gopfb (0146: show = the 5 s scaler test after it)
+ namespace {
+ namespace daldry {
+@@ -2861,7 +2863,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2876,8 +2878,8 @@ void watch(void *, wait_result_t) {
+ 			dalAppleFbProbe(v == 'a' ? 0 : 2);
+ 			continue;
+ 		}
+-		if (v == 'T') {  // 0153
+-			dalPresenterProbe();
++		if (v == 'T' || v == 'C') {  // 0153, 0154
++			dalPresenterProbe(v == 'C');
+ 			continue;
+ 		}
+ 		if (v == 'V') {  // 0151
+@@ -9739,11 +9741,154 @@ void vblTick(uint32_t tick) {
+ 		LOG("vblirq: %u vupdate and %d vblank interrupts so far, timer ticks %u, stalls %u", n, gVblC[0].n, tick, gVblStalls);
+ 	}
+ }
++// Patch 0154 (rmb-dal=C): gopfb off, step 5: the colours Apple's presenter asks for, on the panel. From the dry run of the
++// Night Shift transaction (gRec[w0..w1)) only the colour values are used: the gamma table of MPCC_OGAM0 RAM A, the matrix of
++// DPP0's gamut remap and DPP0's sRGB linearization; the plane update around them stays out. The table is written while
++// the block is in bypass, every word with its own index, and read back for all three colours before it is used.
++// Phase 1 (5 s): linearization and gamma, no matrix: they undo each other, so the picture must not change.
++// Phase 2 (10 s): with the matrix: warm. Then everything as it was.
++void colourShow(uint32_t w0, uint32_t w1) {
++	constexpr uint32_t Ctl = 0x9100, Index = 0x9101, Data = 0x9102, LutCtl = 0x9103, Reg0 = 0x9104, RegN = 0x23, Degam = 0x41ad, Remap = 0x41ee, Mat0 = 0x41ef,
++			   MemPwr = 0x900c, WordN = 256;
++	struct Work {
++		uint32_t word[WordN], reg[RegN], regWas[RegN], mat[6], matWas[6];
++		bool hasReg[RegN];
++	};
++	auto w = static_cast<Work *>(IOMalloc(sizeof(Work)));
++	if (!w)
++		return;
++	bzero(w, sizeof(*w));
++	uint32_t n = 0, starts = 0, idx = 0, lut = 7, ctl = 0, degam = 0, remap = 0, mats = 0, regs = 0, odd = 0;
++	for (uint32_t i = w0; i < w1 && i < daldry::RecN; i++) {
++		auto &e = daldry::gRec[i];
++		uint32_t h = e.hw;
++		if (h == Ctl)
++			ctl = e.out;
++		else if (h == LutCtl)
++			lut = e.out;
++		else if (h == Index)
++			starts++, idx = e.out;
++		else if (h == Data) {
++			if (idx != n || n >= WordN)
++				odd++;
++			else
++				w->word[n++] = e.out & 0x3ffff, idx++;
++		} else if (h >= Reg0 && h < Reg0 + RegN) {
++			regs += !w->hasReg[h - Reg0];
++			w->hasReg[h - Reg0] = true, w->reg[h - Reg0] = e.out;
++		} else if (h >= 0x9127 && h <= 0x9149)
++			odd++;  // RAM B
++		else if (h == Degam)
++			degam = e.out;
++		else if (h == Remap)
++			remap = e.out;
++		else if (h >= Mat0 && h < Mat0 + 6)
++			w->mat[h - Mat0] = e.out, mats |= 1u << (h - Mat0);
++	}
++	uint32_t ctlWas = mmioRead(Ctl), degamWas = mmioRead(Degam), remapWas = mmioRead(Remap), pwr = mmioRead(MemPwr);
++	LOG("colour: recorded: %u table words in %u runs, %u curve registers, OGAM %x, LUT control %x, linearization %x, matrix %x (parts %x), unexpected %u; on the panel: OGAM %x, "
++	    "linearization %x, matrix %x, memory power %x, OTG0 lock %x",
++	    n, starts, regs, ctl, lut, degam, remap, mats, odd, ctlWas, degamWas, remapWas, pwr, mmioRead(daldry::Otg0Lock));
++	if (odd || starts != 1 || n < 100 || regs < 12 || (ctl & 3) != 2 || (lut & 7) != 7 || (lut & 0x40) || (degam & 3) != 1 || (remap & 3) != 1 || mats != 0x3f || (ctlWas & 3) ||
++	    (degamWas & 3) || (remapWas & 3) || (mmioRead(daldry::Otg0Lock) & 1)) {
++		LOG("colour: refused: the record or the pipe is not what the test expects; nothing written");
++		IOFree(w, sizeof(*w));
++		return;
++	}
++	// --- the table, while the block is in bypass
++	daldry::liveWrite(MemPwr, (pwr & ~3u) | 4);  // no forced sleep, no automatic one
++	for (int i = 0; i < 100 && (mmioRead(MemPwr) & 0x300); i++)
++		IODelay(10);
++	daldry::liveWrite(LutCtl, lut);
++	for (uint32_t i = 0; i < n; i++) {
++		daldry::liveWrite(Index, i);
++		daldry::liveWrite(Data, w->word[i]);
++	}
++	uint32_t bad[3] {}, shown = 0;
++	for (uint32_t c = 0; c < 3; c++) {
++		daldry::liveWrite(LutCtl, (lut & ~0x18u) | c << 3);  // READ_COLOR_SEL
++		for (uint32_t i = 0; i < n; i++) {
++			daldry::liveWrite(Index, i);
++			uint32_t v = mmioRead(Data) & 0x3ffff;
++			if (v != w->word[i]) {
++				bad[c]++;
++				if (shown++ < 12)
++					LOG("colour: table word %u, colour %u: wrote %x, reads %x", i, c, w->word[i], v);
++			}
++		}
++	}
++	daldry::liveWrite(LutCtl, lut);
++	daldry::liveWrite(Index, 0);
++	LOG("colour: the gamma table read back: %u / %u / %u of %u words wrong; memory power %x", bad[0], bad[1], bad[2], n, mmioRead(MemPwr));
++	if (bad[0] || bad[1] || bad[2]) {
++		LOG("colour: refused: the table is not in the RAM; it stays in bypass, the panel was not touched");
++		daldry::liveWrite(MemPwr, pwr & 0x37);
++		IOFree(w, sizeof(*w));
++		return;
++	}
++	for (uint32_t k = 0; k < RegN; k++)
++		w->regWas[k] = mmioRead(Reg0 + k);
++	for (uint32_t k = 0; k < 6; k++)
++		w->matWas[k] = mmioRead(Mat0 + k);
++	auto lock = [] {
++		daldry::liveWrite(daldry::Otg0Lock, 1);
++		for (int i = 0; i < 100 && !(mmioRead(daldry::Otg0Lock) & 0x100); i++)
++			IODelay(1);
++	};
++	auto state = [&](const char *what) {
++		IOSleep(60);
++		LOG("colour: %s: OGAM %x, linearization %x, matrix %x, HUBP0 CNTL %x, OTG0 lock %x", what, mmioRead(Ctl), mmioRead(Degam), mmioRead(Remap), mmioRead(0x3ab3),
++		    mmioRead(daldry::Otg0Lock));
++	};
++	LOG("colour: phase 1: linearization and gamma for 5 s, the picture must not change; if the log stops here, the machine hung");
++	daldry::dsync(3000);
++	lock();
++	for (uint32_t k = 0; k < RegN; k++)
++		if (w->hasReg[k])
++			daldry::liveWrite(Reg0 + k, w->reg[k]);
++	daldry::liveWrite(Degam, degam);
++	daldry::liveWrite(Ctl, ctl & 0xf);
++	daldry::liveWrite(daldry::Otg0Lock, 0);
++	state("phase 1 on");
++	IOSleep(5000);
++	LOG("colour: phase 2: with Night Shift's matrix for 10 s, warm colours");
++	lock();
++	for (uint32_t k = 0; k < 6; k++)
++		daldry::liveWrite(Mat0 + k, w->mat[k]);
++	daldry::liveWrite(Remap, remap & 3);
++	daldry::liveWrite(daldry::Otg0Lock, 0);
++	state("phase 2 on");
++	IOSleep(10000);
++	state("phase 2 after 10 s");
++	lock();
++	daldry::liveWrite(Remap, remapWas & 3);
++	daldry::liveWrite(Degam, degamWas);
++	daldry::liveWrite(Ctl, ctlWas & 0xf);
++	daldry::liveWrite(daldry::Otg0Lock, 0);
++	state("off");
++	if ((mmioRead(Ctl) & 3) || (mmioRead(Degam) & 3) || (mmioRead(Remap) & 3)) {
++		LOG("colour: not off yet: written again without the lock");
++		daldry::liveWrite(Remap, remapWas & 3);
++		daldry::liveWrite(Degam, degamWas);
++		daldry::liveWrite(Ctl, ctlWas & 0xf);
++		state("off again");
++	}
++	for (uint32_t k = 0; k < RegN; k++)  // out of use now
++		if (w->hasReg[k])
++			daldry::liveWrite(Reg0 + k, w->regWas[k]);
++	for (uint32_t k = 0; k < 6; k++)
++		daldry::liveWrite(Mat0 + k, w->matWas[k]);
++	daldry::liveWrite(MemPwr, pwr & 0x37);
++	LOG("colour: everything as before");
++	IOFree(w, sizeof(*w));
++	daldry::dsync(2000);
++}
++
+ // Patch 0153 (rmb-dal=T): gopfb off, step 5: Apple's AmdFbPresenter, dry. A presenter of our own (not stored in fb +0x8a28, no
+ // interrupts registered, no 'txni' callback, so macOS hears nothing) gets copies of macOS' transactions inside the dry
+ // window: the one as it is now, the Night Shift one when seen, and a neutral one, which also leaves the DAL's state neutral.
+ // What it would write is listed. The PSR service (iface +0x468) is hidden meanwhile: its call goes to the panel over AUX.
+-void step5Presenter() {
++void step5Presenter(bool show) {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
+ 	auto vfn = [&](uint64_t o, uint32_t slot) { return q(q(o, 0), slot); };
+@@ -9792,7 +9937,8 @@ void step5Presenter() {
+ 	if (pres) {
+ 		uint32_t fl = u(act, 0xe4);
+ 		memcpy(save, reinterpret_cast<void *>(gamma + 0xc), InfoN);
+-		auto ask = [&](const char *what, TxnCap *t) {
++		uint32_t kept0 = 0, kept1 = 0;  // 0154
++		auto ask = [&](const char *what, TxnCap *t, bool keep = false) {
+ 			uint32_t have = 0x70 | (t->flip[5] ? 1 : 0);  // flip +5 = 0 is the "legacy" flip, straight to the registers
+ 			t->txn[0] = have | (t->txn[0] & 4);
+ 			t->txn[2] = reinterpret_cast<uint64_t>(t->flip);
+@@ -9816,17 +9962,23 @@ void step5Presenter() {
+ 			    "%u DMUB, %u VBIOS, %u AUX",
+ 			    what, ran ? "=" : "NOT RUN", rr, q(pres, 0xd8), q(pres, 0xe8), u(gamma, 0xc) >> 8 & 0xff, u(gamma, 0x20) & 0xffff, u(gamma, 0x1c) & 0xffff,
+ 			    u(gamma, 0x24 + 128 * 4), c.writes, c.iri, c.cmds, c.tables, c.aux);
+-			recSummary(what, w0, daldry::gRecN, 900);
+-			daldry::gRecN = w0;
++			recSummary(what, w0, daldry::gRecN, show ? 60 : 900);
++			kept0 = w0, kept1 = ran && !rr ? daldry::gRecN : w0;
++			if (!keep)
++				daldry::gRecN = w0;
+ 			*reinterpret_cast<volatile uint64_t *>(pres + 0xd8) = 0;  // what its vupdate handler would retire
+ 			*reinterpret_cast<volatile uint64_t *>(pres + 0xe8) = 0;
+ 		};
+-		ask("macOS now", now);
+-		if ((warm->have & 0x71) == 0x71) {
++		bool ns = (warm->have & 0x71) == 0x71;
++		if (ns)
+ 			memcpy(warm->flip, now->flip, sizeof(warm->flip));
+-			ask("Night Shift", warm);
+-		} else
++		else
+ 			LOG("dalpres: no Night Shift colours seen since boot: not asked");
++		if (!show) {
++			ask("macOS now", now);
++			if (ns)
++				ask("Night Shift", warm);
++		}
+ 		bzero(now->csc, sizeof(now->csc));
+ 		now->csc[0] = now->csc[5] = now->csc[10] = 0x3f800000;  // 1.0
+ 		now->lin[6] = 0x20;                                     // as macOS' first transaction
+@@ -9845,6 +9997,12 @@ void step5Presenter() {
+ 			now->gam[7 + i * 4] = 0;
+ 		}
+ 		ask("neutral", now);
++		if (show && ns) {  // 0154: after the neutral one, so that the DAL asks for every colour register; then neutral again
++			ask("Night Shift", warm, true);
++			colourShow(kept0, kept1);
++			daldry::gRecN = kept0;
++			ask("neutral", now);
++		}
+ 		memcpy(reinterpret_cast<void *>(gamma + 0xc), save, InfoN);
+ 		*reinterpret_cast<volatile uint32_t *>(act + 0xe4) = fl;
+ 		WinCount c {};
+@@ -9870,7 +10028,7 @@ void step5Presenter() {
+ }
+ }  // namespace gopfb
+ 
+-void dalPresenterProbe() { gopfb::step5Presenter(); }  // 0153
++void dalPresenterProbe(bool show) { gopfb::step5Presenter(show); }  // 0153
+ void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+ void dalSetModeProbe(bool show) { gopfb::step4Probe(show); }  // 0145
+-- 
+2.50.1 (Apple Git-155)
+

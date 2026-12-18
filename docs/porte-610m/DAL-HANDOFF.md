@@ -171,6 +171,22 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
   4. Apple's `setDisplayMode` (it sets up framebuffer memory of its own, `updateResourceConfiguration`, then the
      DAL mode set): needs the aperture, flips (`AmdFbPresenter`) and cursor moved to Apple's together.
   5. Interrupts (`'vbl '` from OTG0's real vblank through IH instead of the timer), then gopfb's remaining routes.
+     Order: vblank / vupdate interrupts, `AmdFbPresenter` (flips, colour matrix, gamma, linearization: all in the
+     `'amtr'` transactions, not in `setGammaTable`), cursor, aperture, then brightness, AGDC and `enableController`.
+     0150 (`rmb-dal=I`) asked interrupts and gamma dry; 0151 (`rmb-dal=V`) ran the interrupts live for
+     10 s: 602 / 602 / 602 with gopfb's ticks. 0152 (`-rmbdalvbl`) keeps them on and gives macOS Apple's
+     `'vbl '`: works (short run; sleep/wake not tested). 0153 (`rmb-dal=T`) ran `AmdFbPresenter` dry: works,
+     a flip alone is 12 writes. 0154 (`rmb-dal=C`): Night Shift's colours live for
+     15 s, right on the panel, with the gamma table written properly (reading
+     `MPCC_OGAM_LUT_DATA` moves its index: that spoiled 0131). 0155 (`rmb-dal=R`): the
+     presenter live for 60 s, filtered by register: 3149 of 3149 flips right and 648 colour changes
+     in two runs, no errors, Night Shift looks right. 0156 (`-rmbdalpres`): for good
+     from boot, works, also across scaled resolutions (short run). 0157 (`-rmbdaltxni`): `'txni'` is Apple's
+     event, fired from the vupdate interrupt once the flip is taken; the presenter's own vupdate handler and its
+     post surface update are not run. Works: 19529 of 19529 retired by the interrupt in 11 min, 0 by the timer,
+     at most one frame after the transaction; smooth movement (sleep/wake, HDMI not tested). Next: the cursor.
+     Night Shift needs linearization, matrix and gamma together. `rmb-dal=I` refuses
+     while `-rmbdalvbl` is on (0153): it would unregister the live interrupts. Do not route a function with a RIP-relative instruction in its first bytes when its original is needed.
 
 ## Safety rules learned the hard way
 

@@ -1,0 +1,551 @@
+From 37b1c33734b00f0f1ec48f3bac75de9e681a72f0 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:10:57 +0700
+Subject: [PATCH 155/157] RembrandtGfx: rmb-dal=R, macOS' flips and colours
+ through Apple's presenter for 60 s
+
+The presenter is asked inside setAttribute('amtr'); a register filter lets
+through only the OTG0 lock, surface address, FLIP_CONTROL, PRE_DEGAM, gamut
+remap and MPCC_OGAM0. HUBP0 is checked after every flip, gopfb puts it right
+otherwise. Runs: 3149 of 3149 flips right, 648 colour changes, no errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 442 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 440 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 1b33a43..d18335d 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -445,6 +445,8 @@ bool gAuxEmu;  // 0097: AUX0 served by the kext (rmb-dal=m)
+ bool gTrail;
+ bool (*gPreemptOn)();
+ boolean_t (*gIntrOn)();
++vm_offset_t (*gStackLeft)();         // 0155
++boolean_t (*gTryLock)(IOLock *);
+ uintptr_t gSp0;
+ uint32_t gSpMax, gTrailLines;
+ bool gSpWatch;  // 0145: write() follows the stack depth (gSp0, gSpMax) without the trail
+@@ -665,6 +667,8 @@ void auxWrite(uint32_t hw, uint32_t val) {
+ 		auxGo(val);
+ 	}
+ }
++extern volatile bool gPres;  // 0155
++bool presReg(uint32_t hw);
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
+ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v);
+ // 0128: the Apple callers of a register access in trail mode: the return addresses on the frame-pointer
+@@ -709,6 +713,8 @@ bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
+ }
+ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	OSIncrementAtomic(&gReads);
++	if (gPres && presReg(hw))
++		return false;  // 0155: what the presenter writes for real it also reads for real
+ 	if (dal >= PgFirst && dal <= PgLast && isPgStatus(dal - Seg2)) {
+ 		uint32_t cfg;
+ 		if (get(remapFwd(dal - 1), cfg)) {
+@@ -808,6 +814,72 @@ void liveWrite(uint32_t hw, uint32_t v) {
+ 	mmioWrite(hw, v);
+ 	gLiveReg = ~0u;
+ }
++// Patch 0155 (rmb-dal=R): Apple's presenter live. Its window lets through only what a flip and the colours are made of, by
++// register; the rest (the plane update around new colours with the MPC mux and DPG, the watermarks, DMUB commands) stays
++// in the shadow as in a dry run. Nothing is recorded or logged: this runs for every frame under the accelerator's locks.
++//   OTG0's update lock; HUBPREQ0 surface address and FLIP_CONTROL, only when the transaction has a flip; PRE_DEGAM; CM0's gamut
++//   remap, both sets; MPCC_OGAM0 control, index, data, curve registers of both RAMs; its memory power (kept on)
++struct PresKept {
++	uint32_t hw, was, out, n;
++};
++volatile bool gPres;  // the window is the live presenter's
++bool gPresFlip;
++uint32_t gPresIdx, gPresLiveN, gPresKeptN, gPresCmds, gPresImm, gPresOtherN, gPresSpMin = ~0u;
++PresKept gPresOther[64];  // registers left out although the DAL wanted another value
++bool presReg(uint32_t hw) {
++	if (hw == Otg0Lock || hw == 0x41ad || (hw >= 0x41ee && hw <= 0x41fa) || (hw >= 0x9100 && hw <= 0x9149) || hw == 0x900c)
++		return true;
++	return gPresFlip && (hw == 0x3aca || hw == 0x3acb || hw == 0x3adb);
++}
++void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
++	if (kind == KDal && presReg(hw)) {
++		gPresLiveN++;
++		if (hw == 0x9102) {  // every word of the gamma table with its own index (0154)
++			liveWrite(0x9101, gPresIdx++ & 0x1ff);
++			liveWrite(hw, val);
++			return;
++		}
++		if (hw == 0x9101)
++			gPresIdx = val & 0x1ff;
++		else if (hw == 0x900c)
++			val = (val & 0x34) | 4;  // no forced sleep, no automatic one
++		else if (hw == 0x3adb && (val & 2))
++			gPresImm++;
++		liveWrite(hw, val);
++		return;
++	}
++	gPresKeptN++;
++	if (hw == DmcubInbox1Wptr) {
++		put(hw, val);
++		gWptr = val, gHaveWptr = true, gPresCmds++;
++		return;
++	}
++	uint32_t sh = val;
++	if (gAuxEmu && hw >= Aux0 && hw <= AuxData) {
++		auxWrite(hw, val);
++		if (hw == AuxSwCtl)
++			sh &= ~1u;
++		else if (hw == AuxInt)
++			sh &= ~2u;
++		else if (hw == AuxArb && (val & 0x20000))
++			sh &= ~0x30000u;
++	}
++	put(hw, sh);
++	if (inPhy(hw))
++		return;
++	uint32_t cur = mmioRead(hw), out = val;
++	if (auto k = fieldKind(hw); k != Fields::None)
++		out = fieldsToHw(k, hw, val, cur);
++	if (cur == out)
++		return;
++	for (uint32_t i = 0; i < gPresOtherN; i++)
++		if (gPresOther[i].hw == hw) {
++			gPresOther[i].was = cur, gPresOther[i].out = out, gPresOther[i].n++;
++			return;
++		}
++	if (gPresOtherN < arrsize(gPresOther))
++		gPresOther[gPresOtherN++] = {hw, cur, out, 1};
++}
+ // A write in the window: shadowed and recorded, never written (0131: unless live, see above).
+ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	if (gSpWatch) {  // 0145
+@@ -815,6 +887,10 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 		if (d > gSpMax && d < 0x10000)
+ 			gSpMax = d;
+ 	}
++	if (gPres) {  // 0155
++		presWrite(kind, hw, val);
++		return;
++	}
+ 	if (gAuxEmu && hw >= Aux0 && hw <= AuxData)
+ 		auxWrite(hw, val);  // 0097
+ 	// 0154: MPCC_OGAM_LUT_DATA moves LUT_INDEX on a read too: read before every live write in 0131, each word landed two
+@@ -2822,6 +2898,7 @@ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
+ void dalVblTest();  // 0151
+ void dalPresenterProbe(bool show);  // 0153, 0154
++void dalPresenterLive();  // 0155
+ void dalSetModeProbe(bool show);  // 0145, after gopfb (0146: show = the 5 s scaler test after it)
+ namespace {
+ namespace daldry {
+@@ -2863,7 +2940,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s (0155)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2882,6 +2959,10 @@ void watch(void *, wait_result_t) {
+ 			dalPresenterProbe(v == 'C');
+ 			continue;
+ 		}
++		if (v == 'R') {  // 0155
++			dalPresenterLive();
++			continue;
++		}
+ 		if (v == 'V') {  // 0151
+ 			dalVblTest();
+ 			continue;
+@@ -2973,6 +3054,10 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gIntrOn = reinterpret_cast<boolean_t (*)()>(patcher.solveSymbol(KernelPatcher::KernelID, "_ml_get_interrupts_enabled"));
+ 	patcher.clearError();
++	daldry::gStackLeft = reinterpret_cast<vm_offset_t (*)()>(patcher.solveSymbol(KernelPatcher::KernelID, "_OSKernelStackRemaining"));  // 0155
++	patcher.clearError();
++	daldry::gTryLock = reinterpret_cast<boolean_t (*)(IOLock *)>(patcher.solveSymbol(KernelPatcher::KernelID, "_IOLockTryLock"));
++	patcher.clearError();
+ 	LOG("daldry: mode set (rmb-dal=s/f): initializeDisplayPath %s, updateDisplayPathTiming %s, setDisplayMode %s, notify %s; "
+ 	    "plane (f): prepareDalDisplaySurfaceParameters %s, updateSurfaceInfo %s",
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+@@ -4754,6 +4839,7 @@ void capNote(const uint64_t *t) {
+ 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ 	gCapSeq = gCapSeq + 1;
+ }
++bool presTxn(const uint64_t *t);  // 0155
+ bool capRead(TxnCap *to, const TxnCap &from) {
+ 	for (int i = 0; i < 50; i++, IOSleep(1)) {
+ 		uint32_t a = gCapSeq;
+@@ -8676,7 +8762,10 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 		}
+ 		if (gFlipOn && i == 0 && gMode.ok && gMode.fbBaseMc && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {
+ 			gFlipPtr = t[2] + 8;
+-			gopFlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
++			if (!presTxn(t))  // 0155
++				gopFlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
++		} else if (i == 0) {
++			presTxn(t);  // 0155: colours alone
+ 		}
+ 		if (i >= 0 && i < 4) {  // 0121
+ 			SInt32 k = OSIncrementAtomic(&gAmtrFb[i]);
+@@ -10026,8 +10115,357 @@ void step5Presenter(bool show) {
+ 	LOG("dalpres: done");
+ 	daldry::dsync(2000);
+ }
++
++// Patch 0155 (rmb-dal=R): gopfb off, step 5: macOS' flips and colours through Apple's AmdFbPresenter, live, for 60 s. A presenter
++// of our own as in 0153, but its window is the live one (daldry::presWrite) and it is asked where Apple asks it, inside
++// setAttribute('amtr'). 'txni' still comes from gopfb's tick, so the presenter's own queue is emptied before every ask.
++// After a flip HUBP0 must hold macOS' surface; if not (the DAL writes the address only when it changed for it, or refused),
++// gopfb writes it as before. Scaled resolutions and the HDMI mirror keep gopfb's flips; their colours are Apple's.
++// New colours cost much more than a flip: when the caller's stack or the time they take does not allow it, they are
++// asked for from this test's own thread. Afterwards the colour blocks are in bypass again and gopfb flips alone.
++struct PresStat {
++	volatile uint32_t calls, flips, fixed, gop, busy, ctx, colHere, colOwn, errs, stuck, slow;
++	volatile uint32_t flags, rr, stackMin;
++	volatile uint64_t nsFlip, nsFlipMax, nsColMax;
++};
++PresStat gPS;
++volatile bool gPresOn;
++volatile uint32_t gPresOwed;  // colour parts macOS sent and Apple's presenter has not taken yet
++uint64_t gPresObj, gPresIface;
++uint32_t gPresNeedFlip, gPresNeedCol;  // stack
++bool gPresColSlow;
++constexpr uint64_t StackPat = 0x5aa5c33c0ff0a55aULL;
++// The unused part of this thread's stack filled, and how deep a call went below this frame.
++__attribute__((noinline)) uintptr_t stackPaint() {
++	auto sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++	uint64_t rem = daldry::gStackLeft();
++	if (rem < 4096 || rem > 0x10000)
++		return 0;
++	uintptr_t low = (sp - rem + 256) & ~7ULL, high = (sp - 1024) & ~7ULL;
++	for (auto p = reinterpret_cast<volatile uint64_t *>(low); p < reinterpret_cast<volatile uint64_t *>(high); p++)
++		*p = StackPat;
++	return low;
++}
++__attribute__((noinline)) uint32_t stackDepth(uintptr_t low) {
++	auto sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)), p = low;
++	while (p < sp && *reinterpret_cast<volatile uint64_t *>(p) == StackPat)
++		p += 8;
++	return static_cast<uint32_t>(sp - p);
++}
++// One transaction with the given parts, live (gWinLock held, the window free).
++uint32_t presCall(TxnCap *c, uint32_t flags, uint64_t &ns) {
++	static uint64_t txn[0x44];
++	bzero(txn, sizeof(txn));
++	txn[0] = flags;
++	txn[1] = (c->txn[1] & 0xffffffff) | 1;
++	if (flags & 1)
++		txn[2] = reinterpret_cast<uint64_t>(c->flip);
++	if (flags & 0x10)
++		txn[6] = reinterpret_cast<uint64_t>(c->csc);
++	if (flags & 0x20)
++		txn[7] = reinterpret_cast<uint64_t>(c->gam);
++	if (flags & 0x40)
++		txn[8] = reinterpret_cast<uint64_t>(c->lin);
++	auto at = [](uint64_t a) { return reinterpret_cast<volatile uint64_t *>(a); };
++	*at(gPresObj + 0xd8) = 0;  // the one before was retired by gopfb's 'txni'
++	*at(gPresObj + 0xe8) = 0;
++	uint64_t psr = *at(gPresIface + 0x468), t0 = mach_absolute_time();
++	*at(gPresIface + 0x468) = 0;
++	daldry::gPresFlip = flags & 1;
++	daldry::gThr = current_thread();
++	daldry::gPres = true;
++	daldry::gOn = true;
++	uint32_t rr = reinterpret_cast<uint32_t (*)(uint64_t, void *)>(gfbPresHandle)(gPresObj, txn);
++	daldry::gOn = false;
++	daldry::gPres = false;
++	*at(gPresIface + 0x468) = psr;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (mmioRead(daldry::Otg0Lock) & 1) {
++		gPS.stuck++;
++		daldry::liveWrite(daldry::Otg0Lock, 0);
++	}
++	gPS.rr = rr;
++	if (rr && ++gPS.errs > 30)
++		gPresOn = false;
++	if (ns > 100000000ULL && ++gPS.slow > 3)
++		gPresOn = false;
++	return rr;
++}
++// From setAttribute('amtr') of fb 0, on the accelerator's thread, after capNote: true = the flip is on HUBP0. Never waits, never logs.
++bool presTxn(const uint64_t *t) {
++	if (!gPresOn)
++		return false;
++	gPS.calls++;
++	gPS.flags |= static_cast<uint32_t>(t[0]);
++	__atomic_fetch_or(&gPresOwed, static_cast<uint32_t>(t[0]) & 0x70, __ATOMIC_SEQ_CST);
++	if (!daldry::gPreemptOn() || !daldry::gIntrOn()) {
++		gPS.ctx++;
++		return false;
++	}
++	uint32_t left = static_cast<uint32_t>(daldry::gStackLeft());
++	if (left < gPS.stackMin)
++		gPS.stackMin = left;
++	uint64_t a = 0;
++	uint32_t flags = 0;
++	if ((t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {
++		constexpr uint64_t Vram = 0x80000000ULL;
++		auto f = reinterpret_cast<const volatile uint32_t *>(t[2]);
++		uint64_t s = *reinterpret_cast<const volatile uint64_t *>(t[2] + 8), base = gMode.fbBaseMc, need = static_cast<uint64_t>(gMode.rowBytes) * gMode.h;
++		bool plain = !gHdmiMirror && (!gScOn || (!gScCur && !gScTgt && !gScForce && f[0x14 / 4] == gScPitch));
++		if (plain && (f[1] >> 8 & 0xff) && base && s >= base && s + need <= base + Vram && !(s & 0xff) && left >= gPresNeedFlip)
++			flags = 1, a = s;
++	}
++	uint32_t col = gPresOwed & gCap.have & 0x70;
++	if (col && !gPresColSlow && left >= gPresNeedCol)
++		flags |= col;
++	if (!(flags & 1) && (t[0] & 1))
++		gPS.gop++;
++	if (!flags)
++		return false;
++	if (!daldry::gTryLock(gWinLock)) {
++		gPS.busy++;
++		return false;
++	}
++	bool done = false;
++	if (gPresOn && !daldry::gOn) {
++		if (flags & 1) {
++			gFlipLast = a, gFlipLastMc = a;
++			flipTiling();
++		}
++		uint64_t ns = 0;
++		uint32_t rr = presCall(&gCap, flags, ns);
++		if (flags & 0x70) {
++			if (!rr)
++				__atomic_fetch_and(&gPresOwed, ~(flags & 0x70), __ATOMIC_SEQ_CST), gPS.colHere++;
++			if (ns > gPS.nsColMax)
++				gPS.nsColMax = ns;
++		} else {
++			gPS.nsFlip += ns;
++			if (ns > gPS.nsFlipMax)
++				gPS.nsFlipMax = ns;
++		}
++		if (flags & 1) {
++			done = !rr && mmioRead(0x3aca) == static_cast<uint32_t>(a) && (mmioRead(0x3acb) & 0xffff) == (static_cast<uint32_t>(a >> 32) & 0xffff);
++			if (done)
++				gPS.flips++, OSIncrementAtomic(&gFlipOk);
++			else
++				gPS.fixed++;
++		}
++	}
++	IOLockUnlock(gWinLock);
++	return done;
++}
++void presNeutral(TxnCap *t) {
++	bzero(t->csc, sizeof(t->csc));
++	t->csc[0] = t->csc[5] = t->csc[10] = 0x3f800000;  // 1.0
++	t->lin[6] = 0x20;
++	t->gam[2] = 256;
++	for (uint32_t i = 0; i < 256; i++) {  // i / 255 without the FPU, as in 0153
++		uint32_t m = static_cast<uint32_t>((static_cast<uint64_t>(i) << 24) / 255), e = 127 - 24 + 23, b = 0;
++		if (m) {
++			while (m >= (1u << 24))
++				m >>= 1, e++;
++			while (m < (1u << 23))
++				m <<= 1, e--;
++			b = (e << 23) | (m & 0x7fffff);
++		}
++		t->gam[4 + i * 4] = t->gam[5 + i * 4] = t->gam[6 + i * 4] = b;
++		t->gam[7 + i * 4] = 0;
++	}
++}
++// The same call dry: the stack it needs and whether it answers at all.
++uint32_t presDry(const char *what, TxnCap *c, uint32_t flags, uint32_t &depth) {
++	bzero(c->txn, sizeof(c->txn));
++	c->txn[0] = flags, c->txn[1] = 1;
++	c->txn[2] = reinterpret_cast<uint64_t>(c->flip);
++	c->txn[6] = reinterpret_cast<uint64_t>(c->csc);
++	c->txn[7] = reinterpret_cast<uint64_t>(c->gam);
++	c->txn[8] = reinterpret_cast<uint64_t>(c->lin);
++	auto at = [](uint64_t a) { return reinterpret_cast<volatile uint64_t *>(a); };
++	LOG("preslive: %s: calling handleTransactions in the dry window; if the log stops here, it panicked or hung", what);
++	daldry::dsync(2000);
++	WinCount n {};
++	uint32_t w0 = daldry::gRecN, rr = 0xdead;
++	uint64_t ns = 0;
++	uintptr_t low = stackPaint();
++	bool ran = inWindow([&] {
++		uint64_t psr = *at(gPresIface + 0x468), t0 = mach_absolute_time();
++		*at(gPresIface + 0x468) = 0;
++		rr = reinterpret_cast<uint32_t (*)(uint64_t, void *)>(gfbPresHandle)(gPresObj, c->txn);
++		*at(gPresIface + 0x468) = psr;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	}, n);
++	depth = low ? stackDepth(low) : 0;
++	daldry::gRecN = w0;
++	*at(gPresObj + 0xd8) = 0;
++	*at(gPresObj + 0xe8) = 0;
++	LOG("preslive: %s: handleTransactions %s %x, %u writes, %u DMUB, %u AUX, %llu us, stack used %u", what, ran ? "=" : "NOT RUN", rr, n.writes, n.cmds, n.aux, ns / 1000, depth);
++	return ran ? rr : 0xdead;
++}
++void presStats(const char *when) {
++	auto s = gPS;
++	LOG("preslive: %s: %u transactions (parts seen %x): %u flips by Apple, %u put right by gopfb, %u left to gopfb (scaled / HDMI / stack), %u window busy, %u wrong context; "
++	    "colours: %u in macOS' thread, %u in ours, owed %x; errors %u (last %x), lock left on %u, over 100 ms %u",
++	    when, s.calls, s.flags, s.flips, s.fixed, s.gop, s.busy, s.ctx, s.colHere, s.colOwn, gPresOwed, s.errs, s.rr, s.stuck, s.slow);
++	LOG("preslive: %s: flip %llu us on average, %llu us at most; colours %llu us at most; stack left in macOS' thread at least %d; registers written %u, left out %u, DMUB "
++	    "left out %u, immediate flips %u; OGAM %x, index %x, linearization %x, matrix %x, HUBP0 CNTL %x, FLIP_CONTROL %x, OTG0 lock %x, memory power %x",
++	    when, s.flips + s.fixed ? s.nsFlip / (s.flips + s.fixed) / 1000 : 0, s.nsFlipMax / 1000, s.nsColMax / 1000, static_cast<int>(s.stackMin), daldry::gPresLiveN,
++	    daldry::gPresKeptN, daldry::gPresCmds, daldry::gPresImm, mmioRead(0x9100), mmioRead(0x9101), mmioRead(0x41ad), mmioRead(0x41ee), mmioRead(0x3ab3), mmioRead(0x3adb),
++	    mmioRead(daldry::Otg0Lock), mmioRead(0x900c));
++}
++void presLive() {
++	constexpr uint32_t Seconds = 60, InfoN = 0xc018;
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0);
++	if (!gAppleFb0Fwd() || !f || !gfbPresCreate || !gfbPresHandle || !gWinLock || !daldry::gRec || !daldry::gPreemptOn || !daldry::gIntrOn || !daldry::gStackLeft ||
++	    !daldry::gTryLock || !gFlipOn || !gMode.ok || !gMode.fbBaseMc) {
++		LOG("preslive: refused: fb 0 state kept %d, fb0 %d, presenter %d/%d, lock %d, record %d, kernel functions %d/%d/%d/%d, gopfb's flips %d", gAppleFb0Fwd(), !!f,
++		    !!gfbPresCreate, !!gfbPresHandle, !!gWinLock, !!daldry::gRec, !!daldry::gPreemptOn, !!daldry::gIntrOn, !!daldry::gStackLeft, !!daldry::gTryLock, gFlipOn);
++		return;
++	}
++	uint32_t idx = u(f, 0x1e0) & 0xff;
++	uint64_t act = q(f, 0x81c8), gamma = q(f, 0x8a08), dh = q(f, 0x8a50), iface = q(dh, 0x48), dc = q(iface, 0x648);
++	uint64_t link = idx < 6 ? q(iface, 0x470 + 8 * idx) : 0, stream = q(link, 0x10), plane = q(stream, 0x28);
++	uint32_t pstate = u(act, 0x758) & 0xf;
++	if (!act || !gamma || !q(f, 0x8a30) || !q(f, 0x8a40) || !iface || !dc || !(u(dh, 0x2cc) & 1) || !q(iface, 0x750) || !link || (u(link, 8) >> 16 & 0xff) != 1 || !q(link, 0x6f0) ||
++	    !q(link, 0x48) || !stream || !plane || !q(plane, 0x1c0) || (pstate >= 2 && pstate <= 4)) {
++		LOG("preslive: refused: the DAL has no running stream and plane for fb 0 (power state %u)", pstate);
++		return;
++	}
++	uint32_t ctlWas = mmioRead(0x9100), degamWas = mmioRead(0x41ad), remapWas = mmioRead(0x41ee), pwrWas = mmioRead(0x900c);
++	if ((ctlWas & 3) || (degamWas & 3) || (remapWas & 3) || (mmioRead(daldry::Otg0Lock) & 1)) {
++		LOG("preslive: refused: the colour blocks are not in bypass (OGAM %x, linearization %x, matrix %x) or OTG0 is locked", ctlWas, degamWas, remapWas);
++		return;
++	}
++	auto c = static_cast<TxnCap *>(IOMalloc(sizeof(TxnCap)));
++	auto save = static_cast<uint8_t *>(IOMalloc(InfoN));
++	if (c)
++		bzero(c, sizeof(*c));
++	if (!c || !save || !capRead(c, gCap) || (c->have & 0x71) != 0x71 || !c->flip[5]) {
++		LOG("preslive: refused: out of memory, or not every part of a transaction seen yet (%x of 71)", c ? c->have : 0);
++	} else {
++		struct {
++			uint64_t fb, ctrl, path, workLoop, txni, gamma;
++		} info {f, q(f, 0x8a40), act, 0, 0, gamma};
++		gPresIface = iface;
++		gPresObj = reinterpret_cast<uint64_t (*)(void *)>(gfbPresCreate)(&info);
++		LOG("preslive: createWithInfo = %s", gPresObj ? "a presenter" : "NULL");
++	}
++	if (gPresObj) {
++		uint32_t fl = u(act, 0xe4), dCol = 0, dFlip = 0, d = 0;
++		memcpy(save, reinterpret_cast<void *>(gamma + 0xc), InfoN);
++		presNeutral(c);
++		uint32_t r1 = presDry("neutral, dry", c, 0x71, dCol), r2 = presDry("flip alone, dry", c, 1, dFlip);
++		bzero(&gPS, sizeof(gPS));
++		gPS.stackMin = ~0u;
++		daldry::gPresLiveN = daldry::gPresKeptN = daldry::gPresCmds = daldry::gPresImm = daldry::gPresOtherN = 0;
++		gPresOwed = 0;
++		gPresNeedCol = dCol + 1536, gPresNeedFlip = dFlip + 1536;
++		if (r1 || r2 || !dCol || !dFlip || !capRead(c, gCap)) {
++			LOG("preslive: refused: the dry calls did not answer 0 or the stack was not measured");
++		} else {
++			LOG("preslive: live for %u s: macOS' colours now from this thread, then every flip through Apple's presenter; if the log stops here, the machine hung", Seconds);
++			daldry::dsync(3000);
++			uint64_t ns = 0;
++			uint32_t rr = 0xdead;
++			IOLockLock(gWinLock);
++			if (!daldry::gOn)
++				rr = presCall(c, 0x70, ns);
++			IOLockUnlock(gWinLock);
++			gPresColSlow = ns > 8000000ULL;
++			IOSleep(50);
++			LOG("preslive: colours: handleTransactions = %x in %llu us%s; matrix %08x / %08x / %08x, linearization %x; on the panel: OGAM %x, index %x, linearization %x, matrix %x, HUBP0 "
++			    "CNTL %x",
++			    rr, ns / 1000, gPresColSlow ? " (too slow for macOS' thread)" : "", c->csc[0], c->csc[5], c->csc[10], c->lin[6] & 0xffff, mmioRead(0x9100), mmioRead(0x9101),
++			    mmioRead(0x41ad), mmioRead(0x41ee), mmioRead(0x3ab3));
++			if (!rr) {
++				gPresOwed = 0x70;  // once more with the first flip: nothing sent meanwhile is missed
++				gPresOn = true;
++				uint32_t owedFor = 0, underflow = 0;
++				uint64_t start = mach_absolute_time(), run = 0;
++				uint32_t said = 0;
++				while (gPresOn && run < Seconds * 1000000000ULL) {
++					IOSleep(20);
++					absolutetime_to_nanoseconds(mach_absolute_time() - start, &run);
++					if (mmioRead(0x3ab3) & 0x70f00000)
++						underflow++;
++					uint32_t owed = gPresOwed & 0x70;
++					if (owed && (gPresColSlow || ++owedFor >= 5) && capRead(c, gCap)) {
++						IOLockLock(gWinLock);
++						if (gPresOn && !daldry::gOn && !presCall(c, owed, ns)) {
++							__atomic_fetch_and(&gPresOwed, ~owed, __ATOMIC_SEQ_CST);
++							gPS.colOwn++;
++							if (ns > gPS.nsColMax)
++								gPS.nsColMax = ns;
++						}
++						IOLockUnlock(gWinLock);
++						owedFor = 0;
++					} else if (!owed) {
++						owedFor = 0;
++					}
++					uint32_t ten = static_cast<uint32_t>(run / 10000000000ULL);
++					if (ten > said && ten < Seconds / 10) {
++						said = ten;
++						presStats("running");
++					}
++				}
++				bool early = !gPresOn;
++				gPresOn = false;
++				IOLockLock(gWinLock);  // nobody is inside any more
++				IOLockUnlock(gWinLock);
++				presStats(early ? "STOPPED BY ITSELF" : "over");
++				LOG("preslive: HUBP0 status set in %u looks (it stays set once set)", underflow);
++			}
++			daldry::liveWrite(daldry::Otg0Lock, 1);
++			for (int i = 0; i < 100 && !(mmioRead(daldry::Otg0Lock) & 0x100); i++)
++				IODelay(1);
++			daldry::liveWrite(0x41ee, remapWas & 3);
++			daldry::liveWrite(0x41ad, degamWas);
++			daldry::liveWrite(0x9100, ctlWas & 0xf);
++			daldry::liveWrite(daldry::Otg0Lock, 0);
++			IOSleep(60);
++			if ((mmioRead(0x9100) & 3) || (mmioRead(0x41ad) & 3) || (mmioRead(0x41ee) & 3)) {
++				LOG("preslive: colours not off yet: written again without the lock");
++				daldry::liveWrite(0x41ee, remapWas & 3);
++				daldry::liveWrite(0x41ad, degamWas);
++				daldry::liveWrite(0x9100, ctlWas & 0xf);
++				IOSleep(60);
++			}
++			daldry::liveWrite(0x900c, pwrWas & 0x37);
++			LOG("preslive: gopfb again: OGAM %x, linearization %x, matrix %x, memory power %x, OTG0 lock %x, HUBP0 surface %x:%x", mmioRead(0x9100), mmioRead(0x41ad), mmioRead(0x41ee),
++			    mmioRead(0x900c), mmioRead(daldry::Otg0Lock), mmioRead(0x3acb), mmioRead(0x3aca));
++			for (uint32_t i = 0; i < daldry::gPresOtherN; i++) {
++				auto &o = daldry::gPresOther[i];
++				LOG("preslive: left out %x: has %x, the DAL wants %x (%u times)", o.hw, o.was, o.out, o.n);
++			}
++			daldry::dsync(2000);
++		}
++		presNeutral(c);
++		presDry("neutral again, dry", c, 0x71, d);
++		memcpy(reinterpret_cast<void *>(gamma + 0xc), save, InfoN);
++		*reinterpret_cast<volatile uint32_t *>(act + 0xe4) = fl;
++		WinCount n {};
++		uint32_t w0 = daldry::gRecN, r3 = 0xdead;
++		inWindow([&] {
++			r3 = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(q(q(iface, 0), 0x1a8))(iface, gamma + 0xc);
++			reinterpret_cast<uint32_t (*)(uint64_t, uint32_t)>(q(q(iface, 0), 0x190))(iface, idx);
++		}, n);
++		daldry::gRecN = w0;
++		reinterpret_cast<OSObject *>(gPresObj)->release();
++		gPresObj = 0;
++		LOG("preslive: the DAL's own gamma put back = %x, presenter released", r3);
++	}
++	if (c)
++		IOFree(c, sizeof(TxnCap));
++	if (save)
++		IOFree(save, InfoN);
++	LOG("preslive: done");
++	daldry::dsync(2000);
++}
+ }  // namespace gopfb
+ 
++void dalPresenterLive() { gopfb::presLive(); }  // 0155
+ void dalPresenterProbe(bool show) { gopfb::step5Presenter(show); }  // 0153
+ void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+-- 
+2.50.1 (Apple Git-155)
+
