@@ -1,0 +1,476 @@
+From 7652a972b21ace58dcbb8a82535a8881c770ccff Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 23:29:11 +0700
+Subject: [PATCH] RembrandtGfx: rmb-dal=X, Apple's cursor live for 60 s
+
+fb 0's AmdCursor is initialized as Apple's setupCursors would (its buffers
+in Apple's reserved VRAM, +0 / +256 KB), then macOS' cursor goes through
+Apple's code: saveCursorImage + commitCursorUpdates, saveCursorPosition +
+commitCursorPosition, whose deferredCursorUpdate is rewritten to run the
+DAL's setCursorPosition in a window that lets through pipe 0's cursor
+registers only. gopfb keeps its own state with its register writes left
+out and takes the cursor back at the end. Unscaled, no HDMI mirror; ends
+itself after 30 errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 329 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 327 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index e22705a..0069c22 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -669,6 +669,8 @@ void auxWrite(uint32_t hw, uint32_t val) {
+ }
+ extern volatile bool gPres;  // 0155
+ bool presReg(uint32_t hw);
++extern volatile bool gCurWin;  // 0159
++bool curReg(uint32_t hw);
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
+ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v);
+ // 0128: the Apple callers of a register access in trail mode: the return addresses on the frame-pointer
+@@ -715,6 +717,8 @@ bool readInner(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	OSIncrementAtomic(&gReads);
+ 	if (gPres && presReg(hw))
+ 		return false;  // 0155: what the presenter writes for real it also reads for real
++	if (gCurWin && curReg(hw))
++		return false;  // 0159: the same for Apple's cursor
+ 	if (dal >= PgFirst && dal <= PgLast && isPgStatus(dal - Seg2)) {
+ 		uint32_t cfg;
+ 		if (get(remapFwd(dal - 1), cfg)) {
+@@ -881,6 +885,29 @@ void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 	if (gPresOtherN < arrsize(gPresOther))
+ 		gPresOther[gPresOtherN++] = {hw, cur, out, 1};
+ }
++// Patch 0159 (rmb-dal=X): Apple's cursor live. Its window lets through pipe 0's cursor registers only (as 0158 listed them):
++// the MPC cursor lock CUR_VUPDATE_LOCK_SET0 (9513), HUBP0's cursor block CURSOR_CONTROL..CURSOR_DST_OFFSET (3b38-3b3f),
++// HUBPREQ0_CURSOR_SETTINGS (3b1c) and CNVC_CUR0's control, colours and scale / bias (41b1-41b5). Anything else is kept in the
++// shadow and noted.
++volatile bool gCurWin;
++volatile uint32_t gCurLiveN, gCurOutN, gCurOutReg[8], gCurOutVal[8];
++bool curReg(uint32_t hw) { return hw == 0x9513 || (hw >= 0x3b38 && hw <= 0x3b3f) || hw == 0x3b1c || (hw >= 0x41b1 && hw <= 0x41b5); }
++void curWrite(uint32_t kind, uint32_t hw, uint32_t val) {
++	if (kind == KDal && curReg(hw)) {
++		gCurLiveN++;
++		liveWrite(hw, val);
++		return;
++	}
++	put(hw, val);
++	uint32_t n = gCurOutN++;
++	for (uint32_t i = 0; i < 8 && i < n; i++)
++		if (gCurOutReg[i] == hw) {
++			gCurOutVal[i] = val;
++			return;
++		}
++	if (n < 8)
++		gCurOutReg[n] = hw, gCurOutVal[n] = val;
++}
+ // A write in the window: shadowed and recorded, never written (0131: unless live, see above).
+ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 	if (gSpWatch) {  // 0145
+@@ -892,6 +919,10 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 		presWrite(kind, hw, val);
+ 		return;
+ 	}
++	if (gCurWin) {  // 0159
++		curWrite(kind, hw, val);
++		return;
++	}
+ 	if (gAuxEmu && hw >= Aux0 && hw <= AuxData)
+ 		auxWrite(hw, val);  // 0097
+ 	// 0154: MPCC_OGAM_LUT_DATA moves LUT_INDEX on a read too: read before every live write in 0131, each word landed two
+@@ -2898,6 +2929,7 @@ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
+ void dalCursorProbe();  // 0158
++void dalCursorTest();  // 0159
+ void dalVblTest();  // 0151
+ void dalPresenterProbe(bool show);  // 0153, 0154
+ void dalPresenterLive();  // 0155
+@@ -2944,7 +2976,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151), T = macOS' transactions through Apple's presenter, dry (0153), C = T + Night Shift's colours on the panel for 10 s (0154), R = macOS' flips and colours through Apple's presenter for 60 s, or for good with -rmbdalpres (0155, 0156), N = gopfb again (0156), K = Apple's cursor, read and dry (0158), X = Apple's cursor live for 60 s (0159)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2963,6 +2995,10 @@ void watch(void *, wait_result_t) {
+ 			dalCursorProbe();
+ 			continue;
+ 		}
++		if (v == 'X') {  // 0159
++			dalCursorTest();
++			continue;
++		}
+ 		if (v >= 0 && dalPresenterBusy()) {  // 0156: every other request runs Apple's DAL code dry and would change what the DAL believes
+ 			LOG("daldry: refused: Apple's presenter is live (rmb-dal=N puts gopfb back until the next boot)");
+ 			continue;
+@@ -4747,6 +4783,8 @@ mach_vm_address_t gfbOrgSetMode, gfbOrgVrr;
+ mach_vm_address_t gfbRegPipeIrq, gfbUnregPipeIrq;  // 0150
+ mach_vm_address_t gfbPresCreate, gfbPresHandle;    // 0153
+ mach_vm_address_t gfbSelName;                      // 0158: AmdDeviceMemoryManager::stringifySelector (static)
++void curDeferred(void *owner, void *src, int count);  // 0159: AmdCursor::deferredCursorUpdate
++bool gCurDeferRouted;
+ // Patch 0151: Apple's vblank and vupdate handlers, counted with the time between two and OTG0's scan line. A source that
+ // is not acknowledged (no pause between interrupts) is switched off here.
+ struct VblCount {
+@@ -8519,6 +8557,13 @@ constexpr uint64_t CurVramOff1 = 0xE00000;
+ static_assert(CurVramOff1 + CurSlots * CurBytes <= CurVramOff, "fb1 cursor slots overlap fb0's");
+ constexpr uint32_t CurLockReg = 0x9000 + 0x513;  // CUR_VUPDATE_LOCK_SET0 (DCN seg 3), bit 0
+ bool gHwCursor, gCurReady, gCurImage, gCurLock, gCur64;
++// 0159: while Apple's cursor owns pipe 0's cursor (rmb-dal=X), gopfb keeps its own state (image slot, position) up to date
++// but writes no cursor register of pipe 0.
++volatile bool gCurApple;
++void *gCurLastImage;
++uint32_t gCurSizeReg;
++SInt32 gCurLastX, gCurLastY;
++bool gCurLastVis;
+ mach_vm_address_t gConvertCursor;
+ IOMemoryMap *gCurMap;
+ uint8_t *gCurCpu, *gCurStage;
+@@ -8535,6 +8580,8 @@ uint32_t gCur1W = 0, gCur1H = 0;
+ uint32_t gCurLastSize, gCurSizeLogs;
+ volatile uint32_t gCurImages, gCurFails, gCurMoves;
+ void curLock(bool on) {
++	if (gCurApple)  // 0159
++		return;
+ 	if (gCurLock) {
+ 		mmioWrite(CurLockReg, on ? 1u : 0u);
+ 		if (gHdmiMirror)
+@@ -8544,6 +8591,8 @@ void curLock(bool on) {
+ // Patch 0117b: a cursor register write on pipe 0, repeated on pipe 1 while the HDMI port mirrors the eDP
+ // (HUBP cursor block and HUBPREQ CURSOR_SETTINGS at +0xdc, CNVC_CUR at +0x16b). Same position: same mode.
+ void curW(uint32_t reg, uint32_t v) {
++	if (gCurApple)  // 0159
++		return;
+ 	mmioWrite(reg, v);
+ 	if (gHdmiMirror)
+ 		mmioWrite(reg + (reg >= 0x4185 ? 0x16b : 0xdc), v);
+@@ -8671,7 +8720,23 @@ IOReturn setCursorImage1(void *fb, void *image) {  // 0126: fb1, the HDMI displa
+ 		LOG("hwcursor: fb1 image #%u %ux%u (pitch %u) slot %u%s", n, w, h, pitch, slot, gFb1Online ? "" : " (fb1 offline: kept)");
+ 	return kIOReturnSuccess;
+ }
++IOReturn curAppleImage(void *image, IOReturn ours);  // 0159
++void curAppleState(SInt32 x, SInt32 y, bool visible, IOReturn ours);
++IOReturn setCursorImage0(void *fb, void *image);
++IOReturn setCursorState0(void *fb, SInt32 x, SInt32 y, bool visible);
+ IOReturn setCursorImage(void *fb, void *image) {
++	IOReturn r = setCursorImage0(fb, image);
++	if (gCurApple && fbIndex(fb) == 0)
++		curAppleImage(image, r);
++	return r;
++}
++IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
++	IOReturn r = setCursorState0(fb, x, y, visible);
++	if (gCurApple && fbIndex(fb) == 0)
++		curAppleState(x, y, visible, r);
++	return r;
++}
++IOReturn setCursorImage0(void *fb, void *image) {
+ 	first(21, "setCursorImage", fb);
+ 	if (gHwCursor && fbIndex(fb) == 1)  // 0126
+ 		return setCursorImage1(fb, image);
+@@ -8730,6 +8795,7 @@ IOReturn setCursorImage(void *fb, void *image) {
+ 	curLock(false);
+ 	gCurSlot = slot;
+ 	gCurImage = true;
++	gCurLastImage = image, gCurSizeReg = (pitch << 16) | h;  // 0159
+ 	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurImages)) + 1;
+ 	uint32_t size = (w << 16) | h;
+ 	bool sizeLog = size != gCurLastSize && gCurSizeLogs < 64;  // 0094: every new size, so a zoom shows in the log
+@@ -8742,8 +8808,10 @@ IOReturn setCursorImage(void *fb, void *image) {
+ 		    mmioRead(D + 0x679), mmioRead(D + 0x680), mmioRead(D + 0x681), mmioRead(D + 0xcf1), mmioRead(CurLockReg));
+ 	return kIOReturnSuccess;
+ }
+-IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
++IOReturn setCursorState0(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 	first(22, "setCursorState", fb);
++	if (fbIndex(fb) == 0)
++		gCurLastX = x, gCurLastY = y, gCurLastVis = visible;  // 0159
+ 	if (gHwCursor && fbIndex(fb) == 1) {  // 0126: fb1's cursor on pipe 1
+ 		if (!gCur1Image)
+ 			return kIOReturnUnsupported;
+@@ -10940,6 +11008,255 @@ void presBoot() {
+ 	done = true;
+ 	presStart(true);
+ }
++// Patch 0159 (rmb-dal=X): gopfb off, step 5: Apple's cursor live for 60 s. fb 0's AmdCursor is initialized as Apple's
++// AmdRadeonController::powerUp -> setupCursors would (initializeCursor: the maximum size from AsicInfo, the buffers from
++// Apple's reserved VRAM, selectors 1 and 2 = VRAM +0 / +256 KB, the default descriptors; no register). Then macOS' cursor
++// goes through Apple's code: setCursorImage -> saveCursorImage (convert, CPU copy into Apple's buffer) and
++// commitCursorUpdates (-> the DAL's setCursorImage) in the cursor window; setCursorState -> saveCursorPosition and
++// commitCursorPosition, whose deferredCursorUpdate (routed: curDeferred) runs the DAL's setCursorPosition on the cursor's
++// own work loop, in the cursor window. gopfb keeps converting images into its own slots and following the position with
++// its register writes left out, so it can take over at the end. The window lets through only pipe 0's cursor registers
++// (daldry::curReg). Only unscaled and without the HDMI mirror; the test ends itself after 30 errors.
++struct CurStat {
++	volatile uint32_t imgs, imgOk, imgFail, imgOurs, hides, owedImg, moves, deferred, retried, ctx, busy, stuck, errs;
++	volatile uint64_t nsImg, nsImgMax, nsPos, nsPosMax;
++};
++CurStat gCS;
++uint64_t gCurObj, gCurDh;
++volatile bool gCurAppleImg, gCurOwedImg;
++bool curPlain() { return !gHdmiMirror && (!gScOn || (!gScCur && !gScTgt && !gScForce)); }
++// fn in the cursor window on this thread; false if it cannot run here (not preemptible, window busy).
++template <typename F>
++bool curWin(F fn, bool wait) {
++	if (!daldry::gPreemptOn() || !daldry::gIntrOn()) {
++		gCS.ctx++;
++		return false;
++	}
++	if (wait)
++		IOLockLock(gWinLock);
++	else if (!daldry::gTryLock(gWinLock)) {
++		gCS.busy++;
++		return false;
++	}
++	if (daldry::gOn) {
++		IOLockUnlock(gWinLock);
++		gCS.busy++;
++		return false;
++	}
++	daldry::gThr = current_thread();
++	daldry::gCurWin = true;
++	daldry::gOn = true;
++	fn();
++	daldry::gOn = false;
++	daldry::gCurWin = false;
++	if (mmioRead(CurLockReg) & 1) {
++		gCS.stuck++;
++		mmioWrite(CurLockReg, 0);
++	}
++	IOLockUnlock(gWinLock);
++	return true;
++}
++uint32_t curDalPos(bool wait) {  // the DAL's setCursorPosition with Apple's descriptor (+0x138)
++	uint32_t rr = 0xdead;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	auto fn = reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurDh) + 0x198));
++	if (!curWin([&] { rr = fn(gCurDh, gCurObj + 0x138); }, wait))
++		return 0xdead;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	gCS.nsPos += ns;
++	if (ns > gCS.nsPosMax)
++		gCS.nsPosMax = ns;
++	if (rr)
++		gCS.errs++;
++	return rr;
++}
++void curHide() {
++	*reinterpret_cast<volatile uint8_t *>(gCurObj + 0x154) = 0;  // the descriptor's "on"
++	gCS.hides++;
++	curDalPos(true);
++}
++bool curCommitImg(bool wait) {
++	uint32_t rr = 0xdead;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	auto fn = reinterpret_cast<uint32_t (*)(uint64_t)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x150));
++	if (!curWin([&] { rr = fn(gCurObj); }, wait)) {
++		gCurOwedImg = true, gCS.owedImg++;
++		return false;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	gCS.nsImg += ns;
++	if (ns > gCS.nsImgMax)
++		gCS.nsImgMax = ns;
++	gCurOwedImg = false;
++	if (rr) {
++		gCS.errs++;
++		return false;
++	}
++	gCurAppleImg = true;
++	return true;
++}
++bool curSaveImg(void *image) {
++	auto save = reinterpret_cast<uint32_t (*)(uint64_t, void *, const void *)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x148));
++	return !save(gCurObj, image, nullptr) && (*reinterpret_cast<volatile uint8_t *>(gCurObj + 0x155) & 1);
++}
++IOReturn curAppleImage(void *image, IOReturn ours) {
++	gCS.imgs++;
++	if (ours != kIOReturnSuccess) {  // IOFramebuffer draws this one in software: Apple's off too
++		gCS.imgOurs++;
++		if (gCurAppleImg) {
++			gCurAppleImg = false;
++			curHide();
++		}
++		return ours;
++	}
++	if (!curSaveImg(image)) {
++		gCS.imgFail++, gCS.errs++;
++		if (gCurAppleImg) {
++			gCurAppleImg = false;
++			curHide();
++		}
++		return ours;
++	}
++	if (curCommitImg(true))
++		gCS.imgOk++;
++	return ours;
++}
++void curAppleState(SInt32 x, SInt32 y, bool visible, IOReturn ours) {
++	if (!gCurAppleImg)
++		return;
++	auto save = reinterpret_cast<uint32_t (*)(uint64_t, int, int, bool, const void *)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x158));
++	auto commit = reinterpret_cast<uint32_t (*)(uint64_t)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(gCurObj) + 0x160));
++	save(gCurObj, x, y, visible && ours == kIOReturnSuccess, nullptr);
++	commit(gCurObj);  // -> the cursor's event source -> curDeferred on its work loop
++	gCS.moves++;
++}
++// Apple's AmdCursor::deferredCursorUpdate, rewritten (a RIP-relative load in its first bytes): the owner is the AmdCursor whose
++// event source fired. fb 0's goes through the cursor window while the test runs; any other as Apple's (its writes stay out).
++void curDeferred(void *owner, void *, int) {
++	auto cur = reinterpret_cast<uint64_t>(owner);
++	if (!cur || !(*reinterpret_cast<volatile uint8_t *>(cur + 0x156) & 1))
++		return;
++	if (cur == gCurObj && gCurApple) {
++		if (curDalPos(true) == 0xdead)
++			return;  // not run: left owed, the test thread runs it
++		gCS.deferred++;
++	} else {
++		uint64_t dh = *reinterpret_cast<uint64_t *>(cur + 0x1e8);
++		reinterpret_cast<uint32_t (*)(uint64_t, uint64_t)>(*reinterpret_cast<uint64_t *>(*reinterpret_cast<uint64_t *>(dh) + 0x198))(dh, cur + 0x138);
++	}
++	*reinterpret_cast<volatile uint8_t *>(cur + 0x156) = 0;
++}
++// gopfb's cursor registers from its own state again (the last image's slot, size and the last position).
++void curReprogram(void *fb) {
++	constexpr uint32_t D = 0x34C0;
++	uint64_t mc = gCurMc + gCurSlot * CurBytes;
++	curLock(true);
++	curW(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);
++	curW(D + 0x679, static_cast<uint32_t>(mc));
++	curW(D + 0x67b, gCurSizeReg);
++	curW(D + 0x65c, 3u << 8);
++	curW(D + 0x678, gCurCtl);
++	curW(D + 0xcf1, 3u << 4);
++	curLock(false);
++	setCursorState0(fb, gCurLastX, gCurLastY, gCurLastVis);
++}
++void curStats(const char *when) {
++	uint32_t n = gCS.imgOk, m = gCS.deferred;
++	LOG("dalcurx: %s: images %u (Apple %u, refused by gopfb %u, Apple failed %u, committed later %u), hidden %u; moves %u, positions by Apple's "
++	    "work loop %u, retried here %u; not preemptible %u, window busy %u, lock left on %u, errors %u; image %llu us on average / %llu at most, "
++	    "position %llu / %llu; %u cursor writes live, %u kept out",
++	    when, gCS.imgs, n, gCS.imgOurs, gCS.imgFail, gCS.owedImg, gCS.hides, gCS.moves, m, gCS.retried, gCS.ctx, gCS.busy, gCS.stuck, gCS.errs,
++	    n ? gCS.nsImg / n / 1000 : 0ULL, gCS.nsImgMax / 1000, m ? gCS.nsPos / m / 1000 : 0ULL, gCS.nsPosMax / 1000, daldry::gCurLiveN, daldry::gCurOutN);
++	for (uint32_t i = 0; i < 8 && i < daldry::gCurOutN; i++)
++		LOG("dalcurx: %s: kept out %x = %x", when, daldry::gCurOutReg[i], daldry::gCurOutVal[i]);
++}
++void curTest() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0), cur = q(f, 0x8a00), dh = q(cur, 0x1e8);
++	void *fb = reinterpret_cast<void *>(f);
++	if (!gAppleFb0Fwd() || !f || !cur || !dh || !(*reinterpret_cast<volatile uint8_t *>(dh + 0x2cc) & 1) || !gWinLock || !gCurDeferRouted || !gHwCursor ||
++	    !gCurReady || !gCurImage || gCurApple || !curPlain()) {
++		LOG("dalcurx: refused: fb 0 state kept %d, fb0 %d, AmdCursor %d, DAL helper %d, deferredCursorUpdate routed %d, gopfb's cursor ready %d with an image %d, "
++		    "already on %d, unscaled without HDMI mirror %d",
++		    gAppleFb0Fwd(), !!f, !!cur, !!dh, gCurDeferRouted, gCurReady, gCurImage, gCurApple, curPlain());
++		return;
++	}
++	if (!u(cur, 0x11c)) {
++		auto init = reinterpret_cast<uint32_t (*)(uint64_t)>(q(q(cur, 0), 0x118));
++		uint32_t r = init(cur);
++		LOG("dalcurx: initializeCursor = %x: maximum %ux%u (%u bytes); buffer 0 offset %llx length %llx, buffer 1 offset %llx length %llx; descriptor 0 %u bits, 1 %u bits",
++		    r, u(cur, 0x110), u(cur, 0x114), u(cur, 0x11c), q(cur, 0xe8), q(cur, 0xe0), q(cur, 0x100), q(cur, 0xf8), u(cur, 0x1c), u(cur, 0x84));
++		if (r || !u(cur, 0x11c)) {
++			LOG("dalcurx: refused: initializeCursor failed");
++			return;
++		}
++	}
++	// Apple's 32-bit buffer must stay below gopfb's own areas (fb 1's cursor slots at +14 MB)
++	if (q(cur, 0xe8) + q(cur, 0xe0) > CurVramOff1 || q(cur, 0xe0) < u(cur, 0x11c) || !q(cur, 0xf0)) {
++		LOG("dalcurx: refused: Apple's buffer 0 at +%llx, %llx bytes, mapped %d", q(cur, 0xe8), q(cur, 0xe0), !!q(cur, 0xf0));
++		return;
++	}
++	constexpr uint32_t D = 0x34C0;
++	bzero(&gCS, sizeof(gCS));
++	daldry::gCurLiveN = daldry::gCurOutN = 0;
++	gCurObj = cur, gCurDh = dh;
++	gCurAppleImg = gCurOwedImg = false;
++	void *img = gCurLastImage;
++	SInt32 x = gCurLastX, y = gCurLastY;
++	bool vis = gCurLastVis;
++	LOG("dalcurx: Apple's cursor live for 60 s (image %p, position %d,%d, %s); gopfb's CONTROL %x SURFACE %x_%x; if the log stops here, it panicked or hung", img, x, y,
++	    vis ? "visible" : "hidden", mmioRead(D + 0x678), mmioRead(D + 0x67a), mmioRead(D + 0x679));
++	daldry::dsync(2000);
++	OSSynchronizeIO();
++	gCurApple = true;
++	OSSynchronizeIO();
++	bool ok = curSaveImg(img) && curCommitImg(true);
++	if (ok) {
++		auto save = reinterpret_cast<uint32_t (*)(uint64_t, int, int, bool, const void *)>(q(q(cur, 0), 0x158));
++		save(cur, x, y, vis, nullptr);
++		curDalPos(true);
++		*reinterpret_cast<volatile uint8_t *>(cur + 0x156) = 0;
++	}
++	LOG("dalcurx: first image %s; HUBP0 now CONTROL %x SURFACE %x_%x SIZE %x POSITION %x HOT_SPOT %x DST_OFFSET %x, CNVC %x; Apple's descriptor %ux%u, %u bits, address %llx",
++	    ok ? "on Apple's buffer" : "FAILED", mmioRead(D + 0x678), mmioRead(D + 0x67a), mmioRead(D + 0x679), mmioRead(D + 0x67b), mmioRead(D + 0x67c), mmioRead(D + 0x67d),
++	    mmioRead(D + 0x67f), mmioRead(D + 0xcf1), u(cur, 0x14c), u(cur, 0x150), u(cur, 0x158), q(cur, 0x160));
++	const char *why = ok ? "60 s" : "the first image failed";
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	for (uint32_t i = 0; ok; i++) {
++		IOSleep(10);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (ns >= 60000000000ULL)
++			break;
++		if (!curPlain()) {
++			why = "a scaled mode or the HDMI mirror";
++			break;
++		}
++		if (gCS.errs >= 30) {
++			why = "30 errors";
++			break;
++		}
++		if (gCurOwedImg && curCommitImg(true))
++			gCS.imgOk++;
++		if ((*reinterpret_cast<volatile uint8_t *>(cur + 0x156) & 1) && gCurAppleImg && curDalPos(true) != 0xdead) {
++			*reinterpret_cast<volatile uint8_t *>(cur + 0x156) = 0;
++			gCS.retried++;
++		}
++		if (i == 1000 || i == 3000)
++			curStats(i == 1000 ? "after 10 s" : "after 30 s");
++	}
++	uint32_t ctl = mmioRead(D + 0x678), sur = mmioRead(D + 0x679), pos = mmioRead(D + 0x67c);
++	gCurApple = false;
++	OSSynchronizeIO();
++	IOSleep(50);  // a deferred position in flight
++	IOLockLock(gWinLock);  // nothing of Apple's in the window any more
++	IOLockUnlock(gWinLock);
++	curReprogram(fb);
++	LOG("dalcurx: end (%s): Apple's last CONTROL %x SURFACE ..%x POSITION %x; gopfb's again: CONTROL %x SURFACE %x_%x SIZE %x POSITION %x", why, ctl, sur, pos,
++	    mmioRead(D + 0x678), mmioRead(D + 0x67a), mmioRead(D + 0x679), mmioRead(D + 0x67b), mmioRead(D + 0x67c));
++	curStats("end");
++	daldry::dsync(2000);
++}
+ }  // namespace gopfb
+ 
+ void dalPresenterLive() {  // 0155; 0156: for good with the boot-arg
+@@ -10965,6 +11282,7 @@ void dalPresenterProbe(bool show) { gopfb::step5Presenter(show); }  // 0153
+ void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+ void dalCursorProbe() { gopfb::cursorProbe(); }  // 0158
++void dalCursorTest() { gopfb::curTest(); }  // 0159
+ void dalSetModeProbe(bool show) { gopfb::step4Probe(show); }  // 0145
+ 
+ // Patch 0134 (rmb-dal=a, after a run that set a mode: L, k, f, s or the -rmbdallive boot run): what Apple's own
+@@ -11229,6 +11547,13 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	patcher.clearError();
+ 	gfbSelName = patcher.solveSymbol(index, "__ZN37AMDRadeonX6000_AmdDeviceMemoryManager17stringifySelectorE25AmdReservedMemorySelector", address, size);  // 0158
+ 	patcher.clearError();
++	{  // 0159: Apple's cursor positions through the cursor window (not run itself: a RIP-relative load in its first bytes)
++		KernelPatcher::RouteRequest cq {"__ZN24AMDRadeonX6000_AmdCursor20deferredCursorUpdateEP8OSObjectP22IOInterruptEventSourcei", curDeferred};
++		gCurDeferRouted = patcher.routeMultiple(index, &cq, 1, address, size);
++		if (!gCurDeferRouted)
++			LOG("gopfb: failed to route deferredCursorUpdate (err %d): rmb-dal=X will refuse", patcher.getError());
++		patcher.clearError();
++	}
+ 	{  // 0151: count Apple's handlers (static, interrupt context)
+ 		KernelPatcher::RouteRequest vq[] {
+ 			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28HandleVerticalBlankInterruptEP8OSObjectPv", vblankHandler},
+-- 
+2.50.1 (Apple Git-155)
+
