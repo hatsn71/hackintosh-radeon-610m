@@ -1,0 +1,532 @@
+From f210c6881e612fe9a7ad3b7ff9bb235f0a725649 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 06:12:07 +0700
+Subject: [PATCH] RembrandtGfx: the HDMI cursor through Apple's DAL
+ (-rmbdalhcur)
+
+fb 1 has no AmdCursor, so the kext still converts macOS' image, 256x256
+now as the DAL's pitch is always 256 pixels, and gives the DAL's
+setCursorImage and setCursorPosition the descriptor AmdCursor would. Only
+pipe 1's cursor registers reach the hardware.
+
+The DAL's cursor calls need a display object for fb 1: they are made only
+while its flips are Apple's, looked at under the window's lock. Positions
+go through a thread call, as macOS may send them with preemption off. A
+cursor that is not where macOS wants it for half a second is gopfb's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 374 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 348 insertions(+), 26 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 294a076..5e0daf5 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -447,6 +447,8 @@ bool (*gPreemptOn)();
+ boolean_t (*gIntrOn)();
+ vm_offset_t (*gStackLeft)();         // 0155
+ boolean_t (*gTryLock)(IOLock *);
++void *(*gCallAlloc)(void (*)(void *, void *), void *);  // 0177: thread_call_allocate / _enter
++boolean_t (*gCallEnter)(void *);
+ uintptr_t gSp0;
+ uint32_t gSpMax, gTrailLines;
+ bool gSpWatch;  // 0145: write() follows the stack depth (gSp0, gSpMax) without the trail
+@@ -993,8 +995,25 @@ void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ // shadow and noted.
+ volatile bool gCurWin;
+ volatile uint32_t gCurLiveN, gCurOutN, gCurOutReg[8], gCurOutVal[8];
+-bool curReg(uint32_t hw) { return hw == 0x9513 || (hw >= 0x3b38 && hw <= 0x3b3f) || hw == 0x3b1c || (hw >= 0x41b1 && hw <= 0x41b5); }
++// Patch 0177: the same for pipe 1 (HDMI): CUR_VUPDATE_LOCK_SET1, HUBP1's cursor block, HUBPREQ1_CURSOR_SETTINGS, CNVC_CUR1.
++volatile bool gCurWin1;
++volatile uint32_t gCur1LiveN, gCur1OutN, gCur1OutReg;
++bool curReg(uint32_t hw) {
++	if (gCurWin1)
++		return hw == 0x9518 || (hw >= 0x3c14 && hw <= 0x3c1b) || hw == 0x3bf8 || (hw >= 0x431c && hw <= 0x4320);
++	return hw == 0x9513 || (hw >= 0x3b38 && hw <= 0x3b3f) || hw == 0x3b1c || (hw >= 0x41b1 && hw <= 0x41b5);
++}
+ void curWrite(uint32_t kind, uint32_t hw, uint32_t val) {
++	if (gCurWin1) {  // 0177
++		if (kind == KDal && curReg(hw)) {
++			gCur1LiveN = gCur1LiveN + 1;
++			liveWrite(hw, val);
++		} else {
++			gCur1OutN = gCur1OutN + 1, gCur1OutReg = hw;
++			put(hw, val);
++		}
++		return;
++	}
+ 	if (kind == KDal && curReg(hw)) {
+ 		gCurLiveN++;
+ 		liveWrite(hw, val);
+@@ -3241,6 +3260,10 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gTryLock = reinterpret_cast<boolean_t (*)(IOLock *)>(patcher.solveSymbol(KernelPatcher::KernelID, "_IOLockTryLock"));
+ 	patcher.clearError();
++	daldry::gCallAlloc = reinterpret_cast<void *(*)(void (*)(void *, void *), void *)>(patcher.solveSymbol(KernelPatcher::KernelID, "_thread_call_allocate"));  // 0177
++	patcher.clearError();
++	daldry::gCallEnter = reinterpret_cast<boolean_t (*)(void *)>(patcher.solveSymbol(KernelPatcher::KernelID, "_thread_call_enter"));
++	patcher.clearError();
+ 	LOG("daldry: mode set (rmb-dal=s/f): initializeDisplayPath %s, updateDisplayPathTiming %s, setDisplayMode %s, notify %s; "
+ 	    "plane (f): prepareDalDisplaySurfaceParameters %s, updateSurfaceInfo %s",
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+@@ -4934,6 +4957,7 @@ bool hd1Txn(const uint64_t *t);
+ bool hd1There();
+ void hd1Leave(bool owned, const char *why);
+ extern volatile bool gH1In;
++extern volatile bool gCur1In;  // 0177
+ void curBoot();  // 0160
+ void vblLive(void *fb);
+ void vblTick(uint32_t tick);
+@@ -8281,7 +8305,7 @@ void unmirror(const char *why) {
+ 	bool wasFb1 = gFb1Online;
+ 	gFb1Online = false;  // 0119: fb1 offline first (no more flips into HUBP1)
+ 	OSSynchronizeIO();
+-	for (int i = 0; i < 500 && gopfb::gH1In; i++)  // 0176
++	for (int i = 0; i < 500 && (gopfb::gH1In || gopfb::gCur1In); i++)  // 0176, 0177
+ 		IODelay(10);
+ 	gHdmiMirror = false;
+ 	if (wasFb1)
+@@ -8941,9 +8965,24 @@ void curW(uint32_t reg, uint32_t v) {
+ 		mmioWrite(reg + (reg >= 0x4185 ? 0x16b : 0xdc), v);
+ }
+ // 0126: fb1's own cursor registers (pipe 1, same layout as pipe 0 at the curW offsets), lock CUR_VUPDATE_LOCK_SET1.
+-void cur1W(uint32_t reg, uint32_t v) { mmioWrite(reg + (reg >= 0x4185 ? 0x16b : 0xdc), v); }
++// 0177: while Apple has it (gCur1Apple) gopfb only keeps its state: the image slot, and where macOS wants the cursor.
++volatile bool gCur1Apple, gCur1Stale;
++volatile uint64_t gCur1Want;  // x << 32 | y << 1 | visible, in one piece
++bool cur1Wide() {  // the DAL's pitch is always 256 px: every image of fb 1 as 256x256 then
++	static int w = -1;
++	if (w < 0)
++		w = checkKernelArgument("-rmbdalhcur");
++	return w;
++}
++void cur1AppleImage(bool ok);
++void cur1AppleState();
++void cur1W(uint32_t reg, uint32_t v) {
++	if (gCur1Apple)
++		return;
++	mmioWrite(reg + (reg >= 0x4185 ? 0x16b : 0xdc), v);
++}
+ void cur1Lock(bool on) {
+-	if (gCurLock)
++	if (gCurLock && !gCur1Apple)
+ 		mmioWrite(CurLockReg + 5, on ? 1u : 0u);
+ }
+ using FnConvertCursor = bool (*)(void *, void *, IOHardwareCursorDescriptor *, IOHardwareCursorInfo *);
+@@ -9007,6 +9046,10 @@ void cur1Program(bool on) {
+ 	constexpr uint32_t D = 0x34C0;
+ 	if (!gCur1Image || !gFb1Online)
+ 		return;
++	if (gCur1Apple) {  // 0177: pipe 1 was set up again: image and position once more, by Apple
++		gCur1Stale = true;
++		return;
++	}
+ 	uint64_t mc = gCur1Mc + gCur1Slot * CurBytes;
+ 	cur1Lock(true);
+ 	cur1W(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);
+@@ -9041,7 +9084,7 @@ IOReturn setCursorImage1(void *fb, void *image) {  // 0126: fb1, the HDMI displa
+ 		}
+ 		return kIOReturnUnsupported;
+ 	}
+-	uint32_t pitch = w <= 64 ? 64 : w <= 128 ? 128 : 256, pitchCode = pitch == 64 ? 0 : pitch == 128 ? 1 : 2;
++	uint32_t rows = cur1Wide() ? CurMax : h, pitch = cur1Wide() ? CurMax : w <= 64 ? 64 : w <= 128 ? 128 : 256, pitchCode = pitch == 64 ? 0 : pitch == 128 ? 1 : 2;
+ 	uint32_t lpc = pitch == 64 ? 3 : pitch == 128 ? 2 : 1;
+ 	uint32_t slot = (gCur1Slot + 1) % CurSlots;
+ 	uint8_t *dst = gCur1Cpu + slot * CurBytes;
+@@ -9050,14 +9093,17 @@ IOReturn setCursorImage1(void *fb, void *image) {  // 0126: fb1, the HDMI displa
+ 		if (pitch > w)
+ 			bzero(dst + (y * pitch + w) * 4, (pitch - w) * 4);
+ 	}
++	if (rows > h)  // 0177
++		bzero(dst + h * pitch * 4, (rows - h) * pitch * 4);
+ 	asm volatile("sfence" ::: "memory");
+ 	bool on = gFb1Online && (mmioRead(D + 0x678 + 0xdc) & 1);
+ 	gCur1Ctl = (3u << 8) | (pitchCode << 16) | (lpc << 24);
+-	gCur1Size = (pitch << 16) | h;
++	gCur1Size = (pitch << 16) | rows;
+ 	gCur1Slot = slot;
+ 	gCur1W = w, gCur1H = h;
+ 	gCur1Image = true;
+-	cur1Program(on);
++	if (!gCur1Apple)  // 0177
++		cur1Program(on);
+ 	static uint32_t n;
+ 	if (n++ < 4)
+ 		LOG("hwcursor: fb1 image #%u %ux%u (pitch %u) slot %u%s", n, w, h, pitch, slot, gFb1Online ? "" : " (fb1 offline: kept)");
+@@ -9071,6 +9117,8 @@ IOReturn setCursorImage(void *fb, void *image) {
+ 	IOReturn r = setCursorImage0(fb, image);
+ 	if (gCurApple && fbIndex(fb) == 0)
+ 		curAppleImage(image, r);
++	else if (gCur1Apple && fbIndex(fb) == 1)  // 0177
++		cur1AppleImage(r == kIOReturnSuccess);
+ 	return r;
+ }
+ IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
+@@ -9151,6 +9199,25 @@ IOReturn setCursorImage0(void *fb, void *image) {
+ 		    mmioRead(D + 0x679), mmioRead(D + 0x680), mmioRead(D + 0x681), mmioRead(D + 0xcf1), mmioRead(CurLockReg));
+ 	return kIOReturnSuccess;
+ }
++void cur1State(SInt32 x, SInt32 y, bool visible) {  // 0177: apart
++	constexpr uint32_t D = 0x34C0;
++	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
++	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(gFb1W) || y >= static_cast<SInt32>(gFb1H)) {
++		cur1Lock(true);
++		cur1W(D + 0x678, gCur1Ctl);
++		cur1W(D + 0xcf1, 3u << 4);
++		cur1Lock(false);
++		return;
++	}
++	uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
++	cur1Lock(true);
++	cur1W(D + 0x67c, (px << 16) | py);
++	cur1W(D + 0x67d, (hx << 16) | hy);
++	cur1W(D + 0x67f, hx & 0x1fff);
++	cur1W(D + 0x678, gCur1Ctl | 1);
++	cur1W(D + 0xcf1, (3u << 4) | 1);
++	cur1Lock(false);
++}
+ IOReturn setCursorState0(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 	first(22, "setCursorState", fb);
+ 	if (fbIndex(fb) == 0)
+@@ -9158,25 +9225,14 @@ IOReturn setCursorState0(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 	if (gHwCursor && fbIndex(fb) == 1) {  // 0126: fb1's cursor on pipe 1
+ 		if (!gCur1Image)
+ 			return kIOReturnUnsupported;
++		gCur1Want = static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32 | static_cast<uint32_t>(y) << 1 | (visible ? 1u : 0u);  // 0177
+ 		if (!gFb1Online)
+ 			return kIOReturnSuccess;
+-		constexpr uint32_t D = 0x34C0;
+-		uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
+-		if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(gFb1W) || y >= static_cast<SInt32>(gFb1H)) {
+-			cur1Lock(true);
+-			cur1W(D + 0x678, gCur1Ctl);
+-			cur1W(D + 0xcf1, 3u << 4);
+-			cur1Lock(false);
+-			return kIOReturnSuccess;
+-		}
+-		uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
+-		cur1Lock(true);
+-		cur1W(D + 0x67c, (px << 16) | py);
+-		cur1W(D + 0x67d, (hx << 16) | hy);
+-		cur1W(D + 0x67f, hx & 0x1fff);
+-		cur1W(D + 0x678, gCur1Ctl | 1);
+-		cur1W(D + 0xcf1, (3u << 4) | 1);
+-		cur1Lock(false);
++		OSSynchronizeIO();
++		if (gCur1Apple)
++			cur1AppleState();
++		else
++			cur1State(x, y, visible);
+ 		static uint32_t n;
+ 		if (n++ < 3)
+ 			LOG("hwcursor: fb1 move #%u to %d,%d", n, x, y);
+@@ -12725,6 +12781,7 @@ void hd1Free() {
+ 	gPresHold = false;
+ 	dalDisown();
+ }
++void cur1Off(const char *why);  // 0177
+ uint64_t hd1Q(uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; }
+ uint64_t hd1Dal() { return hd1Q(rmbCtrl4a(), 0x7938); }
+ bool hd1Sink(uint64_t iface) { return hd1Q(hd1Q(hd1Q(iface, 0x648), 0x380 + 8 * gH1.li), 0x28); }
+@@ -12766,6 +12823,7 @@ void hd1Path(bool on) {
+ void hd1Leave(bool owned, const char *why) {
+ 	gH1On = false;
+ 	OSSynchronizeIO();
++	cur1Off(why);  // 0177
+ 	if (!owned)
+ 		dalOwn();
+ 	if (gH1.set) {
+@@ -12955,6 +13013,263 @@ bool hd1Try(int how) {  // 0: was it there (and remove it), 1: set
+ 	opts->release();
+ 	return there;
+ }
++// Patch 0177 (-rmbdalhcur, with -rmbdalhdmi): gopfb off, step 5: the HDMI display's cursor through Apple's DAL. fb 1 has no AmdCursor
++// of Apple's to go through, so the kext still converts macOS' image into its own slots (256x256 now, the DAL's pitch is always 256 px)
++// and hands AmdDalHelper::setCursorImage / setCursorPosition the descriptor AmdCursor would; the DAL writes pipe 1's cursor
++// registers, in a cursor window of their own (daldry::curReg). It starts once fb 1's flips are Apple's (gH1On) and five positions and
++// the image come out right dry, and ends before fb 1 leaves the DAL: without a stream for fb 1 the DAL's cursor calls would go through
++// a NULL display, so gH1On is looked at under the window's lock. setCursorState may come with preemption off: the position goes
++// through a thread call, which takes the newest one. HUBP1 must show macOS' position; half a second beside it, 30 errors in a row or
++// a wrong dry run three times give the cursor back to gopfb for this boot.
++struct {
++	volatile uint32_t imgs, soft, moves, runs, pos, owed, errs, ctx, stuck, off;
++	volatile uint64_t ns, nsMax, nsImgMax;
++} gC1;
++volatile bool gCur1In, gCur1Owed, gCur1Soft;
++volatile uint32_t gCur1Row;
++void *gCur1Call;
++// Where the cursor has to be: false = off (hidden, beside the screen, drawn by IOFramebuffer).
++bool cur1Where(uint64_t want, uint32_t &px, uint32_t &py, uint32_t &hx, uint32_t &hy) {
++	auto x = static_cast<SInt32>(want >> 32), y = static_cast<SInt32>(static_cast<uint32_t>(want)) >> 1;
++	px = x > 0 ? static_cast<uint32_t>(x) : 0, py = y > 0 ? static_cast<uint32_t>(y) : 0;
++	hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
++	if ((want & 1) && hx <= 255 && hy <= 255 && px < gFb1W && py < gFb1H)
++		return true;
++	px = py = hx = hy = 0;
++	return false;
++}
++// AmdFbCursorDescriptor as at AmdCursor +0x138 (0158), for fb 1
++void cur1Desc(uint8_t *d, uint64_t want) {
++	bzero(d, 0x30);
++	uint32_t v[4];
++	bool on = cur1Where(want, v[0], v[1], v[2], v[3]);
++	auto put = [&](uint32_t o, uint32_t n) { memcpy(d + o, &n, 4); };
++	uint64_t mc = gCur1Mc + gCur1Slot * CurBytes;
++	d[0] = 1, d[0x1c] = on;
++	memcpy(d + 4, v, sizeof(v));
++	put(0x14, CurMax), put(0x18, CurMax), put(0x20, 32);
++	memcpy(d + 0x28, &mc, 8);
++}
++uint32_t cur1Ask(uint64_t dal, uint32_t slot, const uint8_t *d) {
++	return reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(hd1Q(hd1Q(dal, 0), slot))(dal, d);
++}
++// Image and / or position, live. False: not done now.
++bool cur1Commit(bool image, bool take = false) {
++	if (!daldry::gPreemptOn() || !daldry::gIntrOn()) {
++		gC1.ctx++;
++		return false;
++	}
++	bool done = false;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	IOLockLock(gWinLock);
++	gCur1In = true;
++	OSSynchronizeIO();
++	if (gH1On && gFb1Online && !gPresHold && !gPresPause && !daldry::gOn && (gCur1Apple || take)) {
++		gCur1Apple = true;
++		OSSynchronizeIO();
++		alignas(8) uint8_t d[0x30];
++		cur1Desc(d, gCur1Want);
++		uint64_t dal = hd1Dal();
++		uint32_t r1 = 0, r2 = 0;
++		daldry::gThr = current_thread();
++		daldry::gCurWin1 = true;
++		daldry::gCurWin = true;
++		daldry::gOn = true;
++		if (image)
++			r1 = cur1Ask(dal, 0x1a0, d);
++		r2 = cur1Ask(dal, 0x198, d);
++		daldry::gOn = false;
++		daldry::gCurWin = false;
++		daldry::gCurWin1 = false;
++		if (mmioRead(CurLockReg + 5) & 1) {
++			gC1.stuck++;
++			mmioWrite(CurLockReg + 5, 0);
++		}
++		done = !r1 && !r2;
++		if (done)
++			gCur1Row = 0, gC1.pos++;
++		else
++			gC1.errs++, gCur1Row = gCur1Row + 1;
++	}
++	OSSynchronizeIO();
++	gCur1In = false;
++	IOLockUnlock(gWinLock);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (image) {
++		if (ns > gC1.nsImgMax)
++			gC1.nsImgMax = ns;
++	} else {
++		gC1.ns += ns, gC1.runs++;
++		if (ns > gC1.nsMax)
++			gC1.nsMax = ns;
++	}
++	return done;
++}
++void cur1Run(void *, void *) {  // the thread call
++	gCur1Owed = false;
++	OSSynchronizeIO();
++	if (gCur1Apple && !cur1Commit(false))
++		gCur1Owed = true, gC1.owed++;
++}
++void cur1AppleState() {  // any context
++	gC1.moves++;
++	daldry::gCallEnter(gCur1Call);
++}
++void cur1AppleImage(bool ok) {
++	if (!ok) {  // IOFramebuffer draws this one in software: off until macOS places the next one
++		gC1.soft++;
++		gCur1Want = gCur1Want & ~1ULL;
++		OSSynchronizeIO();
++		if (!cur1Commit(false))
++			gCur1Owed = true;
++		return;
++	}
++	gC1.imgs++;
++	if (!cur1Commit(true))
++		gCur1Stale = true;  // the watcher does it
++}
++void cur1Off(const char *why) {  // gopfb's again, from its own state
++	if (!gCur1Apple)
++		return;
++	gCur1Apple = false;
++	OSSynchronizeIO();
++	IOLockLock(gWinLock);  // nobody is inside any more
++	IOLockUnlock(gWinLock);
++	gCur1Owed = gCur1Stale = false;
++	if (gFb1Online) {
++		uint64_t w = gCur1Want;
++		cur1Program(false);
++		cur1State(static_cast<SInt32>(w >> 32), static_cast<SInt32>(static_cast<uint32_t>(w)) >> 1, w & 1);
++	}
++	static uint32_t n;
++	if (n++ < 30)
++		LOG("hdmicur: gopfb has the HDMI cursor (%s)", why);
++}
++// Image and five positions dry.
++bool cur1Probe() {
++	const SInt32 at[][2] = {{1, 1}, {static_cast<SInt32>(gFb1W / 2), static_cast<SInt32>(gFb1H / 2)}, {static_cast<SInt32>(gFb1W - 2), static_cast<SInt32>(gFb1H - 2)}, {-3, 7}, {5, -4}};
++	constexpr uint32_t N = arrsize(at);
++	uint32_t pos[N] {}, hot[N] {}, ctl[N + 1] {}, good = 0, al = 0, ah = 0, size = 0, r1 = 0xdead, rr = 0;
++	uint64_t mc = gCur1Mc + gCur1Slot * CurBytes;
++	WinCount c {};
++	bool asked = false;
++	uint32_t keep = daldry::gRecN;
++	inWindow([&] {
++		if (!gH1On || gPresHold)
++			return;
++		asked = true;
++		alignas(8) uint8_t d[0x30];
++		uint64_t dal = hd1Dal();
++		for (uint32_t i = 0; i <= N; i++) {  // the last: off
++			cur1Desc(d, i < N ? static_cast<uint64_t>(static_cast<uint32_t>(at[i][0])) << 32 | static_cast<uint32_t>(at[i][1]) << 1 | 1 : 0);
++			if (!i) {
++				r1 = cur1Ask(dal, 0x1a0, d);
++				daldry::get(0x3c15, al), daldry::get(0x3c16, ah), daldry::get(0x3c17, size);
++			}
++			rr |= cur1Ask(dal, 0x198, d);
++			if (i < N)
++				daldry::get(0x3c18, pos[i]), daldry::get(0x3c19, hot[i]);
++			daldry::get(0x3c14, ctl[i]);
++		}
++	}, c);
++	daldry::gRecN = keep;
++	for (uint32_t i = 0; i < N; i++) {
++		uint32_t px, py, hx, hy;
++		cur1Where(static_cast<uint64_t>(static_cast<uint32_t>(at[i][0])) << 32 | static_cast<uint32_t>(at[i][1]) << 1 | 1, px, py, hx, hy);
++		good += pos[i] == (px << 16 | py) && hot[i] == (hx << 16 | hy) && (ctl[i] & 1);
++	}
++	bool ok = asked && !r1 && !rr && good == N && !(ctl[N] & 1) && al == static_cast<uint32_t>(mc) && (ah & 0xffff) == (static_cast<uint32_t>(mc >> 32) & 0xffff) && size == 0x01000100;
++	static uint32_t n;
++	if (n++ < 20 || !ok)
++		LOG("hdmicur: dry: image %x at %x_%08x (slot at %llx), SIZE %x; %u of %u positions right (%x %x / %x %x), off: CONTROL %x; %u writes, %u DMUB -> %s", r1, ah & 0xffff, al, mc, size, good, N,
++		    pos[2], hot[2], pos[3], hot[3], ctl[N], c.writes, c.cmds, ok ? "Apple's cursor" : asked ? "gopfb's cursor" : "later");
++	return ok;
++}
++struct Cur1Watch {
++	uint32_t hold, fails, off, sec, next;
++	void step() {  // every 100 ms, on Hd1Watch's thread
++		if (!gCur1Call || fails >= 3)
++			return;
++		if (!gCur1Apple) {
++			if (!gH1On || !gFb1Online || gHdmiMirror || gPresHold || gPresPause || !gCur1Image) {
++				hold = 0;
++				return;
++			}
++			if (++hold < 3)
++				return;
++			hold = off = 0;
++			gCur1Row = 0;
++			gCur1Owed = gCur1Stale = false;
++			if (cur1Probe() && cur1Commit(true, true)) {
++				LOG("hdmicur: Apple has the HDMI cursor: CONTROL %x SURFACE %x_%08x SIZE %x POSITION %x, CNVC %x", mmioRead(0x3c14), mmioRead(0x3c16), mmioRead(0x3c15), mmioRead(0x3c17),
++				    mmioRead(0x3c18), mmioRead(0x431c));
++				sec = 0, next = 100;
++			} else if (gH1On && !gPresHold) {
++				fail("the DAL did not take it");
++			} else {
++				cur1Off("later");
++			}
++			return;
++		}
++		if (!gH1On || gPresPause) {
++			cur1Off(gPresPause ? "sleep / off" : "fb 1's flips are not Apple's any more");
++			return;
++		}
++		if (++sec >= next) {
++			next = next == 100 ? 600 : next + 6000;
++			stats("running");
++		}
++		if (gPresHold || !gFb1Online)
++			return;
++		if (gCur1Row >= 30) {
++			fails = 2;
++			fail("30 errors in a row");
++			return;
++		}
++		if (gCur1Stale) {
++			gCur1Stale = false;
++			OSSynchronizeIO();
++			if (!cur1Commit(true))
++				gCur1Stale = true;
++			return;
++		}
++		if (gCur1Owed) {
++			cur1Run(nullptr, nullptr);
++			return;
++		}
++		uint64_t w = gCur1Want;
++		uint32_t px, py, hx, hy;
++		bool on = cur1Where(w, px, py, hx, hy);
++		uint32_t ctl = mmioRead(0x3c14), pos = mmioRead(0x3c18);
++		OSSynchronizeIO();
++		if (w != gCur1Want || gCur1In)
++			return;
++		if ((ctl & 1) == (on ? 1u : 0u) && (!on || pos == (px << 16 | py))) {
++			off = 0;
++			return;
++		}
++		gC1.off++;
++		if (++off == 2)
++			gCur1Stale = true;  // once more, image and all
++		if (off >= 5) {
++			LOG("hdmicur: HUBP1 has CONTROL %x POSITION %x, macOS wants %d,%d %s", ctl, pos, static_cast<SInt32>(w >> 32), static_cast<SInt32>(static_cast<uint32_t>(w)) >> 1, on ? "on" : "off");
++			fail("the cursor is not where macOS has it");
++		}
++	}
++	void fail(const char *why) {
++		fails++, hold = off = 0;
++		cur1Off(why);
++		stats(why);
++		LOG("hdmicur: attempt %u of 3 failed (%s): gopfb's HDMI cursor%s", fails, why, fails >= 3 ? " for this boot" : "");
++	}
++	void stats(const char *when) {
++		LOG("hdmicur: %s: images %u, drawn by IOFramebuffer %u; moves %u, positions to the DAL %u, put off %u, errors %u, wrong context %u, lock left on %u, not in place %u; %llu us on average, "
++		    "%llu at most, image %llu at most; registers written %u, kept out %u (last %x)",
++		    when, gC1.imgs, gC1.soft, gC1.moves, gC1.pos, gC1.owed, gC1.errs, gC1.ctx, gC1.stuck, gC1.off, gC1.runs ? gC1.ns / gC1.runs / 1000 : 0, gC1.nsMax / 1000, gC1.nsImgMax / 1000,
++		    daldry::gCur1LiveN, daldry::gCur1OutN, daldry::gCur1OutReg);
++	}
++};
++Cur1Watch gC1W;
+ // One look every 100 ms. False: given up for this boot.
+ struct Hd1Watch {
+ 	uint32_t wait, gone, waited, tries, idx, tryWas, live, said, underflow;
+@@ -13058,6 +13373,11 @@ void hd1Boot() {
+ 		return;
+ 	}
+ 	gH1Boot = true;
++	if (checkKernelArgument("-rmbdalhcur")) {  // 0177
++		if (gHwCursor && daldry::gCallAlloc && daldry::gCallEnter)
++			gCur1Call = daldry::gCallAlloc(cur1Run, nullptr);
++		LOG("hdmicur: -rmbdalhcur: %s", gCur1Call ? "waiting for Apple's HDMI flips" : "no hardware cursor or no thread call: nothing done");
++	}
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
+ 			if (hd1Try(0)) {
+@@ -13065,9 +13385,11 @@ void hd1Boot() {
+ 				return;
+ 			}
+ 			LOG("hdmilive: -rmbdalhdmi: waiting for fb 0's presenter and the HDMI display");
+-			do
++			do {
+ 				IOSleep(100);
+-			while (gH1W.step());
++				gC1W.step();  // 0177
++			} while (gH1W.step());
++			cur1Off("gopfb has the flips");
+ 		}, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+ }
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,658 @@
+From 1dd84a6314f847bab15f4a5af7087bddd65706a4 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 06:12:07 +0700
+Subject: [PATCH] RembrandtGfx: macOS' HDMI flips through Apple's presenter
+ (-rmbdalhdmi)
+
+Once fb 0's flips are Apple's, the HDMI monitor is made known to the DAL,
+dry, and stays there. fb 1's presenter gets macOS' flips when three dry
+ones were right and cheap; only OTG1's lock and HUBPREQ1's address and
+FLIP_CONTROL reach the hardware, and gopfb writes the address when HUBP1
+does not hold macOS' surface afterwards.
+
+The display leaves the DAL, dry, when it is unplugged or replaced, when
+fb 0's presenter ends, and before a scaled mode is computed for the first
+time. After three failures gopfb keeps the flips for that boot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 535 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 523 insertions(+), 12 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index f32062d..294a076 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -919,15 +919,26 @@ volatile bool gPres;  // the window is the live presenter's
+ bool gPresFlip, gPresDry;  // 0156: dry = nothing is let through, nothing counted
+ uint32_t gPresIdx, gPresLiveN, gPresKeptN, gPresCmds, gPresImm, gPresOtherN, gPresSpMin = ~0u;
+ PresKept gPresOther[64];  // registers left out although the DAL wanted another value
++// Patch 0176: the live window is fb 1's (HDMI): OTG1's update lock, HUBPREQ1's surface address and FLIP_CONTROL, nothing else.
++volatile bool gPres1;
++volatile uint32_t gPres1Live, gPres1Kept;
++constexpr uint32_t Otg1Lock = 0x50cb;
+ bool presReg(uint32_t hw) {
+ 	if (gPresDry)
+ 		return false;
++	if (gPres1)
++		return hw == Otg1Lock || hw == 0x3ba6 || hw == 0x3ba7 || hw == 0x3bb7;
+ 	if (hw == Otg0Lock || hw == 0x41ad || (hw >= 0x41ee && hw <= 0x41fa) || (hw >= 0x9100 && hw <= 0x9149) || hw == 0x900c)
+ 		return true;
+ 	return gPresFlip && (hw == 0x3aca || hw == 0x3acb || hw == 0x3adb);
+ }
+ void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 	if (kind == KDal && presReg(hw)) {
++		if (gPres1) {  // 0176
++			gPres1Live = gPres1Live + 1;
++			liveWrite(hw, val);
++			return;
++		}
+ 		gPresLiveN++;
+ 		if (hw == 0x9102) {  // every word of the gamma table with its own index (0154)
+ 			liveWrite(0x9101, gPresIdx++ & 0x1ff);
+@@ -943,7 +954,9 @@ void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 		liveWrite(hw, val);
+ 		return;
+ 	}
+-	if (!gPresDry)
++	if (gPres1)
++		gPres1Kept = gPres1Kept + 1;
++	else if (!gPresDry)
+ 		gPresKeptN++;
+ 	if (hw == DmcubInbox1Wptr) {
+ 		put(hw, val);
+@@ -961,7 +974,7 @@ void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 			sh &= ~0x30000u;
+ 	}
+ 	put(hw, sh);
+-	if (gPresDry || inPhy(hw) || fieldKind(hw) != Fields::None)  // 0156: no field remap here, it logs
++	if (gPresDry || gPres1 || inPhy(hw) || fieldKind(hw) != Fields::None)  // 0156: no field remap here, it logs
+ 		return;
+ 	uint32_t cur = mmioRead(hw), out = val;
+ 	if (cur == out)
+@@ -4916,6 +4929,11 @@ VblCount gVblC[2];
+ volatile bool gVblStorm, gVblTest;
+ volatile bool gVblLive;  // 0152: 'vbl ' comes from the GPU's interrupt (Apple's event), not from gopfb's timer thread
+ void presBoot();  // 0156
++void hd1Boot();  // 0176
++bool hd1Txn(const uint64_t *t);
++bool hd1There();
++void hd1Leave(bool owned, const char *why);
++extern volatile bool gH1In;
+ void curBoot();  // 0160
+ void vblLive(void *fb);
+ void vblTick(uint32_t tick);
+@@ -5635,15 +5653,8 @@ volatile SInt32 gAmtrFb[4];
+ struct Fb1Txn { volatile bool ready, logged; uint64_t t0, t1, t2, surf; };
+ Fb1Txn gFb1Txn[4];
+ volatile uint32_t gTiling1Last = 0xffffffff, gAddrCfg1Last = 0xffffffff;
+-void fb1FlipProgram(uint64_t a) {
++void fb1Tiling() {  // 0176: apart, Apple's flips need it too
+ 	constexpr uint32_t D = 0x34C0;
+-	constexpr uint64_t Vram = 0x80000000ULL;
+-	uint64_t need = static_cast<uint64_t>(gFb1W) * 4 * gFb1H, base = gMode.fbBaseMc;
+-	gFlipLast1 = a;
+-	if (!gFb1Online || !base || a < base || a + need > base + Vram || (a & 0xff)) {
+-		OSIncrementAtomic(&gFlip1Bad);
+-		return;
+-	}
+ 	if (gFlipPtr1) {
+ 		auto f = reinterpret_cast<const volatile uint32_t *>(gFlipPtr1 - 8);
+ 		uint32_t pipes = f[0x30 / 4], ilv = f[0x34 / 4], frags = f[0x38 / 4], pkrs = f[0x3c / 4], sw = f[0x40 / 4];
+@@ -5659,6 +5670,16 @@ void fb1FlipProgram(uint64_t a) {
+ 			}
+ 		}
+ 	}
++}
++void fb1FlipProgram(uint64_t a) {
++	constexpr uint64_t Vram = 0x80000000ULL;
++	uint64_t need = static_cast<uint64_t>(gFb1W) * 4 * gFb1H, base = gMode.fbBaseMc;
++	gFlipLast1 = a;
++	if (!gFb1Online || !base || a < base || a + need > base + Vram || (a & 0xff)) {
++		OSIncrementAtomic(&gFlip1Bad);
++		return;
++	}
++	fb1Tiling();
+ 	mmioWrite(0x3ba7, static_cast<uint32_t>(a >> 32) & 0xffff);
+ 	mmioWrite(0x3ba6, static_cast<uint32_t>(a));
+ 	OSIncrementAtomic(&gFlip1Ok);
+@@ -5955,7 +5976,7 @@ IOReturn enable(void *fb) {
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+ 		dalEnableRest(fb);  // 0167: nothing without -rmbdalen
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+-		vblLive(fb), presBoot(), curBoot();  // 0160: -rmbdalcur. 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '. 0156: -rmbdalpres
++		vblLive(fb), presBoot(), curBoot(), hd1Boot();  // 0160: -rmbdalcur. 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '. 0156: -rmbdalpres
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+ }
+ 
+@@ -6373,6 +6394,8 @@ void scaleThread(void *, wait_result_t) {
+ 	dalOwn();
+ 	gPresHold = true;
+ 	OSSynchronizeIO();
++	if (hd1There())  // 0176
++		hd1Leave(true, "a new scaled mode is to be computed");
+ 	gScJob.idx = scaleCompute(gScJob.fb, gScJob.w, gScJob.h);
+ 	gPresStale = true;
+ 	gCurStale = true;  // 0160
+@@ -8257,6 +8280,9 @@ void unmirror(const char *why) {
+ 		return;
+ 	bool wasFb1 = gFb1Online;
+ 	gFb1Online = false;  // 0119: fb1 offline first (no more flips into HUBP1)
++	OSSynchronizeIO();
++	for (int i = 0; i < 500 && gopfb::gH1In; i++)  // 0176
++		IODelay(10);
+ 	gHdmiMirror = false;
+ 	if (wasFb1)
+ 		gopfb::fb1Connect();
+@@ -9259,7 +9285,8 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 		}
+ 		if (gFlipOn && i == 1 && gFb1Online && gMode.fbBaseMc && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {  // 0119
+ 			gFlipPtr1 = t[2] + 8;
+-			fb1FlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
++			if (!hd1Txn(t))  // 0176
++				fb1FlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
+ 		}
+ 		if (i == 0) {  // 0157
+ 			gTxnStamp = mach_absolute_time(), gTxnTick = gTicksFwd(), gTxnVup = gVblC[1].n;
+@@ -12351,7 +12378,12 @@ void hdmiFlips(uint64_t ctrl, uint64_t iface, uint64_t gamma, uint8_t *path) {
+ 	}
+ 	IOFree(c, sizeof(TxnCap));
+ }
++bool gH1Boot;  // 0176: -rmbdalhdmi keeps the HDMI display in the DAL: no probe beside it
+ void hdmiProbe() {
++	if (gH1Boot) {
++		LOG("dalhdmi: refused: -rmbdalhdmi has the HDMI display in the DAL");
++		return;
++	}
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
+ 	uint64_t ctrl = rmbCtrl4a(), f = q(ctrl, 0xc0), dal = q(ctrl, 0x7938), iface = q(dal, 0x48), dc = q(iface, 0x648), asic = q(ctrl, 0x7900);
+@@ -12560,6 +12592,485 @@ void hdmiProbe() {
+ 	LOG("dalhdmi: done");
+ 	daldry::dsync(2000);
+ }
++// Patch 0176 (-rmbdalhdmi, with -rmbdalpres, -rmbdalscflip and -rmbhdmiout): gopfb off, step 5: macOS' flips of the HDMI display
++// through Apple's AmdFbPresenter, live. The kext still lights the port and sets pipe 1 up. Once fb 0's flips are Apple's and macOS
++// draws on the HDMI display, the monitor is made known to the DAL as 0174 did (EDID, setDisplayMode, all dry) and stays there. That
++// is a full update of everything for the DAL, so fb 0's presenter learns its plane again (0169); then fb 1's presenter gets three flips
++// dry, and only when the later ones are cheap and right does it get macOS' flips. Its live window lets OTG1's lock and HUBPREQ1's
++// address and FLIP_CONTROL through (daldry::presReg). HUBP1 must hold macOS' surface afterwards, otherwise gopfb writes it as before.
++// Only the flip part is passed on: gopfb never showed colours on HDMI, and a matrix costs a full update.
++// The display is taken out of the DAL, dry, when it is unplugged or another one comes, when fb 0's presenter ends, before a scaled
++// mode is computed that was not known yet, and when flips fail; after three failures gopfb keeps them for this boot.
++struct Hd1Stat {
++	volatile uint32_t calls, flips, fixed, held, busy, ctx, other, errs, rr, stuck, slow, stackMin;
++	volatile uint64_t ns, nsMax;
++};
++Hd1Stat gH1S;
++volatile bool gH1On, gH1In, gH1Fail;
++volatile uint32_t gH1Row, gH1SlowRow;  // wrong ones / slow ones in a row
++uint64_t gH1Pres, gH1Iface;
++uint32_t gH1Need;
++struct {
++	uint8_t *path, *gamma, *st, *edid;
++	TxnCap *c;
++	uint8_t v2[sizeof(gFb1V2)];
++	uint32_t el, li;
++	volatile bool set;  // fb 1 is in the DAL. Changed only by who has dalOwn()
++} gH1;
++bool hd1There() { return gH1.set; }
++uint32_t hd1Ask(uint64_t pres, uint64_t iface, uint64_t *txn, uint64_t &ns) {  // in a window
++	auto at = [](uint64_t a) { return reinterpret_cast<volatile uint64_t *>(a); };
++	*at(pres + 0xd8) = 0, *at(pres + 0xe8) = 0;  // the one before was retired by gopfb's 'txni'
++	uint64_t psr = *at(iface + 0x468), t0 = mach_absolute_time();
++	*at(iface + 0x468) = 0;
++	uint32_t rr = reinterpret_cast<uint32_t (*)(uint64_t, void *)>(gfbPresHandle)(pres, txn);
++	*at(iface + 0x468) = psr;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return rr;
++}
++// From setAttribute('amtr') of fb 1, after cap1Note: true = the flip is on HUBP1. Never waits, never logs.
++bool hd1Txn(const uint64_t *t) {
++	if (!gH1On)
++		return false;
++	gH1S.calls++;
++	if (gPresHold || gPresPause) {
++		gH1S.held++;
++		return false;
++	}
++	if (!daldry::gPreemptOn() || !daldry::gIntrOn()) {
++		gH1S.ctx++;
++		return false;
++	}
++	constexpr uint64_t Vram = 0x80000000ULL;
++	auto f = reinterpret_cast<const volatile uint32_t *>(t[2]);
++	uint64_t a = *reinterpret_cast<const volatile uint64_t *>(t[2] + 8), base = gMode.fbBaseMc, need = static_cast<uint64_t>(gFb1W) * 4 * gFb1H;
++	uint32_t left = static_cast<uint32_t>(daldry::gStackLeft());
++	if (left < gH1S.stackMin)
++		gH1S.stackMin = left;
++	if (!(f[1] >> 8 & 0xff) || f[0x14 / 4] != gFb1W || !base || a < base || a + need > base + Vram || (a & 0xff) || left < gH1Need) {
++		gH1S.other++;
++		return false;
++	}
++	if (!daldry::gTryLock(gWinLock)) {
++		gH1S.busy++;
++		return false;
++	}
++	bool done = false;
++	gH1In = true;
++	OSSynchronizeIO();
++	if (gH1On && gH1Pres && gFb1Online && !gPresHold && !gPresPause && !daldry::gOn) {
++		static uint64_t txn[0x44];
++		bzero(txn, sizeof(txn));
++		txn[0] = 1, txn[1] = 1, txn[2] = reinterpret_cast<uint64_t>(gCap1.flip);
++		gFlipLast1 = a;
++		fb1Tiling();
++		uint64_t ns = 0;
++		daldry::gThr = current_thread();
++		daldry::gPres1 = true;
++		daldry::gPres = true;
++		daldry::gOn = true;
++		uint32_t rr = hd1Ask(gH1Pres, gH1Iface, txn, ns);
++		daldry::gOn = false;
++		daldry::gPres = false;
++		daldry::gPres1 = false;
++		if (mmioRead(daldry::Otg1Lock) & 1) {
++			gH1S.stuck++;
++			daldry::liveWrite(daldry::Otg1Lock, 0);
++		}
++		gH1S.ns += ns;
++		if (ns > gH1S.nsMax)
++			gH1S.nsMax = ns;
++		gH1SlowRow = ns > 1000000ULL ? gH1SlowRow + 1 : 0;
++		if (ns > 1000000ULL)
++			gH1S.slow++;
++		if (rr)
++			gH1S.errs++, gH1S.rr = rr;
++		done = !rr && mmioRead(0x3ba6) == static_cast<uint32_t>(a) && (mmioRead(0x3ba7) & 0xffff) == (static_cast<uint32_t>(a >> 32) & 0xffff);
++		if (done)
++			gH1S.flips++, gH1Row = 0, OSIncrementAtomic(&gFlip1Ok);
++		else
++			gH1S.fixed++, gH1Row = gH1Row + 1;
++		if (gH1Row >= 30 || gH1SlowRow >= 120)
++			gH1On = false, gH1Fail = true;
++	}
++	OSSynchronizeIO();
++	gH1In = false;
++	IOLockUnlock(gWinLock);
++	return done;
++}
++void hd1Stats(const char *when) {
++	auto s = gH1S;
++	uint32_t n = s.flips + s.fixed;
++	LOG("hdmilive: %s: %u HDMI flips asked: %u by Apple, %u put right by gopfb; left to gopfb: %u during dry runs, %u window busy, %u wrong context, %u other; errors %u (last %x), lock left on %u",
++	    when, s.calls, s.flips, s.fixed, s.held, s.busy, s.ctx, s.other, s.errs, s.rr, s.stuck);
++	LOG("hdmilive: %s: flip %llu us on average, %llu us at most, over 1 ms %u; stack left at least %d; registers written %u, left out %u; HUBP1 CNTL %x, surface %x_%08x, FLIP_CONTROL %x, OTG1 lock %x",
++	    when, n ? s.ns / n / 1000 : 0, s.nsMax / 1000, s.slow, static_cast<int>(s.stackMin), daldry::gPres1Live, daldry::gPres1Kept, mmioRead(0x3b8f), mmioRead(0x3ba7), mmioRead(0x3ba6),
++	    mmioRead(0x3bb7), mmioRead(daldry::Otg1Lock));
++}
++// The DAL for this thread alone; the cursor is gopfb's then. False: it stayed Apple's for a second.
++bool hd1Hold() {
++	gPresHold = true;
++	OSSynchronizeIO();
++	IOLockLock(gWinLock);  // nobody is inside any more
++	IOLockUnlock(gWinLock);
++	gPresScIdx = ~0u;
++	for (int i = 0; i < 20 && gCurApple; i++)
++		IOSleep(50);
++	return !gCurApple;
++}
++void hd1Free() {
++	gPresStale = true;
++	gCurStale = true;
++	OSSynchronizeIO();
++	gPresHold = false;
++	dalDisown();
++}
++uint64_t hd1Q(uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; }
++uint64_t hd1Dal() { return hd1Q(rmbCtrl4a(), 0x7938); }
++bool hd1Sink(uint64_t iface) { return hd1Q(hd1Q(hd1Q(iface, 0x648), 0x380 + 8 * gH1.li), 0x28); }
++bool hd1Detect(uint64_t iface, bool low) {
++	auto &e = daldry::gI2c;
++	WinCount c {};
++	uint32_t rr = 0xdead;
++	bzero(gH1.st, 0x800);
++	*reinterpret_cast<uint32_t *>(gH1.st) = gH1.li;
++	bzero(&e, sizeof(e));
++	e.edid = gH1.edid, e.edidLen = gH1.el, e.hpdLow = low, e.on = true;
++	bool ran = inWindow([&] { rr = reinterpret_cast<uint32_t (*)(uint64_t, uint32_t, uint8_t *)>(hd1Q(hd1Q(iface, 0), 0x50))(iface, 1, gH1.st); }, c);
++	e.on = e.hpdLow = false;
++	bool there = hd1Sink(iface), good = ran && !rr && (low ? !there : there && (gH1.st[4] & 1) && !memcmp(gH1.st + 0x10, gH1.edid, gH1.el));
++	LOG("hdmilive: linkDetect(link %u, %s) = %x: sink %s, %u writes -> %s", gH1.li, low ? "no monitor" : "monitor", rr, there ? "there" : "none", c.writes, good ? "ok" : "NOT as expected");
++	return good;
++}
++bool hd1Mode(uint64_t dal, const char *what) {
++	WinCount c {};
++	uint32_t rr = 0xdead, t0 = daldry::ms(), t1 = t0;
++	daldry::gI2c.on = true;
++	bool ran = inWindow([&] {
++		rr = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(daldry::gSetMode)(dal, gH1.path, gH1.gamma);
++		t1 = daldry::ms();
++	}, c);
++	daldry::gI2c.on = false;
++	LOG("hdmilive: %s: setDisplayMode(fb 1) %s %x after %u ms, dry: %u writes, %u DMUB", what, ran ? "=" : "NOT RUN", rr, t1 - t0, c.writes, c.cmds);
++	return ran && !rr;
++}
++void hd1Path(bool on) {
++	bzero(gH1.path, 0x800);
++	reinterpret_cast<void (*)(uint64_t, uint8_t *)>(daldry::gInitPath)(1, gH1.path);
++	gH1.path[0] = 1;
++	*reinterpret_cast<uint32_t *>(gH1.path + 0xd0) = on;
++	*reinterpret_cast<uint32_t *>(gH1.path + 0xec) = gH1.li;
++	gH1.path[0x719] = on;
++}
++// fb 1 out of the DAL, dry. owned: the caller has dalOwn() and the hold, and tells the presenter and the cursor afterwards.
++void hd1Leave(bool owned, const char *why) {
++	gH1On = false;
++	OSSynchronizeIO();
++	if (!owned)
++		dalOwn();
++	if (gH1.set) {
++		if (!hd1Hold())
++			LOG("hdmilive: the cursor is still Apple's");
++		uint32_t keep = daldry::gRecN;
++		uint64_t dal = hd1Dal(), iface = hd1Q(dal, 0x48);
++		LOG("hdmilive: HDMI out of Apple's DAL: %s", why);
++		if (gH1Pres)
++			reinterpret_cast<OSObject *>(gH1Pres)->release();
++		gH1Pres = 0;
++		hd1Path(false);
++		if (!hd1Mode(dal, "offline"))
++			gH1Fail = true;
++		if (!hd1Detect(iface, true))
++			gH1Fail = true;
++		daldry::gRecN = keep;
++		gH1.set = false;
++		if (!owned) {
++			hd1Free();
++			return;
++		}
++	}
++	if (!owned)
++		dalDisown();
++}
++// fb 1 into the DAL, dry, with a presenter of its own.
++bool hd1Enter() {
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	uint64_t ctrl = rmbCtrl4a(), f = hd1Q(ctrl, 0xc0), f1 = reinterpret_cast<uint64_t>(gFbPtr[1]), dal = hd1Dal(), iface = hd1Q(dal, 0x48), dc = hd1Q(iface, 0x648),
++	         asic = hd1Q(ctrl, 0x7900), gam0 = hd1Q(f, 0x8a08);
++	if (!gAppleFb0Fwd() || !f || !f1 || hd1Q(ctrl, 0xc8) != f1 || !iface || !dc || !asic || !gam0 || !gWinLock || !daldry::gRec || !(u(dal, 0x2cc) & 1) || !daldry::gInitPath ||
++	    !daldry::gUpdateTiming || !daldry::gSetMode || !gfbPresCreate || !gfbPresHandle || !daldry::gPreemptOn || !daldry::gIntrOn || !daldry::gStackLeft || !daldry::gTryLock) {
++		LOG("hdmilive: refused: an object or a function of Apple's is missing");
++		return false;
++	}
++	uint32_t links = u(dc, 0x378) & 0xff, li = ~0u;
++	for (uint32_t i = 0; i < links && i < 8; i++) {
++		uint64_t l = hd1Q(dc, 0x380 + 8 * i);
++		if (l && u(l, 0x38) == 4 && li == ~0u)  // SIGNAL_TYPE_HDMI_TYPE_A
++			li = i;
++	}
++	if (li == ~0u || li == 0) {
++		LOG("hdmilive: refused: no HDMI link in the DAL (%d)", static_cast<int>(li));
++		return false;
++	}
++	if (!gH1.path) {  // kept for good
++		auto a = static_cast<uint8_t *>(IOMalloc(0x800 + 0x800 + 256)), g = static_cast<uint8_t *>(IOMalloc(daldry::GammaBytes));
++		auto c = static_cast<TxnCap *>(IOMalloc(sizeof(TxnCap)));
++		if (!a || !g || !c) {
++			if (a)
++				IOFree(a, 0x800 + 0x800 + 256);
++			if (g)
++				IOFree(g, daldry::GammaBytes);
++			if (c)
++				IOFree(c, sizeof(TxnCap));
++			LOG("hdmilive: refused: out of memory");
++			return false;
++		}
++		bzero(g, daldry::GammaBytes);
++		g[1] = 1;  // linear (0100)
++		gH1.gamma = g, gH1.st = a + 0x800, gH1.edid = a + 0x1000, gH1.c = c, gH1.path = a;
++	}
++	dalOwn();
++	bool ok = false;
++	if (!hd1Hold()) {
++		LOG("hdmilive: refused: the cursor stayed Apple's");
++	} else {
++		uint32_t keep = daldry::gRecN;
++		daldry::gCmdLines = 0;
++		gH1.li = li;
++		bzero(gH1.edid, 256);
++		gH1.el = gFb1EdidLen < 256 ? gFb1EdidLen : 256;
++		memcpy(gH1.edid, gFb1Edid, gH1.el);
++		memcpy(gH1.v2, gFb1V2, sizeof(gH1.v2));
++		// 0174: plugged in at boot, the boot's detectAllDisplays left a sink without an EDID there: off first
++		if ((!hd1Sink(iface) || hd1Detect(iface, true)) && hd1Detect(iface, false)) {
++			IODetailedTimingInformationV2 t {};
++			memcpy(&t, gH1.v2, sizeof(gH1.v2));
++			t.signalConfig = kIODigitalSignal;
++			t.numLinks = 1;
++			t.pixelEncoding = kIOPixelEncodingRGB444;
++			t.bitsPerColorComponent = kIOBitsPerColorComponent8;
++			t.colorimetry = kIOColorimetryNativeRGB;
++			t.dynamicRange = kIODynamicRangeSDR;
++			uint64_t base = reinterpret_cast<uint64_t (*)(uint64_t)>(hd1Q(hd1Q(asic, 0), 0x178))(asic);
++			uint64_t surf = static_cast<uint64_t>(mmioRead(0x3ba7) & 0xffff) << 32 | mmioRead(0x3ba6);
++			uint32_t pitch = (mmioRead(0x3ba3) & 0x3fff) + 1, ru = 0xdead;
++			bool onScreen = base && surf >= base && surf < base + 0x80000000ULL && pitch == gFb1W;
++			hd1Path(true);
++			if (onScreen) {
++				*reinterpret_cast<uint64_t *>(gH1.path + 0x740) = surf - base;
++				*reinterpret_cast<uint32_t *>(gH1.path + 0x750) = pitch * 4;
++				*reinterpret_cast<uint16_t *>(gH1.path + 0x754) = 32;
++				ru = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, const void *, const void *)>(daldry::gUpdateTiming)(f, gH1.path, &t, nullptr);
++			}
++			LOG("hdmilive: %ux%u, %llu Hz on link %u: updateDisplayPathTiming = %x; HUBP1 shows %llx, pitch %u", t.horizontalActive, t.verticalActive, t.pixelClock, li, ru, surf, pitch);
++			bool moded = onScreen && !ru && hd1Mode(dal, "HDMI");
++			uint64_t disp = hd1Q(iface, 0x478);
++			uint32_t pstate = u(reinterpret_cast<uint64_t>(gH1.path), 0x758) & 0xf;
++			if (moded && disp && (u(disp, 8) >> 16 & 0xff) == 1 && hd1Q(disp, 0x10) && (pstate < 2 || pstate > 4)) {
++				struct {
++					uint64_t fb, ctrl, path, workLoop, txni, gamma;
++				} info {f1, ctrl, reinterpret_cast<uint64_t>(gH1.path), 0, 0, gam0};
++				gH1Pres = reinterpret_cast<uint64_t (*)(void *)>(gfbPresCreate)(&info);
++				if (gH1Pres) {
++					uint64_t blank = 0;
++					nanoseconds_to_absolutetime(500000, &blank);
++					*reinterpret_cast<volatile uint64_t *>(gH1Pres + 0xf0) = blank ? blank : 1;  // as 0168
++					gH1Iface = iface;
++					ok = true;
++				}
++			}
++			LOG("hdmilive: display object %d, power state %u, presenter %d -> %s", !!disp, pstate, !!gH1Pres, ok ? "in Apple's DAL" : "NOT taken");
++			if (!ok) {
++				hd1Path(false);
++				hd1Mode(dal, "offline");
++				hd1Detect(iface, true);
++			}
++		}
++		daldry::gRecN = keep;
++	}
++	gH1.set = ok;
++	hd1Free();
++	return ok;
++}
++// Three flips dry: macOS' last surface, another, back. The later two are what every flip costs.
++bool hd1Learn() {
++	bool ok = false;
++	dalOwn();
++	auto c = gH1.c;
++	auto f = reinterpret_cast<volatile uint32_t *>(c->flip);
++	uint64_t base = gMode.fbBaseMc, need = static_cast<uint64_t>(gFb1W) * 4 * gFb1H;
++	if (gH1.set && gH1Pres && capRead(c, gCap1) && (c->have & 1) && c->flip[5] && f[0x14 / 4] == gFb1W && floatInt(f[0x28 / 4]) == gFb1W && floatInt(f[0x2c / 4]) == gFb1H) {
++		uint64_t surf = *reinterpret_cast<volatile uint64_t *>(c->flip + 8), other = base + Fb1Offset;
++		if (surf == other)
++			other += 0x800000;
++		if (base && surf >= base && surf + need <= base + 0x80000000ULL) {
++			uint32_t w[3] {}, d[3] {}, rr[3] {}, right = 0;
++			uint64_t us[3] {};
++			uint32_t keep = daldry::gRecN;
++			for (uint32_t i = 0; i < 3; i++) {
++				uint64_t want = i == 1 ? other : surf, ns = 0;
++				*reinterpret_cast<volatile uint64_t *>(c->flip + 8) = want;
++				bzero(c->txn, sizeof(c->txn));
++				c->txn[0] = 1, c->txn[1] = 1, c->txn[2] = reinterpret_cast<uint64_t>(c->flip);
++				WinCount n {};
++				rr[i] = 0xdead;
++				uintptr_t low = stackPaint();
++				inWindow([&] { rr[i] = hd1Ask(gH1Pres, gH1Iface, c->txn, ns); }, n);
++				d[i] = low ? stackDepth(low) : 0, w[i] = n.writes, us[i] = ns / 1000;
++				uint32_t al = 0, ah = 0;
++				right += !rr[i] && daldry::get(0x3ba6, al) && daldry::get(0x3ba7, ah) && al == static_cast<uint32_t>(want) &&
++				         (ah & 0xffff) == (static_cast<uint32_t>(want >> 32) & 0xffff);
++			}
++			daldry::gRecN = keep;
++			uint32_t deep = d[0] > d[1] ? d[0] : d[1];
++			deep = deep > d[2] ? deep : d[2];
++			gH1Need = deep + 1536;
++			ok = right == 3 && d[0] && d[1] && d[2] && w[1] <= 40 && w[2] <= 40 && us[1] < 1000 && us[2] < 1000 && gH1Need < 12000;
++			LOG("hdmilive: dry flips: %x / %x / %x, %u / %u / %u writes, %llu / %llu / %llu us, stack %u, surfaces right %u of 3 -> %s", rr[0], rr[1], rr[2], w[0], w[1], w[2], us[0], us[1], us[2],
++			    deep, right, ok ? "flips by Apple" : "flips stay gopfb's");
++		}
++	} else {
++		LOG("hdmilive: no dry flips: macOS' last flip for fb 1 does not fit the display");
++	}
++	dalDisown();
++	return ok;
++}
++// NVRAM rmb-hd1-try, as rmb-pres-try (0156): a start that did not live for 30 s is left out once.
++bool hd1Try(int how) {  // 0: was it there (and remove it), 1: set
++	auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
++	if (!opts)
++		return false;
++	bool there = false;
++	if (how) {
++		uint8_t one = '1';
++		if (auto d = OSData::withBytes(&one, 1)) {
++			there = opts->setProperty("rmb-hd1-try", d);
++			d->release();
++		}
++	} else if (auto p = opts->copyProperty("rmb-hd1-try")) {
++		there = true;
++		p->release();
++		opts->removeProperty("rmb-hd1-try");
++	}
++	opts->release();
++	return there;
++}
++// One look every 100 ms. False: given up for this boot.
++struct Hd1Watch {
++	uint32_t wait, gone, waited, tries, idx, tryWas, live, said, underflow;
++	bool guard;
++	bool step() {
++		uint32_t cur = gScCur;
++		bool plug = gFb1Online && !gHdmiMirror && gFb1EdidLen >= 128 && gFb1V2Ok;
++		bool calm = gPresOn && !gPresHold && !gPresPause && !gPresStale && cur < ScProgMax && cur == gScTgt && !gScForce && !gScWatch;
++		bool settled = calm && gPresScIdx == cur;
++		if (!gH1.set) {
++			live = waited = gone = 0;
++			if (gH1Fail) {  // it went wrong on the way out (a scaled mode was computed)
++				gH1Fail = false;
++				return failed("it did not leave the DAL as it should");
++			}
++			if (!plug || !settled || !gPresForever || !gPresSc || !(gCap1.have & 1) || !gCap1.flip[5] || *reinterpret_cast<uint32_t *>(gCap1.flip + 0x14) != gFb1W) {
++				wait = 0;
++				return true;
++			}
++			if (++wait < 30)
++				return true;
++			wait = 0;
++			if (!guard)
++				guard = hd1Try(1);
++			idx = cur, tryWas = gPresScTry[cur];
++			if (!hd1Enter())
++				return failed("the DAL did not take it");
++			return true;
++		}
++		gone = plug ? 0 : gone + 1;
++		const char *why = gH1Fail ? "flips went wrong" : !gPresOn ? "fb 0's presenter ended" : gone >= 10 ? "unplugged" :
++		    plug && (gH1.el != (gFb1EdidLen < 256 ? gFb1EdidLen : 256) || memcmp(gH1.edid, gFb1Edid, gH1.el) || memcmp(gH1.v2, gFb1V2, sizeof(gH1.v2))) ? "another monitor" : nullptr;
++		bool bad = gH1Fail;
++		if (!why && !gH1On && plug) {
++			if (cur == idx && gPresScTry[cur] >= tryWas + 2) {  // fb 0 was Apple's before
++				gPresScTry[cur] = tryWas;
++				why = "fb 0's flips did not come back with it there", bad = true;
++			} else if (settled || (calm && cur != idx && gPresScTry[cur] >= 3)) {
++				if (hd1Learn()) {
++					bzero(&gH1S, sizeof(gH1S));
++					gH1S.stackMin = ~0u;
++					daldry::gPres1Live = daldry::gPres1Kept = 0;
++					gH1Row = gH1SlowRow = 0;
++					live = said = waited = underflow = 0;
++					LOG("hdmilive: macOS' HDMI flips through Apple's presenter from now on; if the log stops here, the machine hung");
++					daldry::dsync(1000);
++					OSSynchronizeIO();
++					gH1On = gH1.set && !gH1Fail;
++					return true;
++				}
++				if (!gH1.set)  // a scaled mode was computed meanwhile: taken out, not failed
++					return true;
++				why = "the dry flips were not right", bad = true;
++			} else if (!gPresHold && ++waited >= 300) {
++				why = "fb 0's flips did not settle in 30 s", bad = true;
++			}
++		}
++		if (why) {
++			if (gH1On)
++				hd1Stats(why);
++			hd1Leave(false, why);
++			bad |= gH1Fail;
++			gH1Fail = false;
++			live = waited = gone = wait = 0;
++			if (bad)
++				return failed(why);
++			if (guard)
++				hd1Try(0), guard = false;
++			return true;
++		}
++		if (gH1On) {
++			live++;
++			uint32_t cntl = mmioRead(0x3b8f);
++			if (cntl != 0xffffffff && (cntl & 0x70f00000))
++				underflow++;
++			if (live == 300 && guard)
++				hd1Try(0), guard = false;
++			if (live == 100 || live == 600 || live % 6000 == 0) {
++				hd1Stats("running");
++				LOG("hdmilive: running: HUBP1 status set in %u of %u looks", underflow, live);
++			}
++		}
++		return true;
++	}
++	bool failed(const char *why) {
++		tries++;
++		LOG("hdmilive: attempt %u of 3 failed (%s): gopfb flips the HDMI display%s", tries, why, tries >= 3 ? " for this boot" : "");
++		if (guard)
++			hd1Try(0), guard = false;
++		return tries < 3;
++	}
++};
++Hd1Watch gH1W;
++void hd1Boot() {
++	static bool done;
++	if (done || !checkKernelArgument("-rmbdalhdmi"))
++		return;
++	done = true;
++	if (!checkKernelArgument("-rmbdalpres") || !checkKernelArgument("-rmbdalscflip")) {
++		LOG("hdmilive: -rmbdalhdmi needs -rmbdalpres and -rmbdalscflip: nothing done");
++		return;
++	}
++	gH1Boot = true;
++	thread_t t;
++	if (kernel_thread_start([](void *, wait_result_t) {
++			if (hd1Try(0)) {
++				LOG("hdmilive: -rmbdalhdmi: the last start did not live for 30 s (rmb-hd1-try was set): left out this time, gopfb flips the HDMI display; tried again at the next boot");
++				return;
++			}
++			LOG("hdmilive: -rmbdalhdmi: waiting for fb 0's presenter and the HDMI display");
++			do
++				IOSleep(100);
++			while (gH1W.step());
++		}, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++}
+ void curThread(void *boot, wait_result_t) {
+ 	if (boot) {
+ 		if (curTry(0)) {
+-- 
+2.50.1 (Apple Git-155)
+

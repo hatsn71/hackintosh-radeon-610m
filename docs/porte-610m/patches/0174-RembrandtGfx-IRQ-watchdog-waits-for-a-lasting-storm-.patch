@@ -1,0 +1,159 @@
+From 50bb44aec001ffcd3abd357a425b70327c42a13d Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 05:35:18 +0700
+Subject: [PATCH] RembrandtGfx: IRQ watchdog waits for a lasting storm,
+ rmb-dal=H at boot
+
+One 100 ms step over 2000 get-wptr calls stopped the interrupt ring for
+good. A mode switch brings such a burst of finished SDMA work (2185 and
+2694 calls seen), and without interrupts macOS took the GPU for hung. The
+rate is now taken per real time and has to last 3 s, or 1 s at ten times
+the limit; a shorter burst is only logged, with the clients it came from.
+A ring overflow still stops it at once.
+
+rmb-dal=H also works with the monitor plugged in since boot: the sink the
+boot's detection left, without an EDID, is taken off first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 19 +++++++---
+ src/RembrandtGfx/kern_start.cpp | 63 +++++++++++++++++++++++++++++++--
+ 2 files changed, 76 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 5a76e68..38407b1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -12175,6 +12175,7 @@ void curRun(bool forever) {
+ // the link without a monitor (HPD1 low), dry too, so the DAL ends with the panel alone.
+ // AmdLink::detectLink is not used: it tells AGDC about the new display (controller vt 0xa60). The presenter is held and the
+ // cursor is gopfb's meanwhile; both start again as after a scaled mode was computed (0156, 0160, 0169).
++// Patch 0174: also with the monitor plugged in since boot.
+ void hdmiRegs(const char *what, uint32_t w0, uint32_t w1) {  // the last value of every register written in w0..w1
+ 	uint32_t end = w1 < daldry::RecN ? w1 : daldry::RecN;
+ 	auto seen = static_cast<uint8_t *>(IOMalloc(0x4000));
+@@ -12231,8 +12232,8 @@ void hdmiProbe() {
+ 		if (l && u(l, 0x38) == 4 && li == ~0u)  // SIGNAL_TYPE_HDMI_TYPE_A
+ 			li = i;
+ 	}
+-	if (li == ~0u || li == 0 || q(q(dc, 0x380 + 8 * li), 0x28)) {
+-		LOG("dalhdmi: refused: %s", li == ~0u ? "the DAL has no HDMI link" : "the DAL already has a monitor on it");
++	if (li == ~0u || li == 0) {
++		LOG("dalhdmi: refused: %s", li == ~0u ? "the DAL has no HDMI link" : "the HDMI link is link 0");
+ 		return;
+ 	}
+ 	if (gCurApple && !(gPresOn && gPresSc && gScOn)) {
+@@ -12318,7 +12319,16 @@ void hdmiProbe() {
+ 			    c.writes, c.iri, c.cmds, c.tables, c.aux, daldry::gSpMax);
+ 			return ran && !rr;
+ 		};
+-		bool found = detect("monitor", false) && (st[4] & 1) && !memcmp(st + 0x10, edid, el), moded = false;
++		// 0174: plugged in at boot, the boot's detectAllDisplays left a sink without an EDID there (no I2C answers then): off first
++		bool clean = true;
++		if (q(q(dc, 0x380 + 8 * li), 0x28)) {
++			detect("the boot's monitor off", true);
++			clean = !q(q(dc, 0x380 + 8 * li), 0x28);
++			w0 = daldry::gRecN;
++			if (!clean)
++				LOG("dalhdmi: the DAL keeps the boot's monitor: no further");
++		}
++		bool found = clean && detect("monitor", false) && (st[4] & 1) && !memcmp(st + 0x10, edid, el), moded = false;
+ 		hdmiRegs("detect", w0, daldry::gRecN);
+ 		if (!found) {
+ 			LOG("dalhdmi: no mode set: the DAL did not take the monitor with its EDID");
+@@ -12397,7 +12407,8 @@ void hdmiProbe() {
+ 			if (!off)
+ 				LOG("dalhdmi: the DAL did not take fb 1 off: restart before anything else");
+ 		}
+-		detect("no monitor", true);
++		if (clean)
++			detect("no monitor", true);
+ 		daldry::gI2c.on = daldry::gI2c.hpdLow = false;
+ 		daldry::gRecN = keep;
+ 		LOG("dalhdmi: result: monitor %s, mode %s; HUBP0 CNTL %x, HUBP1 CNTL %x, OTG1 CONTROL %x", found ? "found" : "NOT found", moded ? "set (dry)" : "not set", mmioRead(0x3ab3),
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 171b0c9..b628487 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -376,6 +376,32 @@ static bool irqStart(uint64_t ctrl, bool dry) {
+ 	ihSnap("after");
+ 	return !(r & 0xFFFFFFFF);
+ }
++// Patch 0174: when the watchdog calls it a storm. Until 0173 one 100 ms step over 2000 get-wptr calls was enough, and the ring
++// was stopped for good: 2185 calls of finished SDMA and CP work, as a mode switch started with HDMI on, took the GPU down (boot
++// 2026-12-19 05:15). Now the rate is per real time (a late step counts more) and it has to last: 3 s without a quieter step, or
++// 1 s at ten times the limit. macOS gives the GPU 5 s.
++struct IrqStorm {
++	uint32_t hotMs, hardMs, peak, steps;
++	// calls, entries: since the last step, dt ms ago. true: stop the ring.
++	bool step(uint32_t calls, uint32_t entries, uint32_t dt) {
++		if (!dt)
++			dt = 1;
++		uint32_t rc = static_cast<uint32_t>(100ULL * calls / dt), re = static_cast<uint32_t>(100ULL * entries / dt);  // per 100 ms
++		bool hot = rc > 2000 || re > 20000, hard = rc > 20000 || re > 200000;
++		if (!hot) {
++			hotMs = hardMs = 0;
++			return false;
++		}
++		if (!hotMs)
++			peak = steps = 0;
++		steps++;
++		hotMs += dt;
++		hardMs = hard ? hardMs + dt : 0;
++		if (rc > peak)
++			peak = rc;
++		return steps >= 5 && (hotMs >= 3000 || hardMs >= 1000);
++	}
++};
+ // One step of the watchdog, every 100 ms: true once the ring had to be stopped.
+ static bool irqWatch() {
+ 	static uint32_t lastCalls, lastEntries, quiet;
+@@ -386,10 +412,43 @@ static bool irqWatch() {
+ 	ihFlushStats(c, e, st);
+ 	uint32_t dc = c - lastCalls, de = e - lastEntries, wptr = mmioRead(0x1124);
+ 	lastCalls = c, lastEntries = e;
+-	bool storm = dc > 2000 || de > 20000, overflow = wptr != 0xFFFFFFFF && (wptr & 1);
++	static IrqStorm st4;
++	static uint32_t lastMs, bursts, cl0[32], dce0[256], clPrev[32], dcePrev[256];
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	uint32_t now = static_cast<uint32_t>(ns / 1000000), dt = lastMs ? now - lastMs : 100;
++	lastMs = now;
++	uint32_t wasHot = st4.hotMs;
++	bool storm = st4.step(dc, de, dt), overflow = wptr != 0xFFFFFFFF && (wptr & 1);
++	if (!wasHot && st4.hotMs) {  // a burst starts: the counters as they were one step ago
++		memcpy(cl0, clPrev, sizeof(cl0));
++		memcpy(dce0, dcePrev, sizeof(dce0));
++	}
++	auto who = [&](const char *what, uint32_t ms) {  // whose entries the burst brought
++		char b[200];
++		int k = 0;
++		b[0] = 0;
++		for (uint32_t i = 0; i < 32 && k < static_cast<int>(sizeof(b)) - 24; i++)
++			if (uint32_t d = gIhClient[i] - cl0[i])
++				k += snprintf(b + k, sizeof(b) - static_cast<size_t>(k), " %x:%u", i, d);
++		uint32_t top = 0;
++		for (uint32_t i = 1; i < 256; i++)
++			if (gIhDceSrc[i] - dce0[i] > gIhDceSrc[top] - dce0[top])
++				top = i;
++		LOG("irq: %s: %u ms, %u get-wptr calls per 100 ms at most; entries by client:%s; most of the display's from source %x (%u); last step %u ms, %u calls, %u entries", what,
++		    ms, st4.peak, k ? b : " none", top, gIhDceSrc[top] - dce0[top], dt, dc, de);
++	};
++	if (wasHot && !st4.hotMs && bursts++ < 40)
++		who("burst over, nothing stopped", wasHot);
++	for (uint32_t i = 0; i < 32; i++)
++		clPrev[i] = gIhClient[i];
++	for (uint32_t i = 0; i < 256; i++)
++		dcePrev[i] = gIhDceSrc[i];
+ 	if (storm || overflow) {
+ 		stopped = true;
+-		LOG("irq: WATCHDOG: %s (in 100 ms: %u get-wptr calls, %u entries; wptr %x): stopping the ring", storm ? "storm" : "ring overflow", dc, de, wptr);
++		if (storm)
++			who("storm", st4.hotMs);
++		LOG("irq: WATCHDOG: %s (in %u ms: %u get-wptr calls, %u entries; wptr %x): stopping the ring", storm ? "storm" : "ring overflow", dt, dc, de, wptr);
+ 		ihStopNow(storm ? "storm" : "overflow");
+ 		auto pci = *reinterpret_cast<IOService **>(gIrqMgr + 0x30);
+ 		int idx = *reinterpret_cast<int32_t *>(gIrqMgr + 0x58);
+-- 
+2.50.1 (Apple Git-155)
+

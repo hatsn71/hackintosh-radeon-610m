@@ -1,0 +1,233 @@
+From 825d327ac45bd6a5ba36c3c4f5bf8370d6ae5f4e Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 06:12:07 +0700
+Subject: [PATCH] RembrandtGfx: macOS' HDMI flips through Apple's presenter,
+ dry (rmb-dal=H)
+
+The dry flip of 0173 repeated the surface the mode had set and wrote
+nothing. macOS' last fb 1 transaction is now kept, and an AmdFbPresenter
+made from the display path the mode was set with gets it as it is, with
+another surface, back, and with macOS' matrix. fb 0's presenter then gets
+two flips, to show what they cost with two displays in the DAL. Every
+write is listed in order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 159 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 148 insertions(+), 11 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 38407b1..f32062d 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5064,16 +5064,43 @@ void capNote(const uint64_t *t) {
+ 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ 	gCapSeq = gCapSeq + 1;
+ }
++// Patch 0175: the same for fb 1 (HDMI), whole, for the presenter's dry run; and every part flag it was ever sent.
++TxnCap gCap1;
++volatile uint32_t gCap1Seq, gCap1Flags;
++void cap1Note(const uint64_t *t) {
++	auto kp = [](uint64_t p) { return p >= 0xffffff8000000000ULL ? reinterpret_cast<const uint32_t *>(p) : nullptr; };
++	auto f = (t[0] & 1) ? kp(t[2]) : nullptr, c = (t[0] & 0x10) ? kp(t[6]) : nullptr, g = (t[0] & 0x20) ? kp(t[7]) : nullptr,
++	     l = (t[0] & 0x40) ? kp(t[8]) : nullptr;
++	gCap1Flags = gCap1Flags | static_cast<uint32_t>(t[0]);
++	if (g && (!g[2] || g[2] > 256))
++		g = nullptr;
++	if (!f && !c && !g && !l)
++		return;
++	gCap1Seq = gCap1Seq + 1;
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	memcpy(gCap1.txn, t, sizeof(gCap1.txn));
++	if (f)
++		memcpy(gCap1.flip, f, sizeof(gCap1.flip)), gCap1.have |= 1;
++	if (c)
++		memcpy(gCap1.csc, c, sizeof(gCap1.csc)), gCap1.have |= 0x10;
++	if (g)
++		memcpy(gCap1.gam, g, 0x10 + g[2] * 16), gCap1.have |= 0x20;
++	if (l)
++		memcpy(gCap1.lin, l, sizeof(gCap1.lin)), gCap1.have |= 0x40;
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	gCap1Seq = gCap1Seq + 1;
++}
+ bool presTxn(const uint64_t *t);  // 0155
+ bool capRead(TxnCap *to, const TxnCap &from) {
++	const volatile uint32_t &seq = &from == &gCap1 ? gCap1Seq : gCapSeq;  // 0175
+ 	for (int i = 0; i < 50; i++, IOSleep(1)) {
+-		uint32_t a = gCapSeq;
++		uint32_t a = seq;
+ 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ 		if (a & 1)
+ 			continue;
+ 		memcpy(to, &from, sizeof(*to));
+ 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+-		if (gCapSeq == a)
++		if (seq == a)
+ 			return true;
+ 	}
+ 	return false;
+@@ -9198,6 +9225,8 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 		auto t = reinterpret_cast<const uint64_t *>(value);
+ 		if (i == 0)
+ 			colorNote(t), capNote(t);  // 0151, 0153
++		else if (i == 1)
++			cap1Note(t);  // 0175
+ 		if (n <= 4) {  // pipe+0x410: +0 flags (bit 0: +0x10 valid), +8 flag word, +0x10 flip state (be49dd2-be49e3f)
+ 			auto &snap = gTxnSnap[n - 1];  // copied here, printed by the tick thread (no log under the caller's locks)
+ 			memcpy(snap.txn, t, sizeof(snap.txn));
+@@ -12210,6 +12239,118 @@ void hdmiRegs(const char *what, uint32_t w0, uint32_t w1) {  // the last value o
+ 	    n[2], d[2], w1 > daldry::RecN ? "; RECORD FULL" : "");
+ 	daldry::dsync(1000);
+ }
++// Patch 0175: macOS' flips of the HDMI display through a presenter of its own, dry. An AmdFbPresenter for fb 1, made from the path the
++// mode was set with (not stored anywhere, no work loop, no 'txni'), gets macOS' last fb 1 transaction as it is, then the same with
++// other surfaces, then with macOS' colour matrix; then fb 0's presenter gets two flips of the panel, to see what they cost with
++// two displays in the DAL. Every write is listed in order.
++void hdmiFlips(uint64_t ctrl, uint64_t iface, uint64_t gamma, uint8_t *path) {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
++	auto at = [](uint64_t a) { return reinterpret_cast<volatile uint64_t *>(a); };
++	auto c = static_cast<TxnCap *>(IOMalloc(sizeof(TxnCap)));
++	if (!c)
++		return;
++	bzero(c, sizeof(*c));
++	uint64_t f1 = reinterpret_cast<uint64_t>(gFbPtr[1]), a1 = reinterpret_cast<uint64_t>(path), act1 = ctrl + 0x1b8 + 0x7c8, base = gMode.fbBaseMc, pres = 0;
++	uint32_t pstate = u(a1, 0x758) & 0xf, n1 = u(ctrl, 0xbc) >> 8 & 0xff, hl = n1 > 1 ? u(act1, 0xec) : ~0u, links = u(ctrl, 0x120) & 0xff;
++	auto fl = reinterpret_cast<volatile uint32_t *>(c->flip);
++	bool got = capRead(c, gCap1);
++	uint64_t surf = *reinterpret_cast<volatile uint64_t *>(c->flip + 8), need = static_cast<uint64_t>(gFb1W) * 4 * gFb1H, disp = q(iface, 0x478);
++	LOG("dalhdmi: fb 1's transactions: %d, part flags ever %x, kept %x; last flip: type %u, surface %llx, pitch %u, %dx%d; fb 1 %s, power state %u; the controller has %u framebuffers, "
++	    "fb 1's own path is on link %x, HDCP object %s; DAL display for fb 1 %d, streams %u",
++	    gAmtrFb[1], gCap1Flags, c->have, c->flip[5], surf, fl[0x14 / 4], floatInt(fl[0x28 / 4]), floatInt(fl[0x2c / 4]), f1 && q(ctrl, 0xc8) == f1 ? "is the controller's" : "other", pstate, n1,
++	    hl, hl < links ? (q(ctrl, 0x188 + 8 * hl) ? "there" : "none") : "out of range", !!disp, u(disp, 8) >> 16 & 0xff);
++	if (!got || !(c->have & 1) || !c->flip[5] || !f1 || q(ctrl, 0xc8) != f1 || !base || surf < base || surf + need > base + 0x80000000ULL || fl[0x14 / 4] != gFb1W ||
++	    floatInt(fl[0x28 / 4]) != gFb1W || floatInt(fl[0x2c / 4]) != gFb1H || (pstate >= 2 && pstate <= 4) || !disp || (u(disp, 8) >> 16 & 0xff) != 1 || !q(disp, 0x10) ||
++	    !gfbPresCreate || !gfbPresHandle || !gamma || !daldry::gStackLeft) {
++		LOG("dalhdmi: no flips asked: macOS has sent no usable one for fb 1 yet, or an object is missing (move a window on the HDMI display, then try again)");
++		IOFree(c, sizeof(TxnCap));
++		return;
++	}
++	auto list = [&](const char *what, uint32_t w0, uint32_t w1) {
++		uint32_t end = w1 < daldry::RecN ? w1 : daldry::RecN, n = 0;
++		for (uint32_t i = w0; i < end && n < 48; i++, n++) {
++			auto &e = daldry::gRec[i];
++			auto m = ::find(e.dal);
++			LOG("dalhdmi: %s w%u %s%x->%x%s%s: %x -> %x%s", what, i - w0, e.kind == daldry::KDal ? "" : "raw ", e.dal, e.hw, m ? " " : "", m ? m->name : "", e.cur, e.out,
++			    e.cur == e.out ? " (same)" : "");
++		}
++		daldry::dsync(1000);
++	};
++	auto ask = [&](const char *what, uint64_t obj, uint32_t flags, uint32_t lo) {
++		bzero(c->txn, sizeof(c->txn));
++		c->txn[0] = flags, c->txn[1] = 1;
++		c->txn[2] = reinterpret_cast<uint64_t>(c->flip);
++		c->txn[6] = reinterpret_cast<uint64_t>(c->csc);
++		uint64_t want = *reinterpret_cast<volatile uint64_t *>(c->flip + 8), ns = 0;
++		LOG("dalhdmi: %s: calling handleTransactions (%x) in the dry window, surface %llx; if the log stops here, it panicked or hung", what, flags, want);
++		daldry::dsync(2000);
++		WinCount n {};
++		uint32_t w0 = daldry::gRecN, rr = 0xdead, al = 0, ah = 0, ol = 0, oh = 0;
++		uint32_t other = lo == 0x3ba6 ? 0x3aca : 0x3ba6;
++		bool h0 = daldry::get(other, ol) && daldry::get(other + 1, oh);
++		uint32_t ol0 = ol, oh0 = oh;
++		uintptr_t low = stackPaint();
++		bool ran = inWindow([&] {
++			uint64_t psr = *at(iface + 0x468), t0 = mach_absolute_time();
++			*at(iface + 0x468) = 0;
++			*at(obj + 0xd8) = 0, *at(obj + 0xe8) = 0;
++			rr = reinterpret_cast<uint32_t (*)(uint64_t, void *)>(gfbPresHandle)(obj, c->txn);
++			*at(iface + 0x468) = psr;
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		}, n);
++		uint32_t depth = low ? stackDepth(low) : 0, w1 = daldry::gRecN;
++		*at(obj + 0xd8) = 0, *at(obj + 0xe8) = 0;
++		bool have = daldry::get(lo, al) && daldry::get(lo + 1, ah), h1 = daldry::get(other, ol) && daldry::get(other + 1, oh);
++		bool right = have && al == static_cast<uint32_t>(want) && (ah & 0xffff) == (static_cast<uint32_t>(want >> 32) & 0xffff);
++		LOG("dalhdmi: %s: handleTransactions %s %x, %u writes, %u IRI, %u DMUB, %u AUX, %llu us, stack used %u; the DAL has surface %x_%08x: %s; the other display's %s", what,
++		    ran ? "=" : "NOT RUN", rr, n.writes, n.iri, n.cmds, n.aux, ns / 1000, depth, ah & 0xffff, al, right ? "right" : "NOT macOS'",
++		    h0 == h1 && ol == ol0 && oh == oh0 ? "untouched" : "CHANGED");
++		list(what, w0, w1);
++		if (w1 - w0 > 48)
++			hdmiRegs(what, w0, w1);
++		return ran && !rr && right;
++	};
++	struct {
++		uint64_t fb, ctrl, path, workLoop, txni, gamma;
++	} info {f1, ctrl, a1, 0, 0, gamma};  // the gamma object is fb 0's: only a gamma part would use it, and none is sent
++	LOG("dalhdmi: calling AmdFbPresenter::createWithInfo for fb 1; if the log stops here, it panicked or hung");
++	daldry::dsync(2000);
++	pres = reinterpret_cast<uint64_t (*)(void *)>(gfbPresCreate)(&info);
++	LOG("dalhdmi: createWithInfo = %s, for fb %u", pres ? "a presenter" : "NULL", u(pres, 0xa0) & 0xff);
++	if (pres) {
++		uint64_t blank = 0;
++		nanoseconds_to_absolutetime(500000, &blank);
++		*at(pres + 0xf0) = blank ? blank : 1;  // as 0168
++		auto set = [&](uint64_t a) { *reinterpret_cast<volatile uint64_t *>(c->flip + 8) = a; };
++		uint64_t a0 = base + Fb1Offset, b0 = surf == a0 ? a0 + 0x800000 : a0;
++		bool k1 = ask("HDMI flip 1 (macOS')", pres, 1, 0x3ba6);
++		set(b0);
++		bool k2 = ask("HDMI flip 2 (other surface)", pres, 1, 0x3ba6);
++		set(surf);
++		bool k3 = ask("HDMI flip 3 (back)", pres, 1, 0x3ba6);
++		bool k4 = true;
++		if (c->have & 0x10) {
++			LOG("dalhdmi: macOS' matrix for fb 1: %08x %08x %08x %08x / %08x %08x %08x %08x / %08x %08x %08x %08x", c->csc[0], c->csc[1], c->csc[2], c->csc[3], c->csc[4], c->csc[5],
++			    c->csc[6], c->csc[7], c->csc[8], c->csc[9], c->csc[10], c->csc[11]);
++			set(b0);
++			k4 = ask("HDMI flip 4 with the matrix", pres, 0x11, 0x3ba6);
++		}
++		bool k5 = false, k6 = false;
++		if (gPresObj && gPresIface == iface && capRead(c, gCap) && (c->have & 1) && c->flip[5]) {
++			uint64_t s0 = *reinterpret_cast<volatile uint64_t *>(c->flip + 8);
++			k5 = ask("panel flip 1", gPresObj, 1, 0x3aca);
++			set(s0 == base + FbOffset ? s0 + 0x100000 : base + FbOffset);
++			k6 = ask("panel flip 2 (other surface)", gPresObj, 1, 0x3aca);
++		} else {
++			LOG("dalhdmi: no panel flips asked: Apple's presenter for fb 0 does not run");
++		}
++		LOG("dalhdmi: flips right: HDMI %d %d %d, with the matrix %d, panel %d %d", k1, k2, k3, k4, k5, k6);
++		reinterpret_cast<OSObject *>(pres)->release();
++		LOG("dalhdmi: fb 1's presenter released");
++	}
++	IOFree(c, sizeof(TxnCap));
++}
+ void hdmiProbe() {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	auto u = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0xdeadu; };
+@@ -12365,8 +12506,9 @@ void hdmiProbe() {
+ 			moded = setMode("HDMI");
+ 			hdmiRegs("mode", w0, daldry::gRecN);
+ 			if (moded && onScreen) {
+-				uint32_t rp = 0xdead, rf = 0xdead, r1 = 0xdead, r2 = 0xdead, w1, w2;
+-				LOG("dalhdmi: calling updateSurfaceInfo and the cursor for fb 1 in the dry window; if the log stops here, it panicked or hung");
++				hdmiFlips(ctrl, iface, q(f, 0x8a08), path);  // 0175: the flips come from a presenter now, not from updateSurfaceInfo
++				uint32_t r1 = 0xdead, r2 = 0xdead, w1, w2;
++				LOG("dalhdmi: calling the cursor for fb 1 in the dry window; if the log stops here, it panicked or hung");
+ 				daldry::dsync(2000);
+ 				w0 = w1 = w2 = daldry::gRecN;
+ 				alignas(8) uint8_t cd[0x40] {};  // fb 0's descriptor, for fb 1
+@@ -12379,19 +12521,14 @@ void hdmiProbe() {
+ 					memcpy(cd + 4, at, sizeof(at));
+ 				}
+ 				bool ran = inWindow([&] {
+-					rp = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(daldry::gPrepPlane)(dal, path, pl);
+-					if (!rp)
+-						rf = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(daldry::gUpdPlane)(dal, pl, path);
+-					w1 = w2 = daldry::gRecN;
+ 					if (curs) {
+ 						r1 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(q(q(dal, 0), 0x1a0))(dal, cd);
+ 						r2 = reinterpret_cast<uint32_t (*)(uint64_t, const void *)>(q(q(dal, 0), 0x198))(dal, cd);
+ 						w2 = daldry::gRecN;
+ 					}
+ 				}, c);
+-				LOG("dalhdmi: flip %s %x / %x (%u writes); cursor %s: image %x, position %x (%u writes); window: %u DMUB", ran ? "=" : "NOT RUN", rp, rf, w1 - w0,
+-				    curs ? "asked" : "not asked (Apple's cursor never ran)", r1, r2, w2 - w1, c.cmds);
+-				hdmiRegs("flip", w0, w1);
++				LOG("dalhdmi: cursor %s%s: image %x, position %x (%u writes); window: %u DMUB", curs ? "asked" : "not asked (Apple's cursor never ran)", ran ? "" : ", NOT RUN", r1, r2,
++				    w2 - w1, c.cmds);
+ 				hdmiRegs("cursor", w1, w2);
+ 			}
+ 			// the way back: fb 1 offline
+-- 
+2.50.1 (Apple Git-155)
+
