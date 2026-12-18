@@ -1,0 +1,611 @@
+From 68a227ae76b085afca38a509564d76bc0d5de9c8 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:50:21 +0700
+Subject: [PATCH] RembrandtGfx: -rmbdalscale, scaled resolutions from macOS
+
+Publishes IOFBScalerInfo and IOFBTimingRange on fb 0 and accepts the
+panel's timing with a smaller 16:9 source. Each size is computed by the DAL
+in a dry run on a thread of its own; the hardware changes with the first
+flip of the new size, program, pitch and address together under the OTG0
+lock. AGDC, the ATY,fb_* sizes and the cursor limits follow the mode. Not
+with HDMI. Run: macOS switches to 1344x756 and 1280x720 without underflow,
+but the picture has a dark grid (scrambled coefficients, next patch).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 442 ++++++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/mmio.cpp    |  11 +-
+ src/RembrandtGfx/rmb.hpp     |   1 +
+ 3 files changed, 445 insertions(+), 9 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index a58e751..2e15b1a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4625,6 +4625,12 @@ thread_t gRawThr;
+ bool prepareVRR(void *self, bool on, const void *t) {
+ 	return self && reinterpret_cast<bool (*)(void *, bool, const void *)>(gfbOrgVrr)(self, on, t);
+ }
++bool dalS(void *fb);                                                 // 0148
++bool scalerReg(uint32_t hw);                                         // 0146, below
++uint32_t scaleIndex(void *fb, IODisplayModeID mode);                 // 0148: the program of a scaled mode, 0 = none
++uint32_t scaleProgFor(void *fb, const IODetailedTimingInformationV2 &t);  // 0148: made when needed
++void publishScaledProps(void *fb, IODisplayModeID mode);             // 0148
++void publishScalerInfo(void *fb);                                    // 0148
+ IOLock *gWinLock;
+ struct WinCount {
+ 	uint32_t writes, iri, cmds, tables, aux;
+@@ -4886,7 +4892,144 @@ void flipTiling() {
+ 	gAddrCfgLast = addrCfg, gTilingLast = tiling;
+ }
+ 
++// Patch 0148 (-rmbdalscale, with -rmbdalfbe and -rmbgopflip): scaled resolutions from macOS. The panel keeps its one timing; a
++// smaller 16:9 surface is enlarged by DPP0's scaler, with the values Apple's DAL computes for that mode in a dry run
++// (scaleCompute, on a thread of its own). gScProg[0] is pipe 0 as found (1920x1080), the others one scaled mode each:
++// the values of the registers gScReg. setDisplayMode only notes the wanted program; it reaches the hardware with the
++// first flip of the new size, pitch and address included, under the OTG0 update lock, so that the pipe never reads a
++// surface with the other mode's layout. Nothing is written as long as the mode is 1920x1080 and was never scaled.
++constexpr uint32_t ScRegMax = 80, ScProgMax = 9, ScCoefMax = 134;
++struct ScaleProg {
++	uint32_t w, h, v[ScRegMax];
++};
++bool gScOn;  // the property is published and the code below is in charge of the flips
++IOSimpleLock *gScLock;
++uint32_t gScReg[ScRegMax], gScRegN, gScCoefN;
++uint32_t gScCoef[ScCoefMax][2];
++ScaleProg gScProg[ScProgMax];
++volatile uint32_t gScProgN, gScCur, gScTgt, gScPitch, gScSkipped, gScSwitches, gScWatch;
++volatile bool gScForce;
++uint32_t gScLogged, gScUf, gScUfLast;
++uint32_t scW() { return gScOn && gScTgt ? gScProg[gScTgt].w : gMode.w; }
++uint32_t scH() { return gScOn && gScTgt ? gScProg[gScTgt].h : gMode.h; }
++uint32_t floatInt(uint32_t b) {  // a positive float's integer part, without the FPU
++	int e = static_cast<int>(b >> 23 & 0xff) - 127;
++	return (b >> 31) || e < 0 || e > 14 ? 0 : ((b & 0x7fffff) | 0x800000) >> (23 - e);
++}
++// Program idx on pipe 0 (gScLock held, OTG0 locked): only what differs from the current one unless forced.
++void scaleWrite(uint32_t idx, bool force) {
++	constexpr uint32_t SclMode = 0x41bb;
++	auto &p = gScProg[idx], &c = gScProg[gScCur];
++	uint32_t bank = mmioRead(SclMode) >> 12 & 1;
++	if (idx && (force || !gScCur)) {  // every upscale uses the same coefficients: written once, into the bank not in use
++		bank ^= 1;
++		for (uint32_t k = 0; k < gScCoefN; k++)
++			mmioWrite(gScCoef[k][0], gScCoef[k][1]);
++	}
++	for (uint32_t k = 0; k < gScRegN; k++)
++		if (force || p.v[k] != c.v[k])
++			mmioWrite(gScReg[k], p.v[k]);
++	mmioWrite(SclMode, idx ? 1 | bank << 8 : 0);
++}
++// A flip of fb 0 while scaling is on: the surface's pitch and size are in the _AMD_PIPE_FLIP the address came from
++// (+0x14 pitch in pixels, +0x28 / +0x2c width and height as floats). No log here: the accelerator's locks are held.
++bool scaleFlip(uint64_t a) {
++	constexpr uint32_t Pitch = 0x3ac7, Lock = 0x504b;
++	constexpr uint64_t Vram = 0x80000000ULL;
++	auto is = IOSimpleLockLockDisableInterrupt(gScLock);
++	uint32_t pitch = 0, fw = 0, fh = 0, idx = gScCur, tgt = gScTgt;
++	if (gFlipPtr) {
++		auto f = reinterpret_cast<const volatile uint32_t *>(gFlipPtr - 8);
++		pitch = f[0x14 / 4], fw = floatInt(f[0x28 / 4]), fh = floatInt(f[0x2c / 4]);
++	}
++	if (tgt != idx) {
++		auto &t = gScProg[tgt];
++		if ((fw == t.w && fh == t.h) || (pitch == ((t.w + 63) & ~63u) && pitch != gScPitch))
++			idx = tgt;
++	}
++	auto &p = gScProg[idx];
++	if (!idx && !tgt && (!pitch || !gScSwitches) && (pitch < p.w || pitch > 4096 || (pitch & 63)))
++		pitch = gScPitch;  // 1920x1080 all along: no usable pitch in the flip, as before 0148
++	uint64_t need = static_cast<uint64_t>(pitch) * 4 * p.h, base = gMode.fbBaseMc;
++	bool ok = pitch >= p.w && pitch <= 4096 && !(pitch & 63) && base && a >= base && a + need <= base + Vram && !(a & 0xff);
++	if (ok) {
++		bool sw = idx != gScCur || gScForce;
++		gScalerWrites = true;
++		if (sw || pitch != gScPitch) {
++			mmioWrite(Lock, 1);
++			for (int i = 0; i < 100 && !(mmioRead(Lock) & 0x100); i++)
++				IODelay(1);
++			if (sw)
++				scaleWrite(idx, gScForce);
++			mmioWrite(Pitch, pitch - 1);
++		}
++		mmioWrite(0x3acb, static_cast<uint32_t>(a >> 32) & 0xffff);
++		mmioWrite(0x3aca, static_cast<uint32_t>(a));
++		if (sw || pitch != gScPitch)
++			mmioWrite(Lock, 0);
++		gScalerWrites = false;
++		if (sw) {
++			gScCur = idx;
++			gScForce = false;
++			gScSwitches++;
++			gScWatch = 120;
++		}
++		gScPitch = pitch;
++		gFlipLastMc = a;
++	} else
++		gScSkipped++;  // a late flip of the mode before: its surface is too small for this one
++	IOSimpleLockUnlockEnableInterrupt(gScLock, is);
++	return ok;
++}
++// From the tick thread: log the switches, look for underflows for 2 s after each, and program the scaler again when
++// something (a wake) put pipe 0 back to 1920x1080.
++void scaleTick(uint32_t tick) {
++	constexpr uint32_t Cntl = 0x3ab3, Viewport = 0x3aaa, Status = 0x70f00000, Clear = 0x84000000;
++	if (gScSwitches != gScLogged) {
++		gScLogged = gScSwitches;
++		auto &p = gScProg[gScCur];
++		gScUf = 0;
++		LOG("scale: switch #%u: %ux%u on pipe 0, pitch %u px; SCL_MODE %x, viewport %x, ratio %x, HUBP0 CNTL %x, late flips left out %u", gScLogged, p.w, p.h,
++		    gScPitch, mmioRead(0x41bb), mmioRead(Viewport), mmioRead(0x41c0), mmioRead(Cntl), gScSkipped);
++	}
++	if (gScWatch) {
++		uint32_t left = --gScWatch, c = mmioRead(Cntl);
++		if ((c & Status) && left < 116) {  // the first frames are the switch itself
++			gScUf++, gScUfLast = c;
++		}
++		if (c & Status) {
++			auto is = IOSimpleLockLockDisableInterrupt(gScLock);
++			uint32_t v = mmioRead(Cntl) & ~(Status | Clear);
++			gScalerWrites = true;
++			mmioWrite(Cntl, v | Clear);
++			mmioWrite(Cntl, v);
++			gScalerWrites = false;
++			IOSimpleLockUnlockEnableInterrupt(gScLock, is);
++		}
++		if (!left)
++			LOG("scale: 2 s after switch #%u: %u of 116 looks with an underflow or timeout (last HUBP0 CNTL %x)%s", gScLogged, gScUf, gScUfLast,
++			    gScUf > 10 ? ": CONTINUOUS" : "");
++	}
++	if (gScCur && tick % 30 == 0 && !gScForce && gFlipLast) {
++		auto &p = gScProg[gScCur];
++		if (mmioRead(Viewport) != (p.h << 16 | p.w)) {
++			static uint32_t n;
++			if (n++ < 10)
++				LOG("scale: pipe 0 lost the scaled setup (viewport %x): programmed again", mmioRead(Viewport));
++			gScForce = true;
++			gScPitch = 0;
++			scaleFlip(gFlipLast);
++		}
++	}
++}
++
+ void gopFlipProgram(uint64_t a) {
++	if (gScOn) {  // 0148
++		gFlipLast = a;
++		flipTiling();
++		OSIncrementAtomic(scaleFlip(a) ? &gFlipOk : &gFlipBad);
++		return;
++	}
+ 	constexpr uint64_t Vram = 0x80000000ULL;  // 2 GB carve-out
+ 	uint64_t need = static_cast<uint64_t>(gMode.rowBytes) * gMode.h, base = gMode.fbBaseMc, mc = 0;
+ 	if (base && a >= base && a + need <= base + Vram)
+@@ -5049,6 +5192,8 @@ void tickThread(void *, wait_result_t) {
+ 				gopFlipProgram(a);
+ 			}
+ 		}
++		if (gScOn)  // 0148
++			scaleTick(gTicks);
+ 		if (gFlipOn && gFlipPtr1 && gFb1Online) {  // 0119
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr1);
+ 			if (a && a != gFlipLast1)
+@@ -5179,6 +5324,8 @@ IOReturn enable(void *fb) {
+ 		dalFbEarly();  // 0136: nothing without -rmbdalfb
+ 	if (gOn && gRouted && gMode.ok)
+ 		publishFbProps(fb);  // before IOFramebuffer::open delivers the mode change (after enableController)
++	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
++		publishScalerInfo(fb);  // 0148: nothing without -rmbdalscale
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+ }
+ 
+@@ -5217,7 +5364,7 @@ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayM
+ 		info->maxDepthIndex = 0;
+ 		if (!info->flags && mode == ModeApple)
+ 			info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
+-		else if (!info->flags && r == kIOReturnSuccess && sameMode(fb, mode))
++		else if (!info->flags && r == kIOReturnSuccess && (sameMode(fb, mode) || scaleIndex(fb, mode)))
+ 			info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+ 		return r;
+ 	}
+@@ -5315,11 +5462,23 @@ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	if (fbIndex(fb) == 1)
+ 		LOG("gopfb: setDisplayMode(fb1, %d, %d)%s", static_cast<int>(mode), static_cast<int>(depth), gFb1Online ? " (HDMI online)" : "");
+ 	if (dalE(fb) && mode != ModeOffline) {  // 0141: any mode with the kept timing, as a no-op
+-		bool ok = depth == 0 && sameMode(fb, mode);
++		bool same = sameMode(fb, mode);
++		uint32_t sc = same || !dalS(fb) ? 0 : scaleIndex(fb, mode);
++		bool ok = depth == 0 && (same || (sc && !gHdmiMirror && !gFb1Online));  // 0148: scaled only without HDMI
++		if (dalS(fb) && (sc || gScTgt)) {
++			static uint32_t sn;
++			if (sn++ < 40)
++				LOG("scale: setDisplayMode(fb0, %x): %ux%u %s (was %ux%u)", static_cast<uint32_t>(mode), sc ? gScProg[sc].w : gMode.w,
++				    sc ? gScProg[sc].h : gMode.h, ok ? "wanted, programmed with its first flip" : "REFUSED (HDMI connected or depth)", scW(), scH());
++			if (ok) {
++				gScTgt = sc;
++				publishScaledProps(fb, mode);
++			}
++		}
+ 		static uint32_t n;
+ 		if (n++ < 20)
+ 			LOG("gopfb: setDisplayMode(fb0, %x, %d) -> %s (current was %x)", static_cast<uint32_t>(mode), static_cast<int>(depth),
+-			    ok ? "accepted, kept timing (no-op)" : "REFUSED (not the kept timing; Apple's setDisplayMode is step 4)", static_cast<uint32_t>(gCurE));
++			    ok ? sc ? "accepted, scaled" : "accepted, kept timing (no-op)" : "REFUSED (not the kept timing; Apple's setDisplayMode is step 4)", static_cast<uint32_t>(gCurE));
+ 		if (ok)
+ 			gCurE = mode;
+ 		return ok ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+@@ -5396,12 +5555,271 @@ const IODetailedTimingInformationV2 *descTiming(const void *desc, UInt64 size) {
+ 		return reinterpret_cast<const IODetailedTimingInformationV2 *>(static_cast<const uint8_t *>(desc) + DescTimingOff);
+ 	return size >= sizeof(IODetailedTimingInformationV2) ? static_cast<const IODetailedTimingInformationV2 *>(desc) : nullptr;
+ }
++// Patch 0148: the programs of the scaled modes.
++bool dalS(void *fb) { return gScOn && fbIndex(fb) == 0 && dalE(fb); }
++// The kept picture timing with a smaller 16:9 source; 0 in w when it is not one.
++void scaledSize(const IODetailedTimingInformationV2 &t, uint32_t &w, uint32_t &h) {
++	w = h = 0;
++	auto u = t;
++	u.horizontalScaled = u.verticalScaled = 0;
++	if (u.scalerFlags == kIOScaleStretchToFit)  // the same for a 16:9 source
++		u.scalerFlags = 0;
++	uint32_t sw = t.horizontalScaled, sh = t.verticalScaled;
++	if (!sameTiming(u, gKeptT) || sw < 1024 || sw >= gKeptT.horizontalActive || sh >= gKeptT.verticalActive || (sw & 63) ||
++	    static_cast<uint64_t>(sw) * gKeptT.verticalActive != static_cast<uint64_t>(sh) * gKeptT.horizontalActive)
++		return;
++	w = sw, h = sh;
++}
++uint32_t scaleFind(uint32_t w, uint32_t h) {
++	for (uint32_t i = 1; w && i < gScProgN; i++)
++		if (gScProg[i].w == w && gScProg[i].h == h)
++			return i;
++	return 0;
++}
++uint32_t scaleIndex(void *fb, IODisplayModeID mode) {
++	if (!dalS(fb) || mode == ModeApple || !keptTiming(fb))
++		return 0;
++	IOTimingInformation t {};
++	t.flags = kIODetailedTimingValid;
++	if (appleTiming(fb, mode, &t) != kIOReturnSuccess || !(t.flags & kIODetailedTimingValid))
++		return 0;
++	uint32_t w, h;
++	scaledSize(t.detailedInfo.v2, w, h);
++	return scaleFind(w, h);
++}
++// One mode: Apple's setDisplayMode in the dry window (as rmb-dal=D), with the scaled timing put into the active path
++// instead of fb's timing list, which user space owns. The DAL's view of every register is in the window's shadow.
++uint32_t scaleCompute(void *fb, uint32_t w, uint32_t h) {
++	constexpr uint32_t PathN = 0x7c8, Copy = 0x81d8, SclMode = 0x41bb, TapSel = 0x41b9, TapData = 0x41ba;
++	constexpr IODisplayModeID Id = 0x7ffffff0;
++	uint64_t f = reinterpret_cast<uint64_t>(fb);
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto u = [](uint64_t p, uint32_t o) { return *reinterpret_cast<volatile uint32_t *>(p + o); };
++	const uint32_t need[] = {0x81c8, 0x8a08, 0x8a10, 0x8a18, 0x8a30, 0x8a40, 0x8a50};
++	for (uint32_t o : need)
++		if (!q(f, o)) {
++			LOG("scale: %ux%u refused: fb0 +%x is NULL", w, h, o);
++			return 0;
++		}
++	uint32_t n = gScProgN;
++	if (n >= ScProgMax || u(f, 0x5fc) || u(f, 0x1e4) == 2 || !daldry::gRec) {
++		LOG("scale: %ux%u refused: %u programs, +0x5fc %u, +0x1e4 %u, record %d", w, h, n, u(f, 0x5fc), u(f, 0x1e4), !!daldry::gRec);
++		return 0;
++	}
++	if (!n && (mmioRead(0x3aaa) != 0x04380780 || mmioRead(0x41d2) != 0x04380780 || (mmioRead(SclMode) & 7) || (mmioRead(0x3ac7) & 0x3fff) != 0x77f)) {
++		LOG("scale: refused: pipe 0 is not 1920x1080 unscaled (viewport %x, recout %x, SCL_MODE %x, pitch %x)", mmioRead(0x3aaa), mmioRead(0x41d2),
++		    mmioRead(SclMode), mmioRead(0x3ac7));
++		return 0;
++	}
++	auto save = static_cast<uint8_t *>(IOMalloc(2 * PathN));
++	if (!save)
++		return 0;
++	uint64_t act = q(f, 0x81c8), gamma = q(f, 0x8a08);
++	auto svc = static_cast<IOService *>(fb);
++	static const char *const keys[] {"ATY,fb_offset", "ATY,fb_size", "ATY,fb_linebytes", "ATY,fb_maxstretch", "ATY,fb_maxshrink", "ATY,fb_minVTotal",
++		"ATY,fb_maxVTotal"};
++	OSObject *old[arrsize(keys)] {};
++	for (size_t i = 0; i < arrsize(keys); i++)
++		old[i] = svc->copyProperty(keys[i]);
++	auto t = gKeptT;
++	t.__reservedA[0] = static_cast<uint32_t>(Id);
++	t.horizontalScaled = w, t.verticalScaled = h;
++	IOReturn r = kIOReturnNotReady;
++	WinCount c {};
++	uint32_t w0 = daldry::gRecN, w1 = w0, t0 = daldry::ms();
++	bool ran = inWindow([&] {
++		memcpy(save, reinterpret_cast<void *>(act), PathN);
++		memcpy(save + PathN, reinterpret_cast<void *>(f + Copy), PathN);
++		uint8_t gammaValid = *reinterpret_cast<volatile uint8_t *>(gamma + 0x10);
++		memcpy(reinterpret_cast<void *>(act + 0x10), &t, sizeof(t));
++		*reinterpret_cast<volatile uint32_t *>(act + 8) = static_cast<uint32_t>(Id);
++		gRawThr = current_thread();
++		r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex)>(gfbOrgSetMode)(fb, Id, 1);
++		gRawThr = nullptr;
++		for (size_t i = 0; i < arrsize(keys); i++)  // gopfb's layout back at once (0028b)
++			if (old[i])
++				svc->setProperty(keys[i], old[i]);
++			else
++				svc->removeProperty(keys[i]);
++		memcpy(reinterpret_cast<void *>(act), save, PathN);
++		memcpy(reinterpret_cast<void *>(f + Copy), save + PathN, PathN);
++		*reinterpret_cast<volatile uint8_t *>(gamma + 0x10) = gammaValid;
++		w1 = daldry::gRecN;
++	}, c);
++	for (auto &o : old)
++		OSSafeReleaseNULL(o);
++	IOFree(save, 2 * PathN);
++	uint32_t coef[ScCoefMax][2], nc = 0, words = 0;
++	if (ran && !gScCoefN)
++		for (uint32_t i = w0; i < w1 && i < daldry::RecN; i++) {
++			auto &e = daldry::gRec[i];
++			if (e.kind != daldry::KDal || (e.hw != TapSel && e.hw != TapData))
++				continue;
++			words += e.hw == TapData;
++			if (nc < ScCoefMax)
++				coef[nc][0] = e.hw, coef[nc][1] = e.out;
++			nc++;
++		}
++	daldry::gRecN = w0;  // the record is only needed for the coefficients: room for the next run
++	uint32_t vp = 0, rh = 0, rv = 0, rc = 0, sm = 0;
++	bool have = daldry::get(0x3aaa, vp) && daldry::get(0x41c0, rh) && daldry::get(0x41c4, rv) && daldry::get(0x41d2, rc) && daldry::get(SclMode, sm);
++	uint32_t want = static_cast<uint32_t>((static_cast<uint64_t>(w) << 24) / gKeptT.horizontalActive);
++	bool good = ran && r == kIOReturnSuccess && have && vp == (h << 16 | w) && rh == rv && (rh >> 8) == (want >> 8) && rc == 0x04380780 && (sm & 7) == 1 &&
++	            (gScCoefN || (nc == ScCoefMax && words == 132));
++	if (good && !n) {  // the register list, and pipe 0 as it is: program 0
++		uint32_t k = 0;
++		for (uint32_t hw = 0x3aa9; hw <= 0x5049 && k < ScRegMax; hw++) {
++			uint32_t v;
++			if (hw == 0x3b29)
++				hw = 0x41bc;
++			else if (hw == 0x41d6)
++				hw = 0x5048;
++			if (scalerReg(hw) && daldry::get(hw, v)) {
++				gScReg[k] = hw;
++				gScProg[0].v[k++] = mmioRead(hw);
++			}
++		}
++		gScRegN = k;
++		gScProg[0].w = gMode.w, gScProg[0].h = gMode.h;
++		gScPitch = (mmioRead(0x3ac7) & 0x3fff) + 1;
++		n = 1;
++	}
++	uint32_t diff = 0;
++	if (good) {
++		if (!gScCoefN) {
++			memcpy(gScCoef, coef, sizeof(gScCoef));
++			gScCoefN = nc;
++		}
++		auto &p = gScProg[n];
++		p.w = w, p.h = h;
++		for (uint32_t k = 0; k < gScRegN; k++) {
++			if (!daldry::get(gScReg[k], p.v[k]))
++				p.v[k] = gScProg[0].v[k];
++			diff += p.v[k] != gScProg[0].v[k];
++		}
++		if (diff < 15 || diff > 45)  // 28 for 1280x720 (0146 / 0147)
++			good = false;
++	}
++	LOG("scale: %ux%u: Apple's setDisplayMode %s %x in %u ms (window: %u writes, %u IRI, %u DMUB, %u VBIOS): viewport %x, ratio %x / %x, recout %x, SCL_MODE %x, "
++	    "%u coefficient writes, %u of %u registers differ from 1920x1080 -> %s",
++	    w, h, ran ? "=" : "NOT RUN", r, daldry::ms() - t0, c.writes, c.iri, c.cmds, c.tables, vp, rh, rv, rc, sm, gScCoefN, diff, gScRegN,
++	    good ? "offered" : "REFUSED");
++	if (!good)
++		return 0;
++	OSSynchronizeIO();
++	gScProgN = n + 1;
++	return n;
++}
++// The dry run needs most of a kernel stack: not on WindowServer's thread, deep in IOFramebuffer already. It waits here.
++struct {
++	void *fb;
++	uint32_t w, h, idx;
++	volatile UInt32 busy;
++	volatile bool done;
++} gScJob;
++void scaleThread(void *, wait_result_t) {
++	gScJob.idx = scaleCompute(gScJob.fb, gScJob.w, gScJob.h);
++	OSSynchronizeIO();
++	gScJob.done = true;
++}
++uint32_t scaleProgFor(void *fb, const IODetailedTimingInformationV2 &t) {
++	uint32_t w, h;
++	if (!keptTiming(fb))
++		return 0;
++	scaledSize(t, w, h);
++	if (!w)
++		return 0;
++	if (uint32_t i = scaleFind(w, h))
++		return i;
++	static struct { uint32_t w, h; } bad[16];
++	static uint32_t nbad;
++	for (uint32_t i = 0; i < nbad; i++)
++		if (bad[i].w == w && bad[i].h == h)
++			return 0;
++	if (gScProgN >= ScProgMax || !OSCompareAndSwap(0, 1, &gScJob.busy))
++		return 0;
++	gScJob.fb = fb, gScJob.w = w, gScJob.h = h, gScJob.idx = 0, gScJob.done = false;
++	thread_t th;
++	if (kernel_thread_start(scaleThread, nullptr, &th) != KERN_SUCCESS) {
++		gScJob.busy = 0;
++		return 0;
++	}
++	thread_deallocate(th);
++	for (int i = 0; i < 600 && !gScJob.done; i++)
++		IOSleep(5);
++	if (!gScJob.done) {  // stays busy: no other mode is tried this boot
++		LOG("scale: %ux%u: no answer in 3 s, scaled modes off for this boot", w, h);
++		return 0;
++	}
++	uint32_t idx = gScJob.idx;
++	gScJob.busy = 0;
++	if (!idx && nbad < arrsize(bad))
++		bad[nbad].w = w, bad[nbad++].h = h;
++	return idx;
++}
++// What the accelerator reserves for the screen after the mode change: gopfb's offset, the new size.
++void publishScaledProps(void *fb, IODisplayModeID mode) {
++	IOPixelInformation pi {};
++	uint32_t w = scW(), h = scH(), line = w * 4;
++	if (gScTgt && reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *)>(gfbOrgPix)(
++	                  fb, mode, 1, kIOFBSystemAperture, &pi) == kIOReturnSuccess && pi.bytesPerRow >= line)
++		line = pi.bytesPerRow;
++	uint64_t off = FbOffset, size = (static_cast<uint64_t>(line) * h + PAGE_MASK) & ~static_cast<uint64_t>(PAGE_MASK);
++	auto svc = static_cast<IOService *>(fb);
++	auto set = [&](const char *key, const void *bytes, unsigned len) {
++		if (auto d = OSData::withBytes(bytes, len)) {
++			svc->setProperty(key, d);
++			d->release();
++		}
++	};
++	set("ATY,fb_offset", &off, sizeof(off));
++	set("ATY,fb_size", &size, sizeof(size));
++	set("ATY,fb_linebytes", &line, sizeof(line));
++	static uint32_t n;
++	if (n++ < 20)
++		LOG("scale: %ux%u: ATY,fb_offset %llx ATY,fb_size %llx ATY,fb_linebytes %u", w, h, off, size, line);
++}
++// IOFBScalerInfo and IOFBTimingRange, which Apple's reportCapabilities (enableController) publishes; without the first
++// user space installs no scaled modes. Upscaling only, up to the panel's size.
++void publishScalerInfo(void *fb) {
++	static bool done;
++	if (done || !checkKernelArgument("-rmbdalscale"))
++		return;
++	done = true;
++	if (!dalE(fb) || !gFlipOn || !gfbOrgSetMode || !gfbOrgVrr || gMode.w != 1920 || gMode.h != 1080) {
++		LOG("scale: -rmbdalscale needs -rmbdalfbe (%d), -rmbgopflip (%d), Apple's setDisplayMode (%d) and a 1920x1080 panel (%ux%u): off", dalE(fb), gFlipOn,
++		    gfbOrgSetMode && gfbOrgVrr, gMode.w, gMode.h);
++		return;
++	}
++	gScLock = IOSimpleLockAlloc();
++	if (!gScLock)
++		return;
++	auto svc = static_cast<IOService *>(fb);
++	uint8_t range[0x138] {};
++	uint64_t ctrl = *reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint64_t>(fb) + 0x8a40);
++	uint64_t asic = ctrl ? *reinterpret_cast<volatile uint64_t *>(ctrl + 0x7900) : 0;
++	IOReturn r = asic ? reinterpret_cast<IOReturn (*)(uint64_t, uint8_t *)>(*reinterpret_cast<volatile uint64_t *>(*reinterpret_cast<volatile uint64_t *>(asic) + 0x1c8))(asic, range)
++	                  : kIOReturnNotReady;
++	if (r == kIOReturnSuccess)
++		svc->setProperty("IOFBTimingRange", range, sizeof(range));
++	uint32_t si[12] {};  // IODisplayScalerInformation
++	si[4] = kIOScaleCanUpSamplePixels;
++	si[5] = gMode.w, si[6] = gMode.h;
++	svc->setProperty("IOFBScalerInfo", si, sizeof(si));
++	gScPitch = (mmioRead(0x3ac7) & 0x3fff) + 1;
++	gScProg[0].w = gMode.w, gScProg[0].h = gMode.h;
++	OSSynchronizeIO();
++	gScOn = true;
++	LOG("scale: on (-rmbdalscale): IOFBScalerInfo published (upscaling, up to %ux%u), IOFBTimingRange %x; pitch %u px", gMode.w, gMode.h, r, gScPitch);
++}
+ IOReturn validateDetailedTiming(void *fb, void *desc, UInt64 size) {
+ 	first(11, "validateDetailedTiming", fb);
+ 	if (!dalE(fb))
+ 		return kIOReturnUnsupported;
+ 	auto v = descTiming(desc, size);
+ 	bool same = v && keptTiming(fb) && sameTiming(*v, gKeptT), ran = false;
++	if (!same && v && dalS(fb) && scaleProgFor(fb, *v))  // 0148
++		same = true;
+ 	WinCount c {};
+ 	IOReturn r = same ? appleValidate(fb, desc, size, c, ran) : kIOReturnUnsupportedMode;
+ 	if (same && !ran && r == kIOReturnSuccess)
+@@ -5443,7 +5861,7 @@ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *fla
+ 	first(13, "connectFlags", fb, static_cast<uint32_t>(mode));
+ 	if (flags)
+ 		*flags = mode == ModeLit || (mode == ModeApple && dalQ(fb)) || (mode == ModeHdmi && gFb1Online) ||
+-		                 (appleMode(fb, mode) && sameMode(fb, mode))
++		                 (appleMode(fb, mode) && (sameMode(fb, mode) || scaleIndex(fb, mode)))
+ 		             ? kDisplayModeValidFlag | kDisplayModeSafeFlag
+ 		             : 0;  // 0140, 0141
+ 	return kIOReturnSuccess;
+@@ -7134,6 +7552,10 @@ void unmirror(const char *why) {
+ 	LOG("hdmiout: mirror off (%s)", why);
+ }
+ void mirror() {
++	if (gScOn && (gScCur || gScTgt)) {  // 0148: pipe 1 is set up as a copy of pipe 0
++		LOG("hdmiout: refused: the panel is on a scaled resolution; choose 1920x1080 first");
++		return;
++	}
+ 	if (!gLit || !(r(OtgControl) & 1)) {
+ 		LOG("hdmiout: M refused: pipe 1 is not lit (rmb-hdmi=h first)");
+ 		return;
+@@ -7908,7 +8330,7 @@ IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
+ 		return kIOReturnUnsupported;
+ 	constexpr uint32_t D = 0x34C0;
+ 	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
+-	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(gMode.w) || y >= static_cast<SInt32>(gMode.h)) {  // hidden / all off screen
++	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(scW()) || y >= static_cast<SInt32>(scH())) {  // hidden / all off screen
+ 		curLock(true);
+ 		curW(D + 0x678, gCurCtl);
+ 		curW(D + 0xcf1, 3u << 4);
+@@ -8098,7 +8520,7 @@ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+ 	}
+ 	auto put32 = [](uint8_t *p, uint32_t v) { *reinterpret_cast<uint32_t *>(p) = v; };
+ 	auto put64 = [](uint8_t *p, uint64_t v) { *reinterpret_cast<uint64_t *>(p) = v; };
+-	uint32_t w = fb1 ? gFb1W : gMode.w, h = fb1 ? gFb1H : gMode.h;
++	uint32_t w = fb1 ? gFb1W : scW(), h = fb1 ? gFb1H : scH();  // 0148: Apple answers the path's source size (+0x71c / +0x720)
+ 	uint8_t *E = req + 0xc;
+ 	memset(E + 8, 0, 0x324);
+ 	put32(req + 8, 1);
+@@ -8219,6 +8641,10 @@ IOReturn agdcLinkCfg(void *agdc, uint8_t *cfg, size_t size) {
+ 	}
+ 	memset(cfg, 0, 0xb0);
+ 	memcpy(cfg + 4, gV2, sizeof(gV2));
++	if (gScOn && gScTgt) {  // 0148: Apple copies the path's timing, with the scaled size at +0x18 / +0x1c
++		*reinterpret_cast<uint32_t *>(cfg + 4 + 0x18) = scW();
++		*reinterpret_cast<uint32_t *>(cfg + 4 + 0x1c) = scH();
++	}
+ 	*reinterpret_cast<uint32_t *>(cfg + 0x00) = 0;
+ 	*reinterpret_cast<uint32_t *>(cfg + 0x04) = 0xFFFFFFFF;
+ 	*reinterpret_cast<uint64_t *>(cfg + 0x08) = 0x0a;
+@@ -8445,8 +8871,8 @@ void scalerTest(uint32_t w0, uint32_t w1) {
+ 	constexpr uint32_t Viewport = 0x3aaa, RatioH = 0x41c0, RatioV = 0x41c4, Recout = 0x41d2, HubpCntl = 0x3ab3, LbCtrl = 0x41d5, DsclUpdate = 0x41cb;
+ 	struct Reg { uint32_t hw, was, now; };
+ 	struct Work { Reg r[MaxReg]; daldry::Undo c[MaxCoef]; };  // c: the two coefficient ports in order
+-	if (gHdmiMirror) {
+-		LOG("scaler: refused: HDMI mirrors pipe 0");
++	if (gHdmiMirror || gScCur || gScTgt) {
++		LOG("scaler: refused: HDMI mirrors pipe 0, or the mode is scaled (0148)");
+ 		return;
+ 	}
+ 	if (w1 <= w0 || w1 > daldry::RecN) {
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 5679a90..6107d4a 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -93,6 +93,15 @@ static bool mirrorMayWrite(uint32_t reg) {
+ 	        reg == 0x398d || reg == 0x4d6e);  // 0117b: + HUBP1's cursor block (0x3c14-0x3c1b)
+ }
+ 
++// Patch 0148 (-rmbdalscale): set only inside display.cpp's scaled flip (gScLock held): DPP0's scaler (0x41b9-0x41d5), HUBP0
++// viewport and CNTL (status clear), HUBPREQ0 pitch / TTU / DLG, OTG0 VUPDATE / VREADY and its update lock.
++volatile bool gScalerWrites;
++static bool scalerMayWrite(uint32_t reg) {
++	return gScalerWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= 0x41b9 && reg <= 0x41d5) || (reg >= 0x3aa9 && reg <= 0x3ab0) || reg == 0x3ab3 || reg == 0x3ac7 || (reg >= 0x3aeb && reg <= 0x3af1) ||
++	        (reg >= 0x3b04 && reg <= 0x3b1b) || reg == 0x3b1e || (reg >= 0x3b23 && reg <= 0x3b28) || reg == 0x5048 || reg == 0x5049 || reg == 0x504b);
++}
++
+ // Patch 0071 (-rmbhwcursor): the HUBP0 cursor block (CURSOR0_0_CURSOR_CONTROL..DST_OFFSET 0x678-0x67f,
+ // HUBPREQ0_CURSOR_SETTINGS 0x65c) and DPP0's CNVC_CUR0_CURSOR0_CONTROL / COLOR0 / COLOR1 (0xcf1-0xcf3),
+ // on DCN base 0x34C0 (dcn_3_1_6_offset.h). Nothing else of the DCN.
+@@ -145,7 +154,7 @@ static bool hwCursorMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) && !dcnInitMayWrite(reg) && !mirrorMayWrite(reg) &&
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !scalerMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) && !dcnInitMayWrite(reg) && !mirrorMayWrite(reg) &&
+ 	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index ce81137..b916aa3 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -59,6 +59,7 @@ void mmioWrite(uint32_t reg, uint32_t value);
+ // Patch 0038: set by display.cpp (gopfb) with -rmbgopflip; lets stage 3 write HUBP0's primary surface
+ // address (0x3aca/0x3acb) and nothing else of the display engine. Defined in mmio.cpp.
+ extern bool gGopFlipWrites;
++extern volatile bool gScalerWrites;  // patch 0148
+ extern bool gHwCursorWrites;  // patch 0071
+ extern bool gHdmiDdcWrites;   // patch 0074
+ // Patch 0075 (-rmbhdmiout): while a requested HDMI step runs, the pipe-1 registers it programs (OTG1,
+-- 
+2.50.1 (Apple Git-155)
+

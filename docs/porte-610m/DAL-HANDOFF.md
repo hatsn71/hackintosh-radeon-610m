@@ -139,7 +139,27 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
   0144 answers it.
 - **Step 3 done (0144, `-rmbdalfbe`):** macOS reads the panel's EDID through Apple's framebuffer. User space sent no
   detailed timings (the EDID's only one is the boot mode; no `IOFBScalerInfo`), so validation and installation are
-  proven by `rmb-dal=A` only. Step 4 must also set fb `+0x8a38` (AGDC) for Apple's `setDisplayMode`.
+  proven by `rmb-dal=A` only. In step 4 fb `+0x8a38` (AGDC) is used unchecked only when fb `+0x5fc` is not 0.
+- **Step 4 notes (read, not run):** Apple's `setDisplayMode` needs `prepareVRR` guarded (NULL presenter) and gopfb's
+  `ATY,fb_*` values put back; flips, aperture and cursor can stay gopfb's. The panel has one timing, so other
+  resolutions are scaled modes: only the viewport changes, no link work. User space offers them once
+  `reportCapabilities` has published `IOFBScalerInfo`. Order: dry (0145, `rmb-dal=D`, done), then live.
+- **0145 run:** Apple's `setDisplayMode` works dry for the boot mode and for 1280x720 scaled up (no link, PHY or VBIOS
+  work). For the scaled mode the DAL tears pipe 0 down and rebuilds it, partly with registers of live class 8 (HUBP0
+  blank and clock): do not run it live with the classes as they are. Replay the end state only (scaler `41b9`-`41da`,
+  viewport `3aaa`-`3ab0`, pitch, DML) under the OTG0 lock, and reset gopfb's tiling cache (`3aa6` becomes 0).
+  0146 (`rmb-dal=Z`) does that with the compositor's surface, pitch and tiling. Run: the zoom showed for about 100 ms,
+  then the test ended on a HUBP0 underflow (sticky status: at the switch only, or continuous, not known yet); the
+  restore was clean.
+- **0147 run:** the same setup held the scaled picture for the full 5 s; the underflow is not continuous (exact count
+  lost with the kernel messages of the login). Run tests a few minutes after login, not during it.
+  Second run: no underflow at all, switches included. The scaler path (end state under the OTG0 lock) is ready for
+  macOS: `IOFBScalerInfo`, scaled timings accepted, gopfb's sizes (flip bounds, aperture, AGDC `0x711` / `0x921`,
+  cursor, `ATY,fb_*`) following the mode.
+- **0148 (`-rmbdalscale`, `features.sh on dalscale`):** does that; macOS switches to 1344x756 and 1280x720, clean picture and no underflow
+  from 0149 (0148 had a dark grid: coefficients written before the tap count), also after a restart. 1600x900 works
+  too, with a display override (`scale-resolutions`). Open: sleep and HDMI while scaled; the switch happens with the first flip
+  of the new size. Log lines `scale:`; every timing user space asks for is in `gopfb: validateDetailedTiming`.
 - **Next steps, in order, each behind its own switch:**
   1. Run the DAL sequence and the fb 0 state setup in `enableController` (fb 0, before IOFramebuffer opens it),
      not 30 s later, and keep the state (no restore).
