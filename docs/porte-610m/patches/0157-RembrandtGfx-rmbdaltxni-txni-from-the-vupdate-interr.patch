@@ -1,0 +1,255 @@
+From 123b7b0cc6dbf914336f91bffc316d4063e10241 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 23:10:58 +0700
+Subject: [PATCH 157/157] RembrandtGfx: -rmbdaltxni, 'txni' from the vupdate
+ interrupt
+
+macOS' 'txni' registration goes to Apple's event, fired from the vupdate
+interrupt once HUBP0 has taken the flip, instead of the timer at the next
+vblank. What waits 3 frames is retired by the timer; 20 in a row give it
+back to the timer. Run: 19529 of 19529 by the interrupt in 11 min, 0 by
+the timer; movement smooth.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 132 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 127 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 9f2e5e7..bb56d4d 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4796,11 +4796,58 @@ void vblankHandler(OSObject *o, void *) {
+ 	if (f)
+ 		fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89b0), 0x170);
+ }
++// Patch 0157 (-rmbdaltxni, with -rmbdalvbl): gopfb off, step 5: 'txni' (the transaction is on the panel) is Apple's event,
++// fired from the GPU's vupdate interrupt once HUBP0 has taken the flip; before, gopfb's timer thread fired it at the next
++// vblank without looking. Apple's presenter does the same in its own vupdate handler; that one also calls the DAL and
++// schedules its post surface update, which writes past the live filter, so only its test is taken over. All of fb 0's
++// transactions end here, gopfb's flips (scaled) too. The timer thread retires what waits for 3 ticks.
++extern volatile UInt32 gTxnPending[4];
++extern bool gVblStalled;
++volatile bool gTxniLive, gTxniOff;  // off: the timer retires again, through the same event
++volatile uint64_t gTxniEvt, gTxniRef, gTxnStamp;
++volatile uint32_t gTxnWant, gTxnTick, gTxniSet;  // want: the surface's low half, 0 = no flip
++volatile SInt32 gTxnVup;
++struct TxniStat {
++	volatile uint32_t irq, later, odd, skew, merged, timer, streak;
++	volatile uint64_t ns, nsMax;
++};
++TxniStat gTS;
++bool txniRetire() {
++	if (!gTxnPending[0] || !OSCompareAndSwap(1, 0, &gTxnPending[0]))
++		return false;
++	uint64_t ns = 0, now = mach_absolute_time(), t0 = gTxnStamp;
++	if (now > t0)
++		absolutetime_to_nanoseconds(now - t0, &ns);
++	gTS.ns += ns;
++	if (ns > gTS.nsMax)
++		gTS.nsMax = ns;
++	fbNotify(gTxniEvt, 0x168);  // notifyCallback, as dequeueTransations calls it
++	return true;
++}
++void txniIrq() {
++	if (!gTxniLive || gTxniOff || !gTxnPending[0])
++		return;
++	uint32_t fc = mmioRead(0x3adb), want = gTxnWant;
++	SInt32 n = gVblC[1].n - gTxnVup;
++	if (fc & 0x100)  // SURFACE_FLIP_PENDING (also when the register does not answer)
++		return;
++	bool odd = want && mmioRead(0x3aca) != want;
++	if (odd && n < 2)
++		return;
++	if (txniRetire()) {
++		gTS.irq++, gTS.streak = 0;
++		if (odd)
++			gTS.odd++;
++		if (n > 1)
++			gTS.later++;
++	}
++}
+ void vupdateHandler(OSObject *o, void *) {
+ 	auto f = reinterpret_cast<uint64_t>(o);
+ 	vblCount(1);
+ 	if (!f)
+ 		return;
++	txniIrq();  // 0157: before 'vbl ': macOS may hand over the next one from there
+ 	fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89e0), 0x170);
+ 	fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x8a00), 0x160);
+ 	fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89f8), 0x170);
+@@ -5507,6 +5554,7 @@ void vblWait() {
+ }
+ 
+ uint32_t gTicksFwd() { return gTicks; }
++void txniTick(uint32_t tick);  // 0157
+ void tickThread(void *, wait_result_t) {
+ 	gVblTimer = checkKernelArgument("-rmbvbltimer");
+ 	gVblLock = gVblTimer ? nullptr : IOLockAlloc();
+@@ -5515,7 +5563,7 @@ void tickThread(void *, wait_result_t) {
+ 	for (;;) {
+ 		vblWait();
+ 		gTicks++;
+-		if (gFlipOn && gFlipPtr && gMode.ok) {
++		if (gFlipOn && gFlipPtr && gMode.ok && !gTxniLive) {  // 0157: macOS reuses the flip once it is told
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr);
+ 			if (a && a != gFlipLast) {
+ 				OSIncrementAtomic(&gFlipPolled);
+@@ -5534,6 +5582,8 @@ void tickThread(void *, wait_result_t) {
+ 		}
+ 		if (gVblLive)  // 0152
+ 			vblTick(gTicks);
++		if (gTxniLive)  // 0157
++			txniTick(gTicks);
+ 		if (gFlipOn && gFlipPtr1 && gFb1Online) {  // 0119
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr1);
+ 			if (a && a != gFlipLast1)
+@@ -5541,7 +5591,7 @@ void tickThread(void *, wait_result_t) {
+ 		}
+ 		uint32_t pend[4];
+ 		for (int i = 0; i < 4; i++)
+-			pend[i] = gTxnPending[i] && OSCompareAndSwap(1, 0, &gTxnPending[i]);
++			pend[i] = !(i == 0 && gTxniLive) && gTxnPending[i] && OSCompareAndSwap(1, 0, &gTxnPending[i]);
+ 		for (auto &q : gIrq) {
+ 			if (!q.used || !q.on || !q.proc)
+ 				continue;
+@@ -8792,6 +8842,12 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 				memcpy(snap.flip, reinterpret_cast<const void *>(t[2]), sizeof(snap.flip));
+ 			snap.ready = true;
+ 		}
++		SInt32 vup = gVblC[1].n;  // 0157
++		if (i == 0) {
++			if (gTxnPending[0])
++				gTS.merged++;
++			gTxnWant = gFlipOn && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL ? static_cast<uint32_t>(*reinterpret_cast<const uint64_t *>(t[2] + 8)) : 0;
++		}
+ 		if (gFlipOn && i == 0 && gMode.ok && gMode.fbBaseMc && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {
+ 			gFlipPtr = t[2] + 8;
+ 			if (!presTxn(t))  // 0155
+@@ -8812,8 +8868,14 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 			gFlipPtr1 = t[2] + 8;
+ 			fb1FlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
+ 		}
++		if (i == 0) {  // 0157
++			gTxnStamp = mach_absolute_time(), gTxnTick = gTicksFwd(), gTxnVup = gVblC[1].n;
++			if (gTxnVup != vup)
++				gTS.skew++;
++			OSSynchronizeIO();
++		}
+ 		if (i >= 0 && i < 4)
+-			gTxnPending[i] = 1;  // retired by the next tick ('txni')
++			gTxnPending[i] = 1;  // retired by the next tick ('txni'), or 0157
+ 		return kIOReturnSuccess;
+ 	}
+ 	static IOSelect logged[32];
+@@ -8855,6 +8917,24 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ 		if (r == kIOReturnSuccess)
+ 			return r;
+ 	}
++	if (type == 'txni' && gVblLive && fbIndex(fb) == 0 && interruptRef && checkKernelArgument("-rmbdaltxni")) {  // 0157
++		auto f = reinterpret_cast<uint64_t>(fb);
++		uint64_t mgr = *reinterpret_cast<volatile uint64_t *>(f + 0x8a58), evt = 0;
++		if (mgr)
++			evt = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t, uint32_t)>(*reinterpret_cast<volatile uint64_t *>(*reinterpret_cast<volatile uint64_t *>(mgr) + 0x150))(
++			    mgr, *reinterpret_cast<volatile uint8_t *>(f + 0x1e0), type);
++		IOReturn r = kIOReturnNotFound;
++		if (evt)
++			r = reinterpret_cast<IOReturn (*)(void *, IOSelect, void (*)(OSObject *, void *), OSObject *, void *, void **)>(gfbOrgRegIrq)(fb, type, proc, target, ref, interruptRef);
++		LOG("txniirq: -rmbdaltxni: 'txni' of fb0 -> Apple's event = %x, %s", r, r == kIOReturnSuccess ? "fired from the vupdate interrupt" : "stays with the timer");
++		if (r == kIOReturnSuccess) {
++			gTxniEvt = evt, gTxniSet = 0;
++			gTxniRef = reinterpret_cast<uint64_t>(*interruptRef);
++			OSSynchronizeIO();
++			gTxniLive = true;
++			return r;
++		}
++	}
+ 	if (type != 'vbl ' && type != 'fstr' && type != 'txni' && type != 'dci ')
+ 		return kIOReturnUnsupported;  // 'dpir', 'hdci'; 0119: 'dci ' kept, fired when fb1 (HDMI) comes or goes
+ 	IOSimpleLockLock(gIrqLock);
+@@ -8874,8 +8954,11 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ IOReturn unregisterInterrupt(void *fb, void *ref) {
+ 	first(26, "unregisterInterrupt", fb);
+ 	auto q = static_cast<Irq *>(ref);
+-	if (q < gIrq || q >= gIrq + arrsize(gIrq))
++	if (q < gIrq || q >= gIrq + arrsize(gIrq)) {
++		if (ref && reinterpret_cast<uint64_t>(ref) == gTxniRef)  // 0157
++			gTxniRef = 0;
+ 		return reinterpret_cast<IOReturn (*)(void *, void *)>(gfbOrgUnregIrq)(fb, ref);  // Apple's source
++	}
+ 	q->on = false;
+ 	q->used = false;
+ 	return kIOReturnSuccess;
+@@ -8883,8 +8966,11 @@ IOReturn unregisterInterrupt(void *fb, void *ref) {
+ IOReturn setInterruptState(void *fb, void *ref, UInt32 state) {
+ 	first(27, "setInterruptState", fb, state);
+ 	auto q = static_cast<Irq *>(ref);
+-	if (q < gIrq || q >= gIrq + arrsize(gIrq))
++	if (q < gIrq || q >= gIrq + arrsize(gIrq)) {
++		if (ref && reinterpret_cast<uint64_t>(ref) == gTxniRef)  // 0157
++			gTxniSet = 1;
+ 		return reinterpret_cast<IOReturn (*)(void *, void *, UInt32)>(gfbOrgSetIrqState)(fb, ref, state);  // Apple's source
++	}
+ 	if (!q->used)
+ 		return kIOReturnBadArgument;
+ 	q->on = state != 0;
+@@ -9862,6 +9948,40 @@ void vblTick(uint32_t tick) {
+ 		LOG("vblirq: %u vupdate and %d vblank interrupts so far, timer ticks %u, stalls %u", n, gVblC[0].n, tick, gVblStalls);
+ 	}
+ }
++// Patch 0157: the timer thread's part: what the interrupt did not retire, the callback macOS registered, the statistics.
++void txniTick(uint32_t tick) {
++	static uint32_t lost, next = 600;
++	uint64_t ref = gTxniRef;
++	if (gTxnPending[0] && ref && !gTxniSet) {  // never enabled by macOS: gopfb's own registrations are on from the start
++		uint64_t cb = *reinterpret_cast<volatile uint64_t *>(ref + 8);
++		gTxniSet = 2;
++		if (cb && !(*reinterpret_cast<volatile uint8_t *>(cb + 0x30) & 1)) {
++			auto r = reinterpret_cast<IOReturn (*)(void *, void *, UInt32)>(gfbOrgSetIrqState)(gFbPtr[0], reinterpret_cast<void *>(ref), 1);
++			LOG("txniirq: macOS did not switch its 'txni' callback on: done here = %x", r);
++		}
++	}
++	if (gTxnPending[0] && (gTxniOff || gVblStalled || tick - gTxnTick >= 3)) {
++		bool count = !gTxniOff && !gVblStalled;
++		uint32_t fc = mmioRead(0x3adb), at = mmioRead(0x3aca), want = gTxnWant;
++		if (txniRetire() && count) {
++			gTS.timer++;
++			if (lost++ < 20)
++				LOG("txniirq: not retired by the interrupt for 3 frames (FLIP_CONTROL %x, HUBP0 surface %x, macOS' %x): done by the timer", fc, at, want);
++			if (++gTS.streak >= 20) {
++				gTxniOff = true;
++				LOG("txniirq: 20 in a row: the timer retires every transaction from now on, as before 0157");
++			}
++		}
++	}
++	if (tick >= next) {
++		next = tick < 3600 ? 3600 : tick + 36000;
++		uint32_t n = gTS.irq + gTS.timer;
++		LOG("txniirq: %u transactions retired by the interrupt (%u after more than one vupdate, %u with another surface on HUBP0), %u by the timer%s; %u handed over before the last was done, %u "
++		    "across a vupdate; %llu us on average, %llu us at most",
++		    gTS.irq, gTS.later, gTS.odd, gTS.timer, gTxniOff ? " (interrupt switched off)" : "", gTS.merged, gTS.skew, n ? gTS.ns / n / 1000 : 0ULL, gTS.nsMax / 1000);
++		gTS.nsMax = 0;
++	}
++}
+ // Patch 0154 (rmb-dal=C): gopfb off, step 5: the colours Apple's presenter asks for, on the panel. From the dry run of the
+ // Night Shift transaction (gRec[w0..w1)) only the colour values are used: the gamma table of MPCC_OGAM0 RAM A, the matrix of
+ // DPP0's gamut remap and DPP0's sRGB linearization; the plane update around them stays out. The table is written while
+@@ -10664,6 +10784,7 @@ void presBoot() {
+ 
+ void dalPresenterLive() {  // 0155; 0156: for good with the boot-arg
+ 	using namespace gopfb;
++	gTS.streak = 0, gTxniOff = false;  // 0157
+ 	if (checkKernelArgument("-rmbdalpres")) {
+ 		presStart(false);
+ 	} else if (OSCompareAndSwap(0, 1, &gPresBusy)) {
+@@ -10673,6 +10794,7 @@ void dalPresenterLive() {  // 0155; 0156: for good with the boot-arg
+ }
+ bool dalPresenterBusy() { return gopfb::gPresBusy != 0; }  // 0156
+ void dalPresenterOff() {
++	gopfb::gTxniOff = true;  // 0157: 'txni' by the timer again
+ 	gopfb::gPresQuit = true;
+ 	for (int i = 0; i < 100 && gopfb::gPresBusy; i++)
+ 		IOSleep(100);
+-- 
+2.50.1 (Apple Git-155)
+

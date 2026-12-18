@@ -1,0 +1,261 @@
+From 55f08a560088030b799bf957b741dc6f3a1982d5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 23:10:57 +0700
+Subject: [PATCH 152/157] RembrandtGfx: -rmbdalvbl, 'vbl ' of fb 0 from the
+ GPU's interrupt
+
+registerPipeInterrupts runs when fb 0 is enabled (kept only if interrupts
+arrive within 200 ms) and fb 0's 'vbl ' registrations go to Apple's event.
+The timer thread fires it itself after 100 ms without an interrupt.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 149 ++++++++++++++++++++++++++---------
+ 1 file changed, 112 insertions(+), 37 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 11c97ea..7aa5030 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4645,14 +4645,20 @@ struct VblCount {
+ 	uint32_t lineMin, lineMax;
+ };
+ VblCount gVblC[2];
+-volatile bool gVblStorm;
++volatile bool gVblStorm, gVblTest;
++volatile bool gVblLive;  // 0152: 'vbl ' comes from the GPU's interrupt (Apple's event), not from gopfb's timer thread
++void vblLive(void *fb);
++void vblTick(uint32_t tick);
+ bool gVblRouted;
++uint32_t gTicksFwd();  // 0152
+ void vblCount(uint32_t k) {
+ 	auto &c = gVblC[k];
+ 	uint64_t now = mach_absolute_time();
+ 	SInt32 n = OSIncrementAtomic(&c.n);
+-	if (!gVblWrites)
++	if (!gVblTest) {  // 0152: every frame, for good: only the time, for the watchdog in vblTick
++		c.last = now;
+ 		return;
++	}
+ 	uint32_t line = mmioRead(0x500a) & 0x7fff;  // OTG0_OTG_STATUS_POSITION, vertical
+ 	if (n) {
+ 		uint64_t d = now - c.last;
+@@ -4698,45 +4704,42 @@ void vupdateHandler(OSObject *o, void *) {
+ // 12 floats), +0x38 gamma (0x20: two floats, the entry count, then 16-byte entries), +0x40 linearization (0x40). Kept
+ // when the matrix or the gamma changes, logged by the tick thread.
+ struct ColSnap {
+-	volatile bool ready;
+-	bool logged;
+ 	uint64_t flags;
+ 	uint32_t csc[12], gam[4], g0[4], gm[4], ge[4], lin[8];
+ };
+-ColSnap gCol[12];
+-uint32_t gColN, gColSum = 0xffffffff;
+-volatile uint32_t gColSeen;
++ColSnap gCol;  // 0152: the state so far: each part as last sent
++uint32_t gColSum, gColMSum, gColGSum, gColLogged, gColLogs;
++volatile uint32_t gColSeen, gColTick;
+ void colorNote(const uint64_t *t) {
+ 	auto kp = [](uint64_t p) { return p >= 0xffffff8000000000ULL ? reinterpret_cast<const uint32_t *>(p) : nullptr; };
+ 	auto c = (t[0] & 0x10) ? kp(t[6]) : nullptr, g = (t[0] & 0x20) ? kp(t[7]) : nullptr, l = (t[0] & 0x40) ? kp(t[8]) : nullptr;
+ 	if (!c && !g && !l)
+ 		return;
+ 	gColSeen++;
+-	uint32_t sum = static_cast<uint32_t>(t[0] & 0x170), n = g ? g[2] : 0;
+-	for (int i = 0; c && i < 12; i++)
+-		sum = sum * 31 + c[i];
+-	if (g && n && n <= 256)
++	auto &s = gCol;
++	uint32_t n = g ? g[2] : 0, m = gColMSum, gs = gColGSum;
++	s.flags |= t[0];
++	if (c) {
++		m = 1;
++		for (int i = 0; i < 12; i++)
++			m = m * 31 + (s.csc[i] = c[i]);
++	}
++	if (g && n && n <= 256) {
++		gs = 2;
+ 		for (uint32_t i = 0; i < n * 4; i += 4)
+-			sum = sum * 31 + (g[4 + i] ^ g[5 + i] ^ g[6 + i]);
+-	if (sum == gColSum || gColN >= arrsize(gCol))
+-		return;
+-	gColSum = sum;
+-	auto &s = gCol[gColN++];
+-	s.flags = t[0];
+-	if (c)
+-		memcpy(s.csc, c, sizeof(s.csc));
+-	if (g) {
++			gs = gs * 31 + (g[4 + i] ^ g[5 + i] * 3 ^ g[6 + i] * 7);
+ 		memcpy(s.gam, g, sizeof(s.gam));
+-		if (n && n <= 256) {
+-			memcpy(s.g0, g + 4, 16);
+-			memcpy(s.gm, g + 4 + (n / 2) * 4, 16);
+-			memcpy(s.ge, g + 4 + (n - 1) * 4, 16);
+-		}
++		memcpy(s.g0, g + 4 + (n / 4) * 4, 16);
++		memcpy(s.gm, g + 4 + (n / 2) * 4, 16);
++		memcpy(s.ge, g + 4 + (n - 1) * 4, 16);
+ 	}
+ 	if (l)
+ 		memcpy(s.lin, l, sizeof(s.lin));
+-	OSSynchronizeIO();
+-	s.ready = true;
++	gColMSum = m, gColGSum = gs;
++	uint32_t sum = m * 17 + gs;
++	if (sum != gColSum)
++		gColTick = gTicksFwd();
++	gColSum = sum;
+ }
+ thread_t gRawThr;
+ bool prepareVRR(void *self, bool on, const void *t) {
+@@ -5347,6 +5350,7 @@ void vblWait() {
+ 	}
+ }
+ 
++uint32_t gTicksFwd() { return gTicks; }
+ void tickThread(void *, wait_result_t) {
+ 	gVblTimer = checkKernelArgument("-rmbvbltimer");
+ 	gVblLock = gVblTimer ? nullptr : IOLockAlloc();
+@@ -5364,17 +5368,16 @@ void tickThread(void *, wait_result_t) {
+ 		}
+ 		if (gScOn)  // 0148
+ 			scaleTick(gTicks);
+-		for (uint32_t k = 0; k < arrsize(gCol); k++) {  // 0151: floats as their bits
+-			auto &x = gCol[k];
+-			if (!x.ready || x.logged)
+-				continue;
+-			x.logged = true;
+-			LOG("gopfb: colours #%u (transaction flags %llx, not shown): matrix %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", k + 1, x.flags, x.csc[0],
++		if (gColSum != gColLogged && gTicks - gColTick > 30 && gColLogs < 60) {  // 0152: new colours that stood for half a second; floats as their bits
++			gColLogged = gColSum, gColLogs++;
++			auto x = gCol;
++			LOG("gopfb: colours #%u (parts seen %llx, not shown): matrix %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", gColLogs, x.flags & 0x370, x.csc[0],
+ 			    x.csc[1], x.csc[2], x.csc[3], x.csc[4], x.csc[5], x.csc[6], x.csc[7], x.csc[8], x.csc[9], x.csc[10], x.csc[11]);
+-			LOG("gopfb: colours #%u: gamma %08x %08x, %u entries, %x; first %08x %08x %08x %08x, middle %08x %08x %08x %08x, last %08x %08x %08x %08x; linearization %08x %08x "
+-			    "%08x %08x %08x %08x %08x", k + 1, x.gam[0], x.gam[1], x.gam[2], x.gam[3], x.g0[0], x.g0[1], x.g0[2], x.g0[3], x.gm[0], x.gm[1], x.gm[2], x.gm[3],
+-			    x.ge[0], x.ge[1], x.ge[2], x.ge[3], x.lin[0], x.lin[1], x.lin[2], x.lin[3], x.lin[4], x.lin[5], x.lin[6]);
++			LOG("gopfb: colours #%u: gamma %u entries, at 1/4 %08x %08x %08x, at 1/2 %08x %08x %08x, last %08x %08x %08x", gColLogs, x.gam[2], x.g0[0], x.g0[1], x.g0[2],
++			    x.gm[0], x.gm[1], x.gm[2], x.ge[0], x.ge[1], x.ge[2]);
+ 		}
++		if (gVblLive)  // 0152
++			vblTick(gTicks);
+ 		if (gFlipOn && gFlipPtr1 && gFb1Online) {  // 0119
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr1);
+ 			if (a && a != gFlipLast1)
+@@ -5507,6 +5510,8 @@ IOReturn enable(void *fb) {
+ 		publishFbProps(fb);  // before IOFramebuffer::open delivers the mode change (after enableController)
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+ 		publishScalerInfo(fb);  // 0148: nothing without -rmbdalscale
++	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
++		vblLive(fb);  // 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+ }
+ 
+@@ -8665,6 +8670,13 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ 	}
+ 	LOG("gopfb: registerForInterruptType(fb%d, '%c%c%c%c')", fbIndex(fb), (type >> 24) & 0xff, (type >> 16) & 0xff,
+ 	    (type >> 8) & 0xff, type & 0xff);
++	if (type == 'vbl ' && gVblLive && fbIndex(fb) == 0) {  // 0152: Apple's event, fired by its vupdate handler
++		auto r = reinterpret_cast<IOReturn (*)(void *, IOSelect, void (*)(OSObject *, void *), OSObject *, void *, void **)>(
++		    gfbOrgRegIrq)(fb, type, proc, target, ref, interruptRef);
++		LOG("vblirq: 'vbl ' of fb0 -> Apple's event = %x", r);
++		if (r == kIOReturnSuccess)
++			return r;
++	}
+ 	if (type != 'vbl ' && type != 'fstr' && type != 'txni' && type != 'dci ')
+ 		return kIOReturnUnsupported;  // 'dpir', 'hdci'; 0119: 'dci ' kept, fired when fb1 (HDMI) comes or goes
+ 	IOSimpleLockLock(gIrqLock);
+@@ -9569,6 +9581,7 @@ void vblTest() {
+ 		c = VblCount {0, 0, 0, 0, 0xffff, 0};
+ 	gVblStorm = false;
+ 	gVblRaw = 0;
++	gVblTest = true;
+ 	gVblWrites = true;
+ 	uint64_t s0 = mach_absolute_time(), s1;
+ 	uint32_t r1 = reinterpret_cast<uint32_t (*)(void *)>(gfbRegPipeIrq)(fb);
+@@ -9585,12 +9598,13 @@ void vblTest() {
+ 	IOSleep(200);
+ 	uint32_t hi2 = mmioRead(0x3b33), gs2 = mmioRead(0x504a);
+ 	SInt32 late0 = gVblC[0].n - n0, late1 = gVblC[1].n - n1;
+-	if ((hi2 & 0x11) != (hi & 0x11) || (gs2 & 0x3000) != (gs & 0x3000)) {
++	if ((hi2 & 1) != (hi & 1) || (gs2 & 0x1000) != (gs & 0x1000)) {  // 0152: the enable bits; bits 4 / 13 are the clears
+ 		LOG("vblirq: still enabled after unregisterPipeInterrupts (3b33 %x, 504a %x): switched off", hi2, gs2);
+ 		mmioWrite(0x3b33, hi);
+ 		mmioWrite(0x504a, (gs2 & ~0x3000u) | (gs & 0x3000));
+ 	}
+ 	gVblWrites = false;
++	gVblTest = false;
+ 	uint64_t ns;
+ 	absolutetime_to_nanoseconds(s1 - s0, &ns);
+ 	static const char *const names[] {"vblank", "vupdate"};
+@@ -9605,6 +9619,67 @@ void vblTest() {
+ 	    late0, late1, mmioRead(0x3b33), mmioRead(0x504a), gVblStorm ? "; INTERRUPT STORM, switched off early" : "");
+ 	daldry::dsync(2000);
+ }
++// Patch 0152 (-rmbdalvbl, with -rmbdalfb): gopfb off, step 5: the first part that is Apple's for good. registerPipeInterrupts
++// runs once fb 0's state is kept, and 'vbl ' registrations go to Apple's event, which its vupdate handler fires from the GPU's
++// interrupt. gopfb's timer thread stays for 'txni', the flip polling and the logs until the presenter is Apple's, and
++// watches: after 100 ms without an interrupt it fires Apple's event itself until they come back.
++bool gVblStalled;
++uint32_t gVblStalls, gVblLastN;
++void vblLive(void *fb) {
++	static bool done;
++	if (done || !checkKernelArgument("-rmbdalvbl"))
++		return;
++	done = true;
++	auto f = reinterpret_cast<uint64_t>(fb);
++	auto q = [f](uint32_t o) { return *reinterpret_cast<volatile uint64_t *>(f + o); };
++	if (!gAppleFb0Fwd() || !gVblRouted || !gfbRegPipeIrq || !gfbUnregPipeIrq || !gfbOrgRegIrq || !q(0x89b0) || !q(0x89e0) || !q(0x8a00) || !q(0x8a48) || !q(0x8a50) ||
++	    q(0x89c0) || q(0x89d8) || q(0x89f0)) {
++		LOG("vblirq: -rmbdalvbl refused: state kept %d, handlers %d, functions %d/%d/%d, objects %d/%d/%d/%d/%d", gAppleFb0Fwd(), gVblRouted, !!gfbRegPipeIrq,
++		    !!gfbUnregPipeIrq, !!gfbOrgRegIrq, !!q(0x89b0), !!q(0x89e0), !!q(0x8a00), !!q(0x8a48), !!q(0x8a50));
++		return;
++	}
++	gVblC[0] = gVblC[1] = VblCount {0, 0, 0, 0, 0xffff, 0};
++	gVblWrites = true;
++	uint32_t r = reinterpret_cast<uint32_t (*)(void *)>(gfbRegPipeIrq)(fb);
++	SInt32 n = 0;
++	for (int i = 0; i < 20 && (n = gVblC[1].n) < 3; i++)  // a few frames: they have to come
++		IOSleep(10);
++	bool ok = r == 0 && q(0x89c0) && q(0x89f0) && n >= 3;
++	if (!ok) {
++		reinterpret_cast<uint32_t (*)(void *)>(gfbUnregPipeIrq)(fb);
++		gVblWrites = false;
++	}
++	gVblLive = ok;
++	LOG("vblirq: -rmbdalvbl: registerPipeInterrupts = %x, %d vblank and %d vupdate interrupts in the first frames; 3b33 %x, 504a %x -> %s", r, gVblC[0].n, n,
++	    mmioRead(0x3b33), mmioRead(0x504a), ok ? "'vbl ' is Apple's" : "switched off, 'vbl ' stays with the timer");
++}
++void vblTick(uint32_t tick) {
++	auto f = reinterpret_cast<uint64_t>(gFbPtr[0]);
++	uint64_t now = mach_absolute_time(), last = gVblC[1].last, ns = 0;
++	if (last && now > last)
++		absolutetime_to_nanoseconds(now - last, &ns);
++	if (ns > 100000000ULL) {
++		if (!gVblStalled && gVblStalls++ < 20)
++			LOG("vblirq: no vupdate interrupt for %llu ms (3b33 %x, 504a %x): 'vbl ' fired by the timer meanwhile", ns / 1000000, mmioRead(0x3b33), mmioRead(0x504a));
++		gVblStalled = true;
++		if (f)
++			fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89e0), 0x170);
++		if (tick % 60 == 0 && !(mmioRead(0x504a) & 0x1000)) {  // the enables were lost (a wake): set again, clear first
++			mmioWrite(0x504a, (mmioRead(0x504a) & ~0x1000u) | 0x2000);
++			mmioWrite(0x504a, mmioRead(0x504a) | 0x3000);
++			mmioWrite(0x3b33, (mmioRead(0x3b33) & ~1u) | 0x10);
++			mmioWrite(0x3b33, mmioRead(0x3b33) | 0x11);
++		}
++	} else if (gVblStalled) {
++		gVblStalled = false;
++		if (gVblStalls <= 20)
++			LOG("vblirq: vupdate interrupts are back");
++	}
++	if (tick % 36000 == 1200) {
++		uint32_t n = static_cast<uint32_t>(gVblC[1].n);
++		LOG("vblirq: %u vupdate and %d vblank interrupts so far, timer ticks %u, stalls %u", n, gVblC[0].n, tick, gVblStalls);
++	}
++}
+ }  // namespace gopfb
+ 
+ void dalVblTest() { gopfb::vblTest(); }  // 0151
+-- 
+2.50.1 (Apple Git-155)
+

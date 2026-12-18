@@ -1,0 +1,315 @@
+From 080baaf7301b26d408a40d7559d8cce840773ae7 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Fri, 18 Dec 2026 23:10:57 +0700
+Subject: [PATCH 151/157] RembrandtGfx: rmb-dal=V, Apple's pipe interrupts live
+ for 10 s
+
+registerPipeInterrupts' writes let through for 10 s, Apple's two handlers
+counted (rewritten in place, no trampoline). Run: 602 vblank, 602 vupdate,
+602 timer ticks, nothing to acknowledge per interrupt, clean off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 197 ++++++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/mmio.cpp    |   3 +
+ src/RembrandtGfx/rmb.hpp     |   1 +
+ 3 files changed, 200 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index dd7e091..11c97ea 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2268,8 +2268,13 @@ static bool irqPassReg(uint32_t r) {
+ 	    || (r >= 0xA000 && r < 0x10000);   // GC / SDMA0, segment 1
+ }
+ 
++volatile SInt32 gVblRaw;  // 0151
+ uint64_t wrapRawWrite(uint64_t self, uint64_t reg, uint64_t val) {
+ 	uint32_t r = reg & 0xFFFFFFFF;
++	if (gVblWrites && (r == 0x3b33 || r == 0x504a)) {  // 0151: enable and acknowledge of pipe 0's vblank / vupdate interrupts
++		OSIncrementAtomic(&gVblRaw);
++		return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t)>(orgRawWrite)(self, reg, val);
++	}
+ 	if (daldry::mine() && !irqPassReg(r) && (isDisplayReg(r) || (r >= 0x9000 && r < 0xA000))) {  // 0095: recorded, never written
+ 		uint32_t caller = callerOff(__builtin_return_address(0));
+ 		uint32_t hw = isNaviRawCaller(caller) ? remap(r, true) : r;
+@@ -2813,6 +2818,7 @@ void dalAppleFbProbe(int how);  // 0134, after gopfb (0136: 0 = a, 1 = set up an
+ void dalFbEarly();  // 0136, after gopfb
+ bool gAppleFb0Fwd();  // 0137
+ void dalPipeProbe();  // 0150, after gopfb
++void dalVblTest();  // 0151
+ void dalSetModeProbe(bool show);  // 0145, after gopfb (0146: show = the 5 s scaler test after it)
+ namespace {
+ namespace daldry {
+@@ -2854,7 +2860,7 @@ void watch(void *, wait_result_t) {
+ 		LOG("daldry: -rmbdallive: running L by itself (DAL power-up and detection dry, mode set and flip live)");
+ 		run('L');
+ 	}
+-	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
++	LOG("daldry: armed: sudo nvram rmb-dal=p (DAL power-up) rmb-dal=m (+ links, detection, boot display) rmb-dal=s (+ mode set) or rmb-dal=f (+ plane / flip) runs the DAL dry run once; b / k = m / f with seamless boot (0127); D = Apple's setDisplayMode, dry (0145), Z = D + 5 s of its scaler on the panel (0146), I = Apple's vblank interrupts and gamma, dry (0150), V = those interrupts live for 10 s (0151)%s", last >= 0 ? " (rmb-dal present at boot: ignored)" : "");
+ 	for (uint32_t t = 0; t < 4 * 3600; t++) {  // 0134: keeps listening for u and a after a run
+ 		IOSleep(1000);
+ 		int v = request();
+@@ -2869,6 +2875,10 @@ void watch(void *, wait_result_t) {
+ 			dalAppleFbProbe(v == 'a' ? 0 : 2);
+ 			continue;
+ 		}
++		if (v == 'V') {  // 0151
++			dalVblTest();
++			continue;
++		}
+ 		if (v == 'I') {  // 0150
+ 			dalPipeProbe();
+ 			continue;
+@@ -4627,6 +4637,107 @@ constexpr uint32_t DescTimingOff = 0x2c;  // IOFBDisplayModeDescription: info 0x
+ // the probe's thread getPixelInformation is Apple's as it is (setDisplayMode asks it with Apple's own depth index).
+ mach_vm_address_t gfbOrgSetMode, gfbOrgVrr;
+ mach_vm_address_t gfbRegPipeIrq, gfbUnregPipeIrq;  // 0150
++// Patch 0151: Apple's vblank and vupdate handlers, counted with the time between two and OTG0's scan line. A source that
++// is not acknowledged (no pause between interrupts) is switched off here.
++struct VblCount {
++	volatile SInt32 n;
++	uint64_t last, minD, maxD;
++	uint32_t lineMin, lineMax;
++};
++VblCount gVblC[2];
++volatile bool gVblStorm;
++bool gVblRouted;
++void vblCount(uint32_t k) {
++	auto &c = gVblC[k];
++	uint64_t now = mach_absolute_time();
++	SInt32 n = OSIncrementAtomic(&c.n);
++	if (!gVblWrites)
++		return;
++	uint32_t line = mmioRead(0x500a) & 0x7fff;  // OTG0_OTG_STATUS_POSITION, vertical
++	if (n) {
++		uint64_t d = now - c.last;
++		if (!c.minD || d < c.minD)
++			c.minD = d;
++		if (d > c.maxD)
++			c.maxD = d;
++	}
++	if (line < c.lineMin)
++		c.lineMin = line;
++	if (line > c.lineMax)
++		c.lineMax = line;
++	c.last = now;
++	if (n > 4000 && !gVblStorm) {  // 10 s are 600
++		gVblStorm = true;
++		mmioWrite(0x3b33, mmioRead(0x3b33) & ~0x11u);
++		mmioWrite(0x504a, mmioRead(0x504a) & ~0x3000u);
++	}
++}
++// The two handlers rewritten rather than wrapped: a RIP-relative load sits in their first bytes, where the route goes, and a
++// copied one would read a wrong address in interrupt context. o is the framebuffer registerPipeInterrupts passed.
++// vblank: 'vblx' (fb +0x89b0). vupdate: 'vbl ' (+0x89e0), the cursor commit (+0x8a00, vt 0x160), 'fstr' (+0x89f8).
++void fbNotify(uint64_t obj, uint32_t slot) {
++	if (obj)
++		reinterpret_cast<void (*)(uint64_t, void *)>(*reinterpret_cast<volatile uint64_t *>(*reinterpret_cast<volatile uint64_t *>(obj) + slot))(obj, nullptr);
++}
++void vblankHandler(OSObject *o, void *) {
++	auto f = reinterpret_cast<uint64_t>(o);
++	vblCount(0);
++	if (f)
++		fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89b0), 0x170);
++}
++void vupdateHandler(OSObject *o, void *) {
++	auto f = reinterpret_cast<uint64_t>(o);
++	vblCount(1);
++	if (!f)
++		return;
++	fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89e0), 0x170);
++	fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x8a00), 0x160);
++	fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89f8), 0x170);
++}
++// Patch 0151: what macOS puts into a transaction besides the flip, which gopfb leaves out: +0x30 colour matrix (flag 0x10,
++// 12 floats), +0x38 gamma (0x20: two floats, the entry count, then 16-byte entries), +0x40 linearization (0x40). Kept
++// when the matrix or the gamma changes, logged by the tick thread.
++struct ColSnap {
++	volatile bool ready;
++	bool logged;
++	uint64_t flags;
++	uint32_t csc[12], gam[4], g0[4], gm[4], ge[4], lin[8];
++};
++ColSnap gCol[12];
++uint32_t gColN, gColSum = 0xffffffff;
++volatile uint32_t gColSeen;
++void colorNote(const uint64_t *t) {
++	auto kp = [](uint64_t p) { return p >= 0xffffff8000000000ULL ? reinterpret_cast<const uint32_t *>(p) : nullptr; };
++	auto c = (t[0] & 0x10) ? kp(t[6]) : nullptr, g = (t[0] & 0x20) ? kp(t[7]) : nullptr, l = (t[0] & 0x40) ? kp(t[8]) : nullptr;
++	if (!c && !g && !l)
++		return;
++	gColSeen++;
++	uint32_t sum = static_cast<uint32_t>(t[0] & 0x170), n = g ? g[2] : 0;
++	for (int i = 0; c && i < 12; i++)
++		sum = sum * 31 + c[i];
++	if (g && n && n <= 256)
++		for (uint32_t i = 0; i < n * 4; i += 4)
++			sum = sum * 31 + (g[4 + i] ^ g[5 + i] ^ g[6 + i]);
++	if (sum == gColSum || gColN >= arrsize(gCol))
++		return;
++	gColSum = sum;
++	auto &s = gCol[gColN++];
++	s.flags = t[0];
++	if (c)
++		memcpy(s.csc, c, sizeof(s.csc));
++	if (g) {
++		memcpy(s.gam, g, sizeof(s.gam));
++		if (n && n <= 256) {
++			memcpy(s.g0, g + 4, 16);
++			memcpy(s.gm, g + 4 + (n / 2) * 4, 16);
++			memcpy(s.ge, g + 4 + (n - 1) * 4, 16);
++		}
++	}
++	if (l)
++		memcpy(s.lin, l, sizeof(s.lin));
++	OSSynchronizeIO();
++	s.ready = true;
++}
+ thread_t gRawThr;
+ bool prepareVRR(void *self, bool on, const void *t) {
+ 	return self && reinterpret_cast<bool (*)(void *, bool, const void *)>(gfbOrgVrr)(self, on, t);
+@@ -5253,6 +5364,17 @@ void tickThread(void *, wait_result_t) {
+ 		}
+ 		if (gScOn)  // 0148
+ 			scaleTick(gTicks);
++		for (uint32_t k = 0; k < arrsize(gCol); k++) {  // 0151: floats as their bits
++			auto &x = gCol[k];
++			if (!x.ready || x.logged)
++				continue;
++			x.logged = true;
++			LOG("gopfb: colours #%u (transaction flags %llx, not shown): matrix %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", k + 1, x.flags, x.csc[0],
++			    x.csc[1], x.csc[2], x.csc[3], x.csc[4], x.csc[5], x.csc[6], x.csc[7], x.csc[8], x.csc[9], x.csc[10], x.csc[11]);
++			LOG("gopfb: colours #%u: gamma %08x %08x, %u entries, %x; first %08x %08x %08x %08x, middle %08x %08x %08x %08x, last %08x %08x %08x %08x; linearization %08x %08x "
++			    "%08x %08x %08x %08x %08x", k + 1, x.gam[0], x.gam[1], x.gam[2], x.gam[3], x.g0[0], x.g0[1], x.g0[2], x.g0[3], x.gm[0], x.gm[1], x.gm[2], x.gm[3],
++			    x.ge[0], x.ge[1], x.ge[2], x.ge[3], x.lin[0], x.lin[1], x.lin[2], x.lin[3], x.lin[4], x.lin[5], x.lin[6]);
++		}
+ 		if (gFlipOn && gFlipPtr1 && gFb1Online) {  // 0119
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr1);
+ 			if (a && a != gFlipLast1)
+@@ -8480,6 +8602,8 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 			return kIOReturnBadArgument;
+ 		uint32_t n = OSIncrementAtomic(&gTxnSeen) + 1;
+ 		auto t = reinterpret_cast<const uint64_t *>(value);
++		if (i == 0)
++			colorNote(t);  // 0151
+ 		if (n <= 4) {  // pipe+0x410: +0 flags (bit 0: +0x10 valid), +8 flag word, +0x10 flip state (be49dd2-be49e3f)
+ 			auto &snap = gTxnSnap[n - 1];  // copied here, printed by the tick thread (no log under the caller's locks)
+ 			memcpy(snap.txn, t, sizeof(snap.txn));
+@@ -9424,8 +9548,66 @@ void step5Probe() {
+ 	LOG("dalpipe: done");
+ 	daldry::dsync(2000);
+ }
++// Patch 0151 (rmb-dal=V): gopfb off, step 5, first live part: Apple's registerPipeInterrupts with its four writes let through
++// (HUBPRET0_HUBPRET_INTERRUPT 0x3b33 and OTG0_OTG_GLOBAL_SYNC_STATUS 0x504a, enable and acknowledge), for 10 s. The GPU then
++// sends pipe 0's vblank and vupdate through the IH ring to Apple's handlers; gopfb's timer thread still serves macOS.
++void vblTest() {
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	uint64_t f = q(rmbCtrl4a(), 0xc0);
++	void *fb = reinterpret_cast<void *>(f);
++	if (!gAppleFb0Fwd() || !f || !gfbRegPipeIrq || !gfbUnregPipeIrq || !gVblRouted || !q(f, 0x8a00) || !q(f, 0x8a48) || !q(f, 0x8a50) ||
++	    q(f, 0x89c0) || q(f, 0x89d8) || q(f, 0x89f0)) {
++		LOG("vblirq: refused: fb 0 state kept %d, functions %d/%d, handlers %d, objects %d/%d/%d, registered already %d", gAppleFb0Fwd(), !!gfbRegPipeIrq,
++		    !!gfbUnregPipeIrq, gVblRouted, !!q(f, 0x8a00), !!q(f, 0x8a48), !!q(f, 0x8a50), q(f, 0x89c0) || q(f, 0x89d8) || q(f, 0x89f0));
++		return;
++	}
++	uint32_t hi = mmioRead(0x3b33), gs = mmioRead(0x504a), t0 = gTicks, vt = (mmioRead(0x4fef) & 0x7fff) + 1;
++	LOG("vblirq: calling Apple's registerPipeInterrupts LIVE for 10 s (3b33 %x, 504a %x, OTG0 %u lines, colour transactions so far %u); if the log stops here, the "
++	    "machine hung", hi, gs, vt, gColSeen);
++	daldry::dsync(3000);
++	for (auto &c : gVblC)
++		c = VblCount {0, 0, 0, 0, 0xffff, 0};
++	gVblStorm = false;
++	gVblRaw = 0;
++	gVblWrites = true;
++	uint64_t s0 = mach_absolute_time(), s1;
++	uint32_t r1 = reinterpret_cast<uint32_t (*)(void *)>(gfbRegPipeIrq)(fb);
++	LOG("vblirq: registerPipeInterrupts = %x, references %d/%d/%d; 3b33 %x, 504a %x", r1, !!q(f, 0x89c0), !!q(f, 0x89d8), !!q(f, 0x89f0), mmioRead(0x3b33), mmioRead(0x504a));
++	for (int i = 0; i < 100 && !gVblStorm; i++) {
++		IOSleep(100);
++		if (i == 4 || i == 9)
++			LOG("vblirq: after %d ms: %d vblank, %d vupdate interrupts, %d writes; 3b33 %x, 504a %x", (i + 1) * 100, gVblC[0].n, gVblC[1].n, gVblRaw, mmioRead(0x3b33),
++			    mmioRead(0x504a));
++	}
++	s1 = mach_absolute_time();
++	uint32_t ticks = gTicks - t0, r2 = reinterpret_cast<uint32_t (*)(void *)>(gfbUnregPipeIrq)(fb);
++	SInt32 n0 = gVblC[0].n, n1 = gVblC[1].n;
++	IOSleep(200);
++	uint32_t hi2 = mmioRead(0x3b33), gs2 = mmioRead(0x504a);
++	SInt32 late0 = gVblC[0].n - n0, late1 = gVblC[1].n - n1;
++	if ((hi2 & 0x11) != (hi & 0x11) || (gs2 & 0x3000) != (gs & 0x3000)) {
++		LOG("vblirq: still enabled after unregisterPipeInterrupts (3b33 %x, 504a %x): switched off", hi2, gs2);
++		mmioWrite(0x3b33, hi);
++		mmioWrite(0x504a, (gs2 & ~0x3000u) | (gs & 0x3000));
++	}
++	gVblWrites = false;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(s1 - s0, &ns);
++	static const char *const names[] {"vblank", "vupdate"};
++	for (uint32_t k = 0; k < 2; k++) {
++		auto &c = gVblC[k];
++		uint64_t a = 0, b = 0;
++		absolutetime_to_nanoseconds(c.minD, &a);
++		absolutetime_to_nanoseconds(c.maxD, &b);
++		LOG("vblirq: %s: %d interrupts in %llu ms, %llu to %llu us apart, at OTG0 line %u to %u", names[k], k ? n1 : n0, ns / 1000000, a / 1000, b / 1000, c.lineMin, c.lineMax);
++	}
++	LOG("vblirq: gopfb's timer thread ticked %u times meanwhile; %d raw writes; unregisterPipeInterrupts %x, %d/%d interrupts after it; 3b33 %x, 504a %x%s", ticks, gVblRaw, r2,
++	    late0, late1, mmioRead(0x3b33), mmioRead(0x504a), gVblStorm ? "; INTERRUPT STORM, switched off early" : "");
++	daldry::dsync(2000);
++}
+ }  // namespace gopfb
+ 
++void dalVblTest() { gopfb::vblTest(); }  // 0151
+ void dalPipeProbe() { gopfb::step5Probe(); }  // 0150
+ void dalSetModeProbe(bool show) { gopfb::step4Probe(show); }  // 0145
+ 
+@@ -9685,6 +9867,19 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	patcher.clearError();
+ 	gfbUnregPipeIrq = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer24unregisterPipeInterruptsEv", address, size);
+ 	patcher.clearError();
++	{  // 0151: count Apple's handlers (static, interrupt context)
++		KernelPatcher::RouteRequest vq[] {
++			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28HandleVerticalBlankInterruptEP8OSObjectPv", vblankHandler},
++			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer29HandleVerticalUpdateInterruptEP8OSObjectPv", vupdateHandler},
++		};
++		gVblRouted = true;
++		for (auto &q : vq)
++			if (!patcher.routeMultiple(index, &q, 1, address, size)) {
++				gVblRouted = false;
++				LOG("gopfb: failed to route %s (err %d): rmb-dal=V will refuse", q.symbol, patcher.getError());
++				patcher.clearError();
++			}
++	}
+ 	{  // 0145
+ 		KernelPatcher::RouteRequest vrrReq {"__ZN29AMDRadeonX6000_AmdFbPresenter10prepareVRREbPK28AmdDetailedTimingInformation", prepareVRR, gfbOrgVrr};
+ 		if (!patcher.routeMultiple(index, &vrrReq, 1, address, size)) {
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 6107d4a..fcb1fc2 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -96,7 +96,10 @@ static bool mirrorMayWrite(uint32_t reg) {
+ // Patch 0148 (-rmbdalscale): set only inside display.cpp's scaled flip (gScLock held): DPP0's scaler (0x41b9-0x41d5), HUBP0
+ // viewport and CNTL (status clear), HUBPREQ0 pitch / TTU / DLG, OTG0 VUPDATE / VREADY and its update lock.
+ volatile bool gScalerWrites;
++volatile bool gVblWrites;  // patch 0151: pipe 0's vblank / vupdate interrupt registers, while Apple's handlers are registered
+ static bool scalerMayWrite(uint32_t reg) {
++	if (gVblWrites && rmbStage() == 3 && rmbStage3Armed() && (reg == 0x3b33 || reg == 0x504a))
++		return true;
+ 	return gScalerWrites && rmbStage() == 3 && rmbStage3Armed() &&
+ 	       ((reg >= 0x41b9 && reg <= 0x41d5) || (reg >= 0x3aa9 && reg <= 0x3ab0) || reg == 0x3ab3 || reg == 0x3ac7 || (reg >= 0x3aeb && reg <= 0x3af1) ||
+ 	        (reg >= 0x3b04 && reg <= 0x3b1b) || reg == 0x3b1e || (reg >= 0x3b23 && reg <= 0x3b28) || reg == 0x5048 || reg == 0x5049 || reg == 0x504b);
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index b916aa3..ef49277 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -60,6 +60,7 @@ void mmioWrite(uint32_t reg, uint32_t value);
+ // address (0x3aca/0x3acb) and nothing else of the display engine. Defined in mmio.cpp.
+ extern bool gGopFlipWrites;
+ extern volatile bool gScalerWrites;  // patch 0148
++extern volatile bool gVblWrites;     // patch 0151
+ extern bool gHwCursorWrites;  // patch 0071
+ extern bool gHdmiDdcWrites;   // patch 0074
+ // Patch 0075 (-rmbhdmiout): while a requested HDMI step runs, the pipe-1 registers it programs (OTG1,
+-- 
+2.50.1 (Apple Git-155)
+
