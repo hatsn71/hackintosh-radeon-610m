@@ -135,6 +135,8 @@ Measured on the Lenovo IdeaPad 1 82X5 (details in the [README](../README.md) and
 - internal panel composited by the GPU (WindowServer from ~49% to ~3% CPU);
 - dynamic GPU clock, up to 1900 MHz under load.
 
+On the Lenovo V14 G4 AMN (macOS Tahoe 26.7.3), with the optional features below: Apple's display core drives the panel and an HDMI monitor, with Night Shift, scaled resolutions, brightness and hardware cursor.
+
 ## Updating the driver
 
 With the driver already installed, only the kext changes:
@@ -157,10 +159,13 @@ Since kext `0072` H.264/HEVC decode and H.264 encode run on the GPU's video engi
 ```bash
 bash installer/features.sh status
 bash installer/features.sh on hwcursor      # hardware mouse cursor (kext 0071 or newer; installs it when needed)
-bash installer/features.sh off hibernate    # drop the inert -rmbhibernate
+bash installer/features.sh on hdmiout       # HDMI as a second display, plug in and unplug at any time (kext 0125)
+bash installer/features.sh on dal           # Apple's display core for the panel and HDMI (kext 0181, with hwcursor and hdmiout)
 bash installer/features.sh restore          # config.plist (and kext) from before the last change
 bash tools/morning-check.sh                 # what the current boot shows
 ```
+
+`dal` was tested on one laptop only (V14 G4 AMN, `1920×1080` panel). Keep a rescue USB stick at hand for the first boot; `features.sh off dal` goes back to the display the firmware set up. Scaled resolutions appear in System Settings; `1600×900` also needs [`installer/display-override/install-override.sh`](../installer/display-override/install-override.sh), which fits that laptop's panel.
 
 ## CPU power module (optional)
 

@@ -1,4 +1,20 @@
-# Apple's DAL on the Radeon 610M: where it stands and how to start (handoff, 2026-12-18)
+# Apple's DAL on the Radeon 610M: where it stands
+
+**2026-12-19, kext `0182`: done.** Apple's DAL drives the panel and the HDMI display: mode, EDID and timings, flips and
+colours (Night Shift), vblank, cursor, brightness, scaled resolutions. `installer/features.sh on dal` turns it on.
+
+- What runs at boot: `dalFbEarly()` inside fb 0's `enableController` calls `daldry::run()` (power-up and detection in a
+  window that records the writes, then the mode set and flip with pipe 0's register classes let through), then
+  `dalAppleFbSetup()` builds fb 0's boot-display state as Apple's EFI would have.
+- Still the kext's: the time before Apple's parts run, a mode's first flips, the scaler's registers, surface tiling, HDMI's
+  link and pipe 1, the time around sleep. `gopfb` stays for these and cannot be removed.
+- `0182` removed every probe and one-shot test: NVRAM `rmb-dal=<letter>` and `rmb-dal-live` no longer exist. The text
+  below and the CHANGELOG still name them, because they are how each step was measured.
+- Not tested: sleep and wake, a whole day of use, other panels.
+
+The rest of this file is the log of how it got there, oldest first.
+
+# Handoff of 2026-12-18
 
 This file is the starting point for running Apple's own display driver (the Navi 23 DAL inside
 `AMDRadeonX6000Framebuffer`) on the 610M (DCN 3.1.6) for real. Read it first, then `CHANGELOG.md`, sections "DAL dry
@@ -236,7 +252,7 @@ registers that are valid on 3.1.6 are listed in `generated/phyvalid-316.txt`.
 
 - Build tree `~/fzdrv/src/mendocino/src/RembrandtGfx`, `make LD=ld FWSRC=$HOME/fzdrv/src/fw-host` (`fw-host` holds
   Linux's DMCUB `0x06001800`).
-- Label line in `kern_start.cpp`: set it to `0093` before committing a patch, then to the patch number to build.
+- Label line in `kern_start.cpp`: the number of the patch. (Up to `0181` the committed source said `0093`.)
 - Patches go to `docs/porte-610m/patches/` (`git format-patch -1 --start-number N`, From hatsn71).
 - Undefined-symbol check: `nm -u RembrandtGfx | LC_ALL=C sort | LC_ALL=C comm -13 <(LC_ALL=C sort docs/porte-610m/setup/kext-undefined.txt) -`.
 - Stage the kext in `~/Radeon610M-kexts/NNNN/`, install with `~/kext-install/deploy-kext.sh`, and check the label in
