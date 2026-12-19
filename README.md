@@ -22,11 +22,32 @@
 
 On **November 26, 2026**, full **Metal 3D rendering** and **GPU-composited WindowServer display** ran bare-metal for the first time on the **AMD Radeon 610M (`1002:1506`)** inside a **Lenovo IdeaPad 1 82X5 (Ryzen 5 7520U)** running **macOS Sequoia 15.8.1**.
 
-The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and GPU composition, on a **Lenovo V14 G4 AMN (Ryzen 5 7520U)**. On **December 16, 2026**, the 610M's video engine (**VCN 3.1.1**) decoded **H.264 and HEVC** and encoded **H.264** for VideoToolbox for the first time: every decoded frame of the test clips came out identical to the source, with no VM fault and no GPU restart.
+The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and GPU composition, on a **Lenovo V14 G4 AMN (Ryzen 5 7520U)**. On **December 16, 2026**, the 610M's video engine (**VCN 3.1.1**) decoded **H.264 and HEVC** and encoded **H.264** for VideoToolbox for the first time: every decoded frame of the test clips came out identical to the source, with no VM fault and no GPU restart. On **December 19, 2026**, **Apple's own display core** (the Navi 23 DAL) took over the panel and the HDMI port on that laptop, which brought Night Shift, scaled resolutions and a second display.
 
 Out of the box, macOS ships zero support for AMD Mendocino (`GC 10.3.7`): `ioreg -c IOAccelerator` comes up empty, no Apple kext matches `0x1506`, and existing community AMD APU efforts — such as NootedRed (Vega) and Radeonized for the 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — do not support the 610M.
 
-This project applies a **71-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
+This project applies a **181-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
+
+### What Works
+
+On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0181`:
+
+| Area | State |
+|---|---|
+| Metal 3D, OpenGL, GPU compute, GPU-composited desktop | ✅ |
+| Dynamic GPU clock up to `1900 MHz` | ✅ |
+| Hardware video: H.264 and HEVC decode, H.264 encode | ✅ |
+| Internal panel `1920×1080 @ 60 Hz`, driven by Apple's display core | ✅ `features.sh on dal` |
+| Night Shift and colour profiles | ✅ `dal` |
+| Scaled resolutions in System Settings: `1600×900`, `1344×756`, `1280×720` | ✅ `dal`; `1600×900` needs the [display override](installer/display-override/install-override.sh) |
+| Brightness slider and keys | ✅ |
+| Hardware cursor, on both displays | ✅ `hwcursor`, `dal` |
+| HDMI as a second display, plug in and unplug at any time | ✅ `hdmiout`; `1920×1080 @ 60 Hz` tested |
+| CPU idle C2 and CPPC/EPP | ✅ [`power-mendocino.sh`](installer/power-mendocino.sh) |
+| HDMI monitors of another width than the panel, or over 165 MHz pixel clock; HDMI audio | ❌ |
+| VP9 and AV1 hardware decode | ❌ decoded in software |
+| GPU power-off at idle (`GFXOFF`) | ❌ froze the boot |
+| Sleep and wake with Apple's display core | not tested |
 
 ### Measured Highlights
 
@@ -37,6 +58,7 @@ This project applies a **71-patch series** on top of **RembrandtGfx** (a [Lilu](
 | **Compositor Efficiency** | `WindowServer` CPU dropped from **~49%** (software rendering) to **~3%** (Metal hardware composition), **`0`** GPU errors, **`0`** kernel panics |
 | **Interrupt Latency** | **`~1.8 ms`** Metal command round-trip (`IH` ring / `MSI`) |
 | **Hardware Video** | Decode **H.264 & HEVC** and encode **H.264** on VCN 3.1.1 through VideoToolbox: `120 / 120` decoded frames of 1280×720 test clips identical to the source picture, `120 / 120` frames encoded, **`0`** MM hub VM faults, **`0`** GPU restarts (Tahoe 26.7.3) |
+| **Display Core** | 60 minutes on the panel: `97243` flips and `878` brightness levels through Apple's DAL, `0` errors, `0` handed back to the kext; a resolution switch is on Apple's path after about `20–30 ms` |
 | **Display Timing** | Refresh measured from the panel's scan position: **`60.01 Hz`** (was reported as 62 Hz), vblank tick locked to the real vblank |
 
 ---
@@ -60,6 +82,19 @@ Patch `0049` lets the kext load on **macOS Tahoe 26**. Apple still ships the Nav
 ```bash
 python3 -I installer/check-binaries.py   # read-only, ~30 s, does not need the 610M
 ```
+
+### Apple's display core, HDMI and hardware cursor
+
+These are **off in a normal install** and were tested on one laptop (V14 G4 AMN). [`installer/features.sh`](installer/features.sh) writes the boot-args, keeps a backup of `config.plist` and installs a newer staged kext when a feature needs one:
+
+```bash
+bash installer/features.sh status
+bash installer/features.sh on hwcursor hdmiout dal    # then restart
+bash installer/features.sh off dal                    # back to the display the firmware set up
+sudo bash installer/display-override/install-override.sh   # only for 1600x900 on the V14 G4 AMN's panel
+```
+
+Without `dal` the panel keeps the mode the firmware set up, with no Night Shift and one resolution.
 
 ### Hardware video decode and encode
 
@@ -100,14 +135,14 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **Firmware** | **PSP & SMU 13.0.8** |
 | **Video Memory** | `2048 MB` UMA reserved from system RAM |
 | **CPU Power** | MendocinoPowerManagement, idle C2 (`-rmbpmidle-c2`) |
-| **Storage & Network** | Micron `MTFDKCD512QGN` 512 GB NVMe; MediaTek MT7922 Wi-Fi / Bluetooth; Realtek RTL8111 Ethernet |
-| **Other Kexts** | Lilu, VirtualSMC, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox, AirportMtkWlan |
+| **Storage & Network** | Micron `MTFDKCD512QGN` 512 GB NVMe; MediaTek MT7921 (`14c3:7961`) Wi-Fi / Bluetooth; Realtek RTL8111 Ethernet |
+| **Other Kexts** | Lilu, VirtualSMC, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox, AirportMtkWlan / AirportMtkBt `2.4.7` |
 
 ---
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). There are **71 patch files** (`0001`–`0072`, no `0052`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** There are **181 patch files** (`0001`–`0182`, no `0052`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; `0182` logs its own number. See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -120,11 +155,20 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **SMU Dynamic Clock Boost** (`GFXCLK` scaling up to **1900 MHz** under load) | ✅ | `0036` |
 | **GPU-Composited Internal Display** (`AGDC`, `OTG0` timings, `HUBP0` linear page-flip; `WindowServer` ~3% CPU) | ✅ | **`0037–0041`** |
 | Live GPU clocks in `PerformanceStatistics` (`Core Clock(MHz)`, `Memory Clock(MHz)` for `ioreg`, Stats, iStat Menus) | ✅ | `0054` |
-| GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware, off by default) | ❌ | `0053` |
+| GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware; code removed in `0182`) | ❌ | `0053` |
 | CPU-uploaded textures (striped Finder icons, broken text in Chrome/Electron) fixed: `pipeBankXor 0` in stage 3 | ✅ | patch `0057` |
 | Refresh rate from the panel's scan position (`60.01 Hz`) and vblank locked to it | ✅ | patch `0058` |
 | **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; on by default since `0072`) | ✅ | **`0055`, `0056`, `0060`–`0069`, `0072`** |
 | **Hardware Video Encode** (H.264 on VCN 3.1.1; on by default, hang guard for encode) | ✅ | **`0070`**, **`0072`** |
+| Hardware mouse cursor (`HUBP0` / `DPP0` cursor block) | ✅ | `0071`, `0094` |
+| **HDMI as a second display** (Linux's DMCUB firmware, pipe 1, hotplug, own cursor) | ✅ | **`0073`–`0093`, `0102`–`0126`** |
+| **Apple's display core (DAL) on the internal panel** (seamless take-over of the firmware's mode) | ✅ | **`0095`–`0101`, `0127`–`0144`** |
+| Scaled resolutions in System Settings, also while HDMI is connected | ✅ | `0145`–`0149`, `0169`–`0172`, `0180` |
+| Vblank, flips and colours (Night Shift) through Apple's interrupt and presenter | ✅ | `0150`–`0157`, `0168` |
+| Cursor, aperture and AGDC answers from Apple's framebuffer | ✅ | `0158`–`0167` |
+| HDMI flips and cursor through Apple's display core | ✅ | `0173`–`0177` |
+| Panel brightness through Apple's display core | ✅ | `0178` |
+| No stand-in from the kext where Apple has the job; probes removed | ✅ | `0179`–`0182` |
 
 ---
 
@@ -142,7 +186,7 @@ Patch **`0035`** rewrites **18 bytes** of `amdMtl_GFX10_InitStaticHwRegs` in the
 
 *(Technical note: `0x7e` disables oversubscription and reduces cache lines; the earlier `0031` test with 256 lines and oversubscription still enabled via `0x1ff` continued to hang, pointing directly to oversubscription.)*
 
-### 2. GPU-Composited Display Without Apple DAL (`0037` → `0041`)
+### 2. GPU-Composited Display Without Apple DAL (`0037` → `0041`, the default)
 
 Getting `WindowServer` off ~49% CPU software compositing required wiring the Apple Graphics Device Control (`AGDC`) and physical display scanout path directly to Mendocino's `DCN 3.1.6` hardware:
 
@@ -170,6 +214,18 @@ Apple's Navi 23 stack has a VCN 3 driver, but on the 610M it never produced a pi
 
 ---
 
+### 4. Apple's Display Core on DCN 3.1.6 (`0095` → `0182`)
+
+The DAL in `AMDRadeonX6000Framebuffer` is written for Navi 23's DCN 3.0.2. On the 610M it would tear down the firmware's picture, restart the display microcontroller and power-gate pipes. It runs here in three layers:
+
+1. **A window that records.** `AmdDalHelper::powerUp`, link setup and detection run at boot with every register write kept in a shadow instead of reaching the hardware. The DAL reads back its own values and ends up in the state it would have on its own hardware.
+2. **A filter per job.** The mode set, flips, colours, cursor and brightness then go through, limited to the registers that job needs on pipe 0 (pipe 1 for HDMI). Two flags make the DAL keep the firmware's mode instead of cycling the panel.
+3. **Apple's framebuffer answers again.** fb 0's boot-display state is built as Apple's EFI would have left it, so `IOFramebuffer` gets mode, EDID, timings, aperture and AGDC data from Apple's code.
+
+The kext keeps what Apple's code cannot do on this chip: the scaler's register layout, linear surfaces, the HDMI link through the DMCUB, and the moments before Apple's parts run. History and measurements: [`docs/porte-610m/DAL-HANDOFF.md`](docs/porte-610m/DAL-HANDOFF.md), HDMI: [`docs/porte-610m/HDMI.md`](docs/porte-610m/HDMI.md).
+
+---
+
 ## Architecture & Boot Configuration
 
 ```text
@@ -180,11 +236,14 @@ OpenCore (EFI/OC)
  │   └─ ATY,bin_image: native Mendocino VBIOS (102-MENDOCINO-006, 46,592 bytes)
  │                     with PCIR header device-id patched to 73ff
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
- │   └─ hardware video: on by default since 0072 (-rmbnovcn = off)
- └─ Lilu + RembrandtGfx (71 patches over upstream 87a01b5)
+ │   ├─ hardware video: on by default since 0072 (-rmbnovcn = off)
+ │   └─ optional: -rmbhwcursor, -rmbhdmiout and the -rmbdal* set (features.sh on hwcursor hdmiout dal)
+ └─ Lilu + RembrandtGfx (181 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
+     ├─ daldry / preslive (optional): Apple's DAL takes the panel and HDMI over from gopfb
+     ├─ hdmiout (optional): HDMI link, pipe 1 and hotplug through Linux's DMCUB firmware
      ├─ umdpatch: runtime dyld shared-cache fixes for Apple's user-space Metal driver
      └─ vcn: VCN firmware, MMHUB 2.3 setup and hang guard for hardware video decode and encode
 ```
@@ -199,10 +258,10 @@ OpenCore (EFI/OC)
 | Path | Contents |
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 71 patches in the series, applicable via `git am` onto upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 181 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
-| [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, VCN probes, Wi-Fi log) and check a boot |
+| [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core) and check a boot |
 | [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode/encode check), `metal-textest.swift`, `displaylink-rate.swift` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
 | [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
