@@ -145,9 +145,6 @@ FB_FIXED = [
     ("dm_logger_write", 0xC14FB83, bytes([0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,
                                           0x48, 0x81, 0xec])),
 ]
-# Accelerator, probe.cpp (-rmbibdump, measurement only)
-IBDUMP_FN = "__ZN30AMDRadeonX6000_AMDAccelChannel38writePendingCommandInfoDiagnosisReportERPcRjP18AMD_COMMAND_BUFFERP11IOAccelTask"
-IBDUMP = (0x305, bytes([0x45, 0x8d, 0x85, 0x00, 0x01, 0x00, 0x00]))
 # AppleUSBXHCI, kern_start.cpp xhciPrimaryInterrupter() (stage 0 only)
 XHCI = [
     ("setup", bytes([0x48, 0x89, 0x01, 0xc7, 0x41, 0x08, 0x08, 0x00, 0x40, 0x00])),
@@ -164,12 +161,6 @@ UMD = [
      # umdpatch.cpp's xorRep at offset 13 (xor %eax,%eax + nops); on in stage 3 since patch 0057.
      bytes([0x48, 0x63, 0x04, 0x87, 0x48, 0x01, 0xf8, 0x8b, 0x76, 0x04, 0x83, 0xe6, 0x07, 0x31, 0xc0, 0x0f, 0x1f,
             0x40, 0x00, 0x66, 0x90, 0x89, 0x42, 0x04])),
-    ("WALK_FENCE_SIZE render pipeline", bytes([0x48, 0xc7, 0x43, 0x48, 0xb8, 0x01, 0x02, 0x06]), "-rmbwalkfence2", False),
-    ("WALK_FENCE_SIZE blt draw", bytes([0x81, 0xc9, 0xb0, 0x01, 0x02, 0x06]), "-rmbwalkfence2", False),
-    ("GE_PC_ALLOC lines 512 -> 256", bytes([0x8b, 0x47, 0x78, 0x89, 0xc1, 0xc1, 0xe1, 0x09, 0xff, 0xc9, 0xba, 0xff,
-     0x03, 0x00, 0x00]), "-rmbpclines256", False),
-    ("PA_SC_BINNER_CNTL_0 binning off", bytes([0xb9, 0x00, 0xe0, 0xff, 0x19, 0xba, 0x00, 0xe0, 0x7f, 0x18, 0x0f, 0x44,
-     0xd1]), "-rmbnobinning", False),
     ("GE_PC_ALLOC 0x3ff -> 0x7e", bytes([0xb8, 0xff, 0x03, 0x00, 0x00, 0x23, 0x87, 0xac, 0x00, 0x00, 0x00, 0x8d, 0x04,
      0x45, 0x01, 0x00, 0x00, 0x00]), "-rmbpcalloc7e", True,
      # umdpatch.cpp's replacement: with the driver running, the kext patches these pages as they are
@@ -288,15 +279,6 @@ def check_fb(kc):
         else:
             warn("%s is not at the address measured on 15.8.1 (+%s): the kext checks the prologue and does not hook it "
                  "(stage 0 only, DAL diagnostics; update the address in display.cpp)" % (name, hx(addr - FB_TEXT_BASE)))
-
-
-def check_accel(kc):
-    step("Accelerator (AMDRadeonX6000)")
-    vm = kc.symbols(ACCEL).get(IBDUMP_FN)
-    off, want = IBDUMP
-    b = kc.bytes_at(vm + off, len(want)) if vm else None
-    (ok if b == want else warn)("writePendingCommandInfoDiagnosisReport +%s (-rmbibdump only): %s"
-                                % (hx(off), "matches" if b == want else "differs"))
 
 
 def check_xhci(kc):
@@ -431,8 +413,6 @@ def main():
     check_symbols(where, a.source)
     if FB in where:
         check_fb(where[FB])
-    if ACCEL in where:
-        check_accel(where[ACCEL])
     if "com.apple.driver.usb.AppleUSBXHCI" in where:
         check_xhci(where["com.apple.driver.usb.AppleUSBXHCI"])
     if not a.no_umd:
