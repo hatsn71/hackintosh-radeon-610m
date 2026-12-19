@@ -1,0 +1,404 @@
+From 6b6b5c9be2a6a4112fc086d4a823aaf7b91f465d Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:56:57 +0700
+Subject: [PATCH] RembrandtGfx: no spare gopfb for what Apple has (-rmbnogop)
+
+A flip, HDMI flip or brightness level that did not get through Apple's
+display core was written by gopfb. With the switch it stays owed and
+the presenter's thread asks Apple again every 20 ms; no run of errors
+hands a job back. If Apple's part stops for good, the picture stands
+still until a restart.
+
+gopfb keeps the time before Apple's parts run, the changeovers, the
+time around sleep, the scaler's registers and the tiling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 163 +++++++++++++++++++++++++++++------
+ 1 file changed, 136 insertions(+), 27 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c125611..c0856c1 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4677,7 +4677,9 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
+ 		static uint32_t logged;
+ 		if (logged++ < 40)
+ 			LOG("bl: brgt set %lu", value);
+-		setBacklight(static_cast<uint32_t>((uint64_t)gBrgt * 0x10000 / BrgtMax));
++		uint32_t level = static_cast<uint32_t>((uint64_t)gBrgt * 0x10000 / BrgtMax);
++		if (!gBlDal || !gBlDal(level))  // 0181: as 'bklt'
++			setBacklight(level);
+ 		return kIOReturnSuccess;
+ 	}
+ 	return reinterpret_cast<SetAttrFn>(orgSetAttr)(fb, conn, attr, value);
+@@ -5274,6 +5276,31 @@ struct GopStat {
+ };
+ GopStat gGop;
+ bool gGopOff;
++// Patch 0181 (-rmbnogop, with -rmbgopoff): no spare gopfb for what Apple has. A flip, HDMI flip or brightness level that did not get
++// through is not written by gopfb any more, and no run of errors hands a job back: it stays owed, and the presenter's thread gives
++// the newest one to Apple again every 20 ms until it is right. If Apple's part stops for good, the picture stands still until a
++// restart (or rmb-dal=N). gopfb is left for what Apple has not got: before its parts run, at changeovers, around sleep.
++bool gNoGop;
++volatile uint32_t gAgain[3], gAgainOwed;  // fb 0, fb 1, brightness; bits 1, 2, 4
++enum : uint32_t { WhyNone, WhyBefore, WhyChange, WhyEmerg };
++// What becomes of a flip of fb i that Apple did not show. True: nothing for gopfb to do.
++bool gopLeft(uint32_t i, uint32_t why, bool again) {
++	if (why == WhyEmerg && gNoGop) {
++		gAgain[i] = gAgain[i] + 1;
++		__atomic_fetch_or(&gAgainOwed, 1u << i, __ATOMIC_SEQ_CST);
++		return true;
++	}
++	if (again)
++		return false;
++	if (why == WhyBefore)
++		gGop.none[i]++;
++	else if (why == WhyChange)
++		gGop.change[i]++;
++	else if (why == WhyEmerg)
++		gGop.emerg[i]++;
++	__atomic_fetch_and(&gAgainOwed, ~(1u << i), __ATOMIC_SEQ_CST);
++	return false;
++}
+ bool winTry() {  // gWinLock, as IOLockTryLock
+ 	if (daldry::gTryLock(gWinLock))
+ 		return true;
+@@ -5891,6 +5918,8 @@ void vblWait() {
+ }
+ 
+ uint32_t gTicksFwd() { return gTicks; }
++extern bool gNoGop;  // 0181
++extern volatile bool gH1On;
+ void txniTick(uint32_t tick);  // 0157
+ void tickThread(void *, wait_result_t) {
+ 	gVblTimer = checkKernelArgument("-rmbvbltimer");
+@@ -5921,7 +5950,7 @@ void tickThread(void *, wait_result_t) {
+ 			vblTick(gTicks);
+ 		if (gTxniLive)  // 0157
+ 			txniTick(gTicks);
+-		if (gFlipOn && gFlipPtr1 && gFb1Online) {  // 0119
++		if (gFlipOn && gFlipPtr1 && gFb1Online && !(gNoGop && gH1On)) {  // 0119, 0181
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr1);
+ 			if (a && a != gFlipLast1)
+ 				fb1FlipProgram(a);
+@@ -11406,17 +11435,27 @@ uint32_t presCall(TxnCap *c, uint32_t flags, uint64_t &ns) {
+ 	gPS.rr = rr;
+ 	if (!rr)
+ 		gPresBad = 0;
+-	else if (gPS.errs++, ++gPresBad > 30)  // in a row
++	else if (gPS.errs++, ++gPresBad > 30 && !gNoGop)  // in a row
+ 		gPresOn = false;
+-	if (ns > 100000000ULL && ++gPS.slow > 20)  // 0156: in 10 minutes
++	if (ns > 100000000ULL && ++gPS.slow > 20 && !gNoGop)  // 0156: in 10 minutes
+ 		gPresOn = false;
+ 	return rr;
+ }
++uint64_t gAgainTxn[0x44];  // 0181: the presenter's thread asks again with this one
+ // From setAttribute('amtr') of fb 0, on the accelerator's thread, after capNote: true = the flip is on HUBP0. Never waits, never logs.
+-bool presTxn(const uint64_t *t) {
++bool presTxn(const uint64_t *t) {  // 0181: true = nothing for gopfb to do
++	bool presTxn1(const uint64_t *t, uint32_t &why);
++	uint32_t why = WhyNone;
++	if (presTxn1(t, why)) {
++		__atomic_fetch_and(&gAgainOwed, ~1u, __ATOMIC_SEQ_CST);
++		return true;
++	}
++	return why != WhyNone && gopLeft(0, why, t == gAgainTxn);
++}
++bool presTxn1(const uint64_t *t, uint32_t &why) {
+ 	bool flip = (t[0] & 1) && t[2] >= 0xffffff8000000000ULL;  // 0179
+ 	if (!gPresOn) {
+-		gGop.none[0] += flip;
++		why = flip ? WhyBefore : WhyNone;
+ 		return false;
+ 	}
+ 	gPS.calls++;
+@@ -11424,12 +11463,12 @@ bool presTxn(const uint64_t *t) {
+ 	__atomic_fetch_or(&gPresOwed, static_cast<uint32_t>(t[0]) & 0x70, __ATOMIC_SEQ_CST);
+ 	if (gPresHold || gPresPause) {
+ 		gPresHeld++;
+-		gGop.change[0] += flip;
++		why = flip ? WhyChange : WhyNone;
+ 		return false;
+ 	}
+ 	if (!daldry::gPreemptOn() || !daldry::gIntrOn()) {
+ 		gPS.ctx++;
+-		gGop.emerg[0] += flip;
++		why = flip ? WhyEmerg : WhyNone;
+ 		return false;
+ 	}
+ 	uint32_t left = static_cast<uint32_t>(daldry::gStackLeft());
+@@ -11456,12 +11495,13 @@ bool presTxn(const uint64_t *t) {
+ 	if (!(flags & 1) && (t[0] & 1))
+ 		gPS.gop++;
+ 	if (flip && !(flags & 1))
+-		known ? gGop.emerg[0]++ : gGop.change[0]++;
++		why = known ? WhyEmerg : WhyChange;
+ 	if (!flags)
+ 		return false;
+ 	if (!winTry()) {
+ 		gPS.busy++;
+-		gGop.emerg[0] += flags & 1;
++		if (flags & 1)
++			why = WhyEmerg;
+ 		return false;
+ 	}
+ 	bool done = false;
+@@ -11481,7 +11521,7 @@ bool presTxn(const uint64_t *t) {
+ 			gPS.nsFlip += ns;
+ 			if (ns > gPS.nsFlipMax)
+ 				gPS.nsFlipMax = ns;
+-			if (gPresSc && gScCur && ns > 4000000ULL && ++gPresScSlow > 5) {  // 0169: a full update every time: not in macOS' thread
++			if (gPresSc && gScCur && ns > 4000000ULL && ++gPresScSlow > 5 && !gNoGop) {  // 0169: a full update every time: not in macOS' thread
+ 				gPresScTry[gScCur] = 3;
+ 				gPresScIdx = ~0u;
+ 			}
+@@ -11491,10 +11531,10 @@ bool presTxn(const uint64_t *t) {
+ 			if (done)
+ 				gPS.flips++, OSIncrementAtomic(&gFlipOk), gPresScN += gPresSc && gScCur;
+ 			else
+-				gPS.fixed++, gGop.emerg[0]++;
++				gPS.fixed++, why = WhyEmerg;
+ 		}
+ 	} else if (flags & 1) {
+-		gGop.change[0]++;
++		why = WhyChange;
+ 	}
+ 	IOLockUnlock(gWinLock);
+ 	return done;
+@@ -11582,6 +11622,23 @@ bool presForce(TxnCap *c, TxnCap *o) {
+ 	IOLockUnlock(gWinLock);
+ 	return !rr;
+ }
++// Patch 0181: from the presenter's thread, every 20 ms: what is owed goes to Apple again, always the newest one.
++bool blApply(bool probe);
++bool blOwns();
++void gopAgain() {
++	uint32_t o = __atomic_exchange_n(&gAgainOwed, 0, __ATOMIC_SEQ_CST);
++	for (uint32_t i = 0; i < 2; i++) {
++		auto &c = i ? gCap1 : gCap;
++		if (!(o >> i & 1) || !(c.have & 1) || (i && !gH1On))  // fb 1 not Apple's any more: the tick thread looks at its last flip
++			continue;
++		bzero(gAgainTxn, sizeof(gAgainTxn));
++		gAgainTxn[0] = 1, gAgainTxn[1] = 1, gAgainTxn[2] = reinterpret_cast<uint64_t>(c.flip);
++		if (!(i ? hd1Txn(gAgainTxn) : presTxn(gAgainTxn)))  // a changeover: later
++			__atomic_fetch_or(&gAgainOwed, 1u << i, __ATOMIC_SEQ_CST);
++	}
++	if ((o & 4) && blOwns() && !blApply(false))
++		__atomic_fetch_or(&gAgainOwed, 4, __ATOMIC_SEQ_CST);
++}
+ void presStats(const char *when) {
+ 	auto s = gPS;
+ 	LOG("preslive: %s: %u transactions (parts seen %x): %u flips by Apple, %u put right by gopfb, %u left to gopfb (scaled / HDMI / stack), %u window busy, %u wrong context; "
+@@ -11773,6 +11830,12 @@ bool presLive(bool forever) {
+ 					uint32_t cntl = mmioRead(0x3ab3);
+ 					if (cntl != 0xffffffff && (cntl & 0x70f00000))
+ 						underflow++;
++					if (gNoGop) {  // 0181
++						if (gAgainOwed)
++							gopAgain();
++						if (tick % 250 == 0 && gScCur < ScProgMax && gPresScTry[gScCur] >= 3)
++							gPresScTry[gScCur] = 0;  // a mode the DAL did not learn: tried again every 5 s
++					}
+ 					uint32_t owed = gPresOwed & 0x70;
+ 					if (gPresStale) {  // 0156: a scaled mode was computed
+ 						gPresStale = false;
+@@ -12320,6 +12383,8 @@ void curRun(bool forever) {
+ 			break;
+ 		if (gCurQuit)
+ 			break;
++		if (gNoGop)  // 0181
++			errBase = gCS.errs;
+ 		if (gCS.errs - errBase >= 30) {
+ 			why = "30 errors in 10 minutes";
+ 			break;
+@@ -12373,7 +12438,13 @@ void curRun(bool forever) {
+ 					off = 0;
+ 				} else {
+ 					gCurScOff++;
+-					if (++off >= 10) {  // half a second beside it
++					if (++off >= 10 && gNoGop) {  // 0181
++						static uint32_t said3;
++						if (said3++ < 20)
++							LOG("dalcurx: scaled: the cursor is at %u,%u, macOS has it at %d,%d: asked again", at >> 16, at & 0xffff, x, y);
++						*reinterpret_cast<volatile uint8_t *>(cur + 0x156) = 1;
++						off = 0;
++					} else if (off >= 10) {  // half a second beside it
+ 						LOG("dalcurx: scaled: the cursor is at %u,%u, macOS has it at %d,%d: gopfb's cursor in this mode", at >> 16, at & 0xffff, x, y);
+ 						gCurScTry[idx] = 3;
+ 						off = 0;
+@@ -12802,20 +12873,29 @@ uint32_t hd1Ask(uint64_t pres, uint64_t iface, uint64_t *txn, uint64_t &ns) {  /
+ 	return rr;
+ }
+ // From setAttribute('amtr') of fb 1, after cap1Note: true = the flip is on HUBP1. Never waits, never logs.
+-bool hd1Txn(const uint64_t *t) {
++bool hd1Txn(const uint64_t *t) {  // 0181: as presTxn
++	bool hd1Txn1(const uint64_t *t, uint32_t &why);
++	uint32_t why = WhyNone;
++	if (hd1Txn1(t, why)) {
++		__atomic_fetch_and(&gAgainOwed, ~2u, __ATOMIC_SEQ_CST);
++		return true;
++	}
++	return gopLeft(1, why, t == gAgainTxn);
++}
++bool hd1Txn1(const uint64_t *t, uint32_t &why) {
+ 	if (!gH1On) {
+-		gGop.none[1]++;
++		why = WhyBefore;
+ 		return false;
+ 	}
+ 	gH1S.calls++;
+ 	if (gPresHold || gPresPause) {
+ 		gH1S.held++;
+-		gGop.change[1]++;
++		why = WhyChange;
+ 		return false;
+ 	}
+ 	if (!daldry::gPreemptOn() || !daldry::gIntrOn()) {
+ 		gH1S.ctx++;
+-		gGop.emerg[1]++;
++		why = WhyEmerg;
+ 		return false;
+ 	}
+ 	constexpr uint64_t Vram = 0x80000000ULL;
+@@ -12826,12 +12906,12 @@ bool hd1Txn(const uint64_t *t) {
+ 		gH1S.stackMin = left;
+ 	if (!(f[1] >> 8 & 0xff) || f[0x14 / 4] != gFb1W || !base || a < base || a + need > base + Vram || (a & 0xff) || left < gH1Need) {
+ 		gH1S.other++;
+-		gGop.emerg[1]++;
++		why = WhyEmerg;
+ 		return false;
+ 	}
+ 	if (!winTry()) {
+ 		gH1S.busy++;
+-		gPresSc && gScOn && gPresScIdx != gScCur ? gGop.change[1]++ : gGop.emerg[1]++;  // 0180: the DAL is learning fb 0's new mode
++		why = !gNoGop && gPresSc && gScOn && gPresScIdx != gScCur ? WhyChange : WhyEmerg;  // 0180: the DAL is learning fb 0's new mode
+ 		return false;
+ 	}
+ 	bool done = false;
+@@ -12868,11 +12948,11 @@ bool hd1Txn(const uint64_t *t) {
+ 		if (done)
+ 			gH1S.flips++, gH1Row = 0, OSIncrementAtomic(&gFlip1Ok);
+ 		else
+-			gH1S.fixed++, gH1Row = gH1Row + 1, gGop.emerg[1]++;
+-		if (gH1Row >= 30 || gH1SlowRow >= 120)
++			gH1S.fixed++, gH1Row = gH1Row + 1, why = WhyEmerg;
++		if (!gNoGop && (gH1Row >= 30 || gH1SlowRow >= 120))
+ 			gH1On = false, gH1Fail = true;
+ 	} else {
+-		gGop.change[1]++;
++		why = WhyChange;
+ 	}
+ 	OSSynchronizeIO();
+ 	gH1In = false;
+@@ -13346,6 +13426,10 @@ struct Cur1Watch {
+ 		}
+ 		if (gPresHold || !gFb1Online)
+ 			return;
++		if (gCur1Row >= 30 && gNoGop) {  // 0181
++			gCur1Row = 0;
++			gCur1Stale = true;
++		}
+ 		if (gCur1Row >= 30) {
+ 			fails = 2;
+ 			fail("30 errors in a row");
+@@ -13376,6 +13460,10 @@ struct Cur1Watch {
+ 		gC1.off++;
+ 		if (++off == 2)
+ 			gCur1Stale = true;  // once more, image and all
++		if (off >= 5 && gNoGop) {  // 0181: image and all once more at the next 2
++			off = 0;
++			return;
++		}
+ 		if (off >= 5) {
+ 			LOG("hdmicur: HUBP1 has CONTROL %x POSITION %x, macOS wants %d,%d %s", ctl, pos, static_cast<SInt32>(w >> 32), static_cast<SInt32>(static_cast<uint32_t>(w)) >> 1, on ? "on" : "off");
+ 			fail("the cursor is not where macOS has it");
+@@ -13560,6 +13648,7 @@ void blOff(const char *why) {
+ 	LOG("dalbl: gopfb has the brightness for this boot (%s)", why);
+ }
+ bool blCalm() { return gPresOn && !gPresHold && !gPresPause; }
++bool blOwns() { return gBlS.ready; }  // 0181
+ // probe: the dry run first. The newest level wins, whoever gets here.
+ bool blApply(bool probe) {
+ 	if (!blCalm()) {
+@@ -13637,8 +13726,8 @@ bool blSet(uint32_t level) {  // macOS' level, from bkltSet
+ 	uint32_t later = gBlS.later;
+ 	if (had && blApply(false))
+ 		return true;
+-	if (had)  // 0179
+-		gBlS.later != later ? gGop.change[2]++ : gGop.emerg[2]++;
++	if (had && gopLeft(2, gBlS.later != later ? WhyChange : WhyEmerg, false))  // 0179, 0181
++		return true;
+ 	gBlS.last = 0;  // gopfb writes it now
+ 	gBlS.gop++;
+ 	return false;
+@@ -13664,7 +13753,7 @@ struct BlWatch {
+ 			}
+ 			return true;
+ 		}
+-		if (gBlS.row >= 3) {
++		if (gBlS.row >= 3 && !gNoGop) {
+ 			blOff("3 errors in a row");
+ 			return false;
+ 		}
+@@ -13682,6 +13771,12 @@ struct BlWatch {
+ 		off = 0;
+ 		gBlS.lost++;
+ 		gBlS.last = 0;
++		if (gNoGop) {  // 0181
++			gopLeft(2, WhyEmerg, true);
++			if (gBlS.lost <= 20)
++				LOG("dalbl: BL_PWM_CNTL was %x, the DAL wrote %x: asked again", now, last);
++			return true;
++		}
+ 		setBacklight(gBlS.level);
+ 		LOG("dalbl: BL_PWM_CNTL was %x, the DAL wrote %x: written by gopfb", now, last);
+ 		if (gBlS.lost >= 3) {
+@@ -13715,7 +13810,7 @@ void blBoot() {
+ // Apple had the job, and a summary after 1 and 10 minutes, then every 30. Started with -rmbdalpres, with or without -rmbgopoff.
+ void gopWatch(void *, wait_result_t) {
+ 	auto jobs = [] { return (gPresOn ? 1u : 0u) | (gH1On ? 2u : 0u) | (gCurApple ? 4u : 0u) | (gCur1Apple ? 8u : 0u) | (gBlS.ready ? 16u : 0u); };
+-	uint32_t was = 0, seen = 0, lines = 0, next = 60, uf0 = 0, uf1 = 0;
++	uint32_t was = 0, seen = 0, lines = 0, next = 60, uf0 = 0, uf1 = 0, seenA = 0, owedFor = 0;
+ 	for (uint32_t sec = 1;; sec++) {
+ 		IOSleep(1000);
+ 		uint32_t j = jobs(), em = gGop.emerg[0] + gGop.emerg[1] + gGop.emerg[2];
+@@ -13735,6 +13830,15 @@ void gopWatch(void *, wait_result_t) {
+ 			LOG("gopoff: %u s: gopfb stepped in although Apple had the job: flips %u, HDMI flips %u, brightness %u (so far)", sec, gGop.emerg[0], gGop.emerg[1], gGop.emerg[2]);
+ 		}
+ 		seen = em;
++		uint32_t ag = gAgain[0] + gAgain[1] + gAgain[2];  // 0181
++		if (ag != seenA && lines < 400) {
++			lines++;
++			LOG("gopoff: %u s: not through at the first try, asked Apple again: flips %u, HDMI flips %u, brightness %u (so far), owed %x", sec, gAgain[0], gAgain[1], gAgain[2], gAgainOwed);
++		}
++		seenA = ag;
++		owedFor = gAgainOwed ? owedFor + 1 : 0;
++		if (owedFor == 3 || (owedFor && owedFor % 60 == 0))
++			LOG("gopoff: %u s: APPLE'S PART STANDS STILL: %x owed for %u s; last answers: flip %x, HDMI %x, errors %u / %u / %u", sec, gAgainOwed, owedFor, gPS.rr, gH1S.rr, gPS.errs, gH1S.errs, gBlS.errs);
+ 		if (sec < next)
+ 			continue;
+ 		next = next == 60 ? 600 : next == 600 ? 1800 : next + 1800;
+@@ -13742,6 +13846,8 @@ void gopWatch(void *, wait_result_t) {
+ 		    "waited for the window %u times, %llu us at most, gave up %u; errors: flips %u, HDMI %u, cursor %u, HDMI cursor %u, brightness %u; underflow or timeout looks %u / %u; jobs %x",
+ 		    sec / 60, gGopOff ? "-rmbgopoff" : "switch off", gPS.flips, gH1S.flips, gBlS.sets, gGop.emerg[0], gGop.emerg[1], gGop.emerg[2], gGop.change[0], gGop.change[1], gGop.change[2], gGop.none[0],
+ 		    gGop.none[1], gGop.waits, gGop.waitMax / 1000, gGop.gaveUp, gPS.errs, gH1S.errs, gCS.errs, gC1.errs, gBlS.errs, uf0, uf1, j);
++		if (gNoGop)
++			LOG("gopoff: summary at %u min (-rmbnogop): asked Apple again: flips %u, HDMI flips %u, brightness %u; owed now %x", sec / 60, gAgain[0], gAgain[1], gAgain[2], gAgainOwed);
+ 	}
+ }
+ void gopBoot() {
+@@ -13750,6 +13856,9 @@ void gopBoot() {
+ 		return;
+ 	done = true;
+ 	gGopOff = checkKernelArgument("-rmbgopoff") && daldry::gTryLock;
++	gNoGop = gGopOff && checkKernelArgument("-rmbnogop");  // 0181
++	if (gNoGop)
++		LOG("gopoff: -rmbnogop: no spare gopfb for what Apple has: what fails is asked of Apple again");
+ 	LOG("gopoff: %s", gGopOff ? "-rmbgopoff: Apple's parts wait for the window, gopfb only before them, at changeovers and in emergencies" : "switch off: counting only");
+ 	thread_t t;
+ 	if (kernel_thread_start(gopWatch, nullptr, &t) == KERN_SUCCESS)
+-- 
+2.50.1 (Apple Git-155)
+

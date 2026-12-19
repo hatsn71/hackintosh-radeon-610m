@@ -1,0 +1,148 @@
+From e0195b766630421ed029b874d8540ec3920576fd Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:35:02 +0700
+Subject: [PATCH] RembrandtGfx: no 2 s wait after a mode switch (-rmbscfast)
+
+Apple's flips and cursor waited until the 2 s of looking for underflows
+after a mode switch were over. The looks go on, but the DAL now learns
+the mode 20 ms after its first flip, and the cursor follows. If the
+first try fails, that switch goes at the old pace.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp | 48 +++++++++++++++++++++++++++---------
+ 1 file changed, 37 insertions(+), 11 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 4e4f60d..c125611 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5550,6 +5550,16 @@ volatile bool gScRepaired;
+ ScaleProg gScProg[ScProgMax];
+ volatile uint32_t gScProgN, gScCur, gScTgt, gScPitch, gScSkipped, gScSwitches, gScWatch;
+ volatile bool gScForce;
++// Patch 0180 (-rmbscfast): after a mode switch Apple's presenter and cursor waited until scaleTick's 2 s of looking were over, and then
++// 0.2 and 0.3 s more. In every log so far (0169-0178) those looks found nothing. With the switch they go on, but nobody waits for them:
++// the DAL learns the mode 20 ms after its first flip, and the cursor follows. One failed try, and that switch goes at the old pace.
++bool gScFast;
++volatile uint64_t gScAt;  // the last switch
++uint32_t scSince() {  // ms
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - gScAt, &ns);
++	return static_cast<uint32_t>(ns / 1000000ULL);
++}
+ uint32_t gScLogged, gScUf, gScUfLast;
+ // Patch 0170 (-rmbdalschdmi, with -rmbdalscale and -rmbhdmiout): the panel scaled while HDMI is a display of its own (X).
+ // The refusal of 0148 reached macOS too late: it had already put the HDMI display next to a panel of the smaller width,
+@@ -5652,6 +5662,7 @@ bool scaleFlip(uint64_t a) {
+ 		if (sw) {
+ 			gScCur = idx;
+ 			gScForce = false;
++			gScAt = mach_absolute_time();
+ 			gScSwitches++;
+ 			gScWatch = 120;
+ 		}
+@@ -11713,6 +11724,9 @@ bool presLive(bool forever) {
+ 		gPresBad = gPresForced = gPresLost = gPresHeld = 0;
+ 		gPresStale = gPresQuit = false;
+ 		gPresSc = gScOn && forever && checkKernelArgument("-rmbdalscflip");  // 0169
++		gScFast = gPresSc && checkKernelArgument("-rmbscfast");  // 0180
++		if (gScFast)
++			LOG("scfast: -rmbscfast: Apple's flips and cursor do not wait 2 s after a mode switch");
+ 		gPresScIdx = gScOn && (gScCur || gScTgt) ? ~0u : 0;
+ 		gPresScSlow = gPresScN = 0;
+ 		bzero(gPresScTry, sizeof(gPresScTry));
+@@ -11739,7 +11753,7 @@ bool presLive(bool forever) {
+ 				gPresOwed = 0x70;  // once more with the first flip: nothing sent meanwhile is missed
+ 				gPresOn = true;
+ 				dalDisown();
+-				uint32_t owedFor = 0, underflow = 0, said = 0, seen = ~0u, still = 0, lost = 0, snap[5] {}, tick = 0, scWait = 0;
++				uint32_t owedFor = 0, underflow = 0, said = 0, seen = ~0u, still = 0, lost = 0, snap[5] {}, tick = 0, scWait = 0, scSlow = ~0u;
+ 				bool known = false;
+ 				uint64_t start = mach_absolute_time(), run = 0, next = 10;
+ 				while (gPresOn && !gPresQuit && (forever || run < Seconds * 1000000000ULL)) {
+@@ -11772,12 +11786,17 @@ bool presLive(bool forever) {
+ 						continue;
+ 					}
+ 					if (gPresSc) {  // 0169
+-						uint32_t idx = gScCur;
+-						if (idx != gScTgt || gScForce || gScWatch || gHdmiMirror || gPresScIdx == idx || idx >= ScProgMax || gPresScTry[idx] >= 3) {
++						uint32_t idx = gScCur, sw = gScSwitches;
++						bool fast = gScFast && gScWatch && scSlow != sw;  // 0180
++						if (idx != gScTgt || gScForce || (gScWatch && !fast) || gHdmiMirror || gPresScIdx == idx || idx >= ScProgMax || gPresScTry[idx] >= 3) {
+ 							scWait = 0;
+-						} else if (++scWait >= 10) {
++						} else if (++scWait >= (fast ? 1 : 10)) {
+ 							scWait = 0;
+-							if (scLearnRun(c, idx)) {
++							uint32_t tries = gPresScTry[idx];
++							if (!scLearnRun(c, idx)) {
++								if (fast && gPresScTry[idx] != tries)  // not counted: again when things are quiet
++									gPresScTry[idx] = tries, scSlow = sw;
++							} else {
+ 								gPresScSlow = 0;
+ 								if (!presForce(c, c2))  // a full update changes what the DAL thinks of the colours
+ 									gPresStale = true;
+@@ -11785,6 +11804,9 @@ bool presLive(bool forever) {
+ 								gPresScIdx = idx;
+ 								if (!idx)
+ 									gCurStale = true;
++								static uint32_t said2;
++								if (gScSwitches && said2++ < 100)
++									LOG("scfast: %ux%u: flips by Apple %u ms after the switch; by gopfb at changeovers so far %u", gScProg[idx].w, gScProg[idx].h, scSince(), gGop.change[0]);
+ 							}
+ 							known = false, still = 0;
+ 							continue;
+@@ -12288,9 +12310,10 @@ void curRun(bool forever) {
+ 	    mmioRead(D + 0x67f), mmioRead(D + 0xcf1), u(cur, 0x14c), u(cur, 0x150), u(cur, 0x158), q(cur, 0x160));
+ 	const char *why = ok ? (forever ? "rmb-dal=N" : "60 s") : "the first image failed";
+ 	uint64_t t0 = mach_absolute_time(), ns = 0, nextStat = 10;
+-	uint32_t errBase = gCS.errs, hold = 0, off = 0;
++	uint32_t errBase = gCS.errs, hold = 0, off = 0, curSlow = ~0u;
+ 	while (ok) {
+-		IOSleep(gCurApple ? 50 : 100);
++		bool fast = gScFast && gScWatch && curSlow != gScSwitches;  // 0180
++		IOSleep(fast ? 20 : gCurApple ? 50 : 100);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		uint32_t sec = static_cast<uint32_t>(ns / 1000000000ULL);
+ 		if (!forever && sec >= 60)
+@@ -12306,7 +12329,7 @@ void curRun(bool forever) {
+ 			why = "a scaled mode or the HDMI mirror";
+ 			break;
+ 		}
+-		if (gCurApple && !want) {
++		if (gCurApple && (!want || (gScFast && gCurScIdx != (gScOn ? gScCur : 0)))) {  // 0180: or the mode changed between two looks
+ 			curOff(fb);
+ 			if (gCurStops <= 20)
+ 				LOG("dalcurx: %s: gopfb has the cursor (%s)", tag, gPresPause ? "sleep / off" : "a scaled mode or the HDMI mirror");
+@@ -12314,13 +12337,16 @@ void curRun(bool forever) {
+ 			continue;
+ 		}
+ 		if (!gCurApple) {
+-			if (want && gCurImage && ++hold >= 3) {  // 0.3 s unscaled again
++			if (want && gCurImage && ++hold >= (fast ? 1 : 3)) {  // 0.3 s unscaled again
+ 				bool on = curOn();
+ 				if (gCurStarts <= 20 || !on)
+ 					LOG("dalcurx: %s: Apple has the cursor again%s: %s", tag, gCurScIdx ? " (scaled)" : "", on ? "ok" : "FAILED, gopfb keeps it");
+ 				off = 0;
+ 				if (!on)
+-					gCS.errs++, hold = 0;
++					gCS.errs++, hold = 0, curSlow = gScSwitches;
++				static uint32_t said2;
++				if (on && gScWatch && said2++ < 100)
++					LOG("scfast: cursor by Apple %u ms after the switch", scSince());
+ 			}
+ 			continue;
+ 		}
+@@ -12805,7 +12831,7 @@ bool hd1Txn(const uint64_t *t) {
+ 	}
+ 	if (!winTry()) {
+ 		gH1S.busy++;
+-		gGop.emerg[1]++;
++		gPresSc && gScOn && gPresScIdx != gScCur ? gGop.change[1]++ : gGop.emerg[1]++;  // 0180: the DAL is learning fb 0's new mode
+ 		return false;
+ 	}
+ 	bool done = false;
+-- 
+2.50.1 (Apple Git-155)
+
