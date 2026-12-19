@@ -12,7 +12,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - The DAL run at boot has one form only, the one of `-rmbdalfb -rmbdallive -rmbdaldry`; the run 30 s after boot without `-rmbdalfb` is gone. Apple's presenter and cursor start for good or not at all, the 60 s tests are gone.
   - The committed source carries its real label from now on (it said `0093` from `0094` to `0181`, so kexts built from the repository or by CI reported `0093`).
 - `installer/features.sh`: `on dal` / `off dal` switch every part of Apple's display core; `vcndiag`, `hibernate` and `hdmidiag` are gone. `installer/check-binaries.py` no longer checks the patterns of removed arguments.
-- Checked: builds, no new undefined symbol, the simulations in `~/Radeon610M-kexts/tools/step4` pass on it. Staged in `~/Radeon610M-kexts/0182` and `~/kext-install` (sha256 `d69ab4b0060b1c523873041c807cba13308f149178b4ba61cb1ac7e7a768a462`). Not run yet.
+- Checked: builds, no new undefined symbol, the simulations in `~/Radeon610M-kexts/tools/step4` pass on it. Staged in `~/Radeon610M-kexts/0182` and `~/kext-install` (sha256 `d69ab4b0060b1c523873041c807cba13308f149178b4ba61cb1ac7e7a768a462`).
+- **Run 2026-12-19:** 7 switches between 1920x1080, 1600x900 and 1344x756, none with an underflow in 116 looks each; HDMI plugged in, unplugged and plugged in again, also with the panel at 1600x900: all 378 and 196 flips by Apple, 0 errors, 0 put right by gopfb; cursor on both displays, colours and brightness by Apple. 7 minutes, no GPU fault or restart.
 
 ### DAL dry run, step 6: seamless boot, the DAL told to keep the GOP's display (2026-12-18)
 

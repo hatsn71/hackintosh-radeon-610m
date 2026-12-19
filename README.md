@@ -30,7 +30,7 @@ This project applies a **181-patch series** on top of **RembrandtGfx** (a [Lilu]
 
 ### What Works
 
-On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0181`:
+On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 
 | Area | State |
 |---|---|
