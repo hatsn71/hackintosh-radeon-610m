@@ -10,24 +10,14 @@
 # Features (boot-arg, kext patch that has it):
 #   hwcursor   -rmbhwcursor   0071  hardware mouse cursor on the HUBP0/DPP0 cursor block (no recomposite per move;
 #                                   0094 fixes a slanted cursor while it grows)
-#   vcndiag    -rmbvcndiag    0071  VCN decode probes and register dumps (0061-0068), for debugging only
 #   wifilog    -rmbwifilog    0071  keep Wi-Fi chatter in /private/var/log/rmb-msgbuf.log (left out by default)
-#   hibernate  -rmbhibernate  -     inert on this kext (patch 0052 was never in the series); 'off hibernate' tidies it
 #   gopflip    -rmbgopflip    0038  GPU-composited display flips (on in a normal install)
 #   cppc       -rmbcppc-epp   -     MendocinoPowerManagement's CPPC/EPP user client (power-mendocino.sh cppc-on)
-#   hdmidiag   -rmbhdmidiag   0074  HDMI research: HPD/DIG/PHY log (0073) + the monitor's EDID over DDC2 (0074)
-#   hdmiout    -rmbhdmiout    0093  HDMI bring-up on request: sudo nvram rmb-hdmi=c|p|g|v|L|f|s|m|x|r|w|h|d|0 (census, DMUB ping,
-#                                   GOP ring + DIG0/DIG1 dump, DMCUB firmware, load Linux DMCUB, HDMI / DVI test pattern
-#                                   on pipe 1, off);
-#                                   includes hdmidiag's log
-#   daldry     -rmbdaldry     0095  Apple's Navi DAL powered up in a dry window on request: sudo nvram rmb-dal=p
-#                                   (0096: rmb-dal=m adds links, detection, boot display; 0097: m reads the
-#                                   panel's DPCD/EDID over AUX0, writes never sent; 0098: rmb-dal=s adds
-#                                   AmdDalHelper::setDisplayMode on the EDID timing; 0101: rmb-dal=f adds the
-#                                   plane and the flip path); reboot after it
-#   dallive    -rmbdallive    0133  with daldry: Apple's DAL takes the panel over by itself ~30 s into every boot
-#                                   (seamless power-up and detection dry, mode set and flip live for the classes
-#                                   in NVRAM rmb-dal-live, default 3f; undo: sudo nvram rmb-dal=u)
+#   hdmiout    -rmbhdmiout    0125  HDMI as a second display: plug in and unplug at any time (NVRAM rmb-hdmi-auto=0 turns the
+#                                   hotplug off); single-link TMDS up to 165 MHz, monitors as wide as the panel
+#   dal        (all of these) 0181  Apple's display core (DAL) drives the panel and HDMI: every feature from daldry to nogop
+#   daldry     -rmbdaldry     0095  the DAL can run in a window that records its register writes; needed by dallive and dalfb
+#   dallive    -rmbdallive    0133  with daldry: the DAL's mode set and flip reach the panel's pipe; needed by dalfb
 #   dalfb      -rmbdalfb      0136  with daldry + dallive: the DAL run happens inside fb 0's enableController (before
 #                                   macOS opens the display) and Apple's own fb 0 boot-display state is kept (gopfb off,
 #                                   step 1; gopfb still answers macOS)
@@ -78,16 +68,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BACKUPS=${RADEON610M_BACKUPS:-$HOME/Radeon610M-backup}
 STAGED=${RADEON610M_KEXTS:-$HOME/Radeon610M-kexts}
 
+# Every part of Apple's display core, as "on dal" / "off dal"
+DAL="daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur dalapt dalagdc dalen dalscflip dalschdmi dalcursc dalhdmi dalhcur dalbl gopoff scfast nogop"
+
 feature_arg() {
   case "$1" in
     hwcursor) echo "-rmbhwcursor 71" ;;
-    vcndiag) echo "-rmbvcndiag 71" ;;
     wifilog) echo "-rmbwifilog 71" ;;
-    hibernate) echo "-rmbhibernate 0" ;;
     gopflip) echo "-rmbgopflip 38" ;;
     cppc) echo "-rmbcppc-epp 0" ;;
-    hdmidiag) echo "-rmbhdmidiag 74" ;;
-    hdmiout) echo "-rmbhdmiout 93" ;;
+    hdmiout) echo "-rmbhdmiout 125" ;;
     daldry) echo "-rmbdaldry 95" ;;
     dallive) echo "-rmbdallive 133" ;;
     dalfb) echo "-rmbdalfb 136" ;;
@@ -122,13 +112,14 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,72p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
+    dal) for d in $DAL; do FEATS+=("$d"); done ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,72p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,62p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
@@ -170,7 +161,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor vcndiag wifilog hibernate gopflip cppc hdmidiag hdmiout daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur dalapt dalagdc dalen dalscflip dalschdmi dalcursc dalhdmi dalhcur dalbl gopoff scfast nogop agdctrace; do
+for f in hwcursor wifilog gopflip cppc hdmiout $DAL agdctrace; do
   read -r a n <<<"$(feature_arg $f)"
   printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
 done
