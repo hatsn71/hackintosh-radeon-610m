@@ -11,14 +11,16 @@
 #                                                   set the idle boot-arg (-rmbpmidle-c1 by default)
 #   bash power-mendocino.sh disable                 back to AMDRyzenCPUPowerManagement + SMCAMDProcessor
 #   bash power-mendocino.sh restore                 put back the config.plist from the newest backup of this script
-#   bash power-mendocino.sh cppc-on [--profile P | --epp N]
+#   bash power-mendocino.sh cppc-on [--profile P | --epp N | --ac N --batt M]
 #                                                   CPPC autonomous mode + an EPP profile at every boot: adds
 #                                                   -rmbcppc-epp (features.sh) and a LaunchDaemon that runs
 #                                                   'mendocino-pmctl --cppc-auto' and '--cppc-profile P', and
 #                                                   re-applies P when the EPP changed (a wake). P: efficiency,
 #                                                   balanced-efficiency (default), balanced, performance;
 #                                                   or --epp N, any EPP 0 (performance) .. 255 (efficiency),
-#                                                   e.g. 224 between balanced-efficiency (192) and efficiency
+#                                                   e.g. 224 between balanced-efficiency (192) and efficiency;
+#                                                   or --ac N --batt M: EPP N on AC power, EPP M on battery
+#                                                   (the runner follows 'pmset -g batt' every 60 s)
 #   bash power-mendocino.sh cppc-off                remove the LaunchDaemon and -rmbcppc-epp (CPPC stays on
 #                                                   until the next boot: ENABLE is write-once)
 #   bash power-mendocino.sh cppc-status             what the CPU reports (mendocino-pmctl --cppc-status)
@@ -35,12 +37,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BACKUPS=${RADEON610M_BACKUPS:-$HOME/Radeon610M-backup}
 IDLE_ARGS=(-rmbpmidle-c1 -rmbpmidle-c2 -rmbpmidle-hlt)
 
-MODE=status; EFIDISK=; CONFIG=; YES=; IDLE=c1; PMKEXT=; PROFILE=balanced-efficiency
+MODE=status; EFIDISK=; CONFIG=; YES=; IDLE=c1; PMKEXT=; PROFILE=balanced-efficiency; EPPAC=; EPPBATT=
 while [ $# -gt 0 ]; do
   case "$1" in
     status|enable|disable|restore|cppc-on|cppc-off|cppc-status) MODE=$1 ;;
     --profile) PROFILE=$2; shift ;;
     --epp) PROFILE=$2; shift ;;
+    --ac) EPPAC=$2; shift ;;
+    --batt) EPPBATT=$2; shift ;;
     --mode) IDLE=$2; shift ;;
     --kext) PMKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
@@ -57,6 +61,11 @@ case "$PROFILE" in
   [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) [ "$PROFILE" -le 255 ] || { echo "--epp must be 0..255"; exit 2; }; PROFILE=$((10#$PROFILE)) ;;
   *) echo "--profile must be efficiency, balanced-efficiency, balanced or performance (or --epp 0..255)"; exit 2 ;;
 esac
+if [ -n "$EPPAC" ] || [ -n "$EPPBATT" ]; then
+  [ -n "$EPPAC" ] && [ -n "$EPPBATT" ] || { echo "--ac and --batt go together"; exit 2; }
+  for v in "$EPPAC" "$EPPBATT"; do case "$v" in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) [ "$v" -le 255 ] || { echo "--ac/--batt must be 0..255"; exit 2; } ;; *) echo "--ac/--batt must be 0..255"; exit 2 ;; esac; done
+  EPPAC=$((10#$EPPAC)); EPPBATT=$((10#$EPPBATT))
+fi
 
 step() { printf '\n== %s\n' "$*"; }
 ok() { printf '   ok  %s\n' "$*"; }
@@ -83,7 +92,11 @@ case "$MODE" in
     exit $R ;;
   cppc-on)
     [ -x "$CTL" ] || stop "$CTL is missing (build third_party/mendocino/MendocinoPowerManagement and install build/mendocino-pmctl there)."
-    step "CPPC + EPP profile '$PROFILE' at every boot"
+    if [ -n "$EPPAC" ]; then
+      step "CPPC + EPP $EPPAC on AC, EPP $EPPBATT on battery, at every boot"
+    else
+      step "CPPC + EPP profile '$PROFILE' at every boot"
+    fi
     bash "$HERE/features.sh" on cppc ${YES:+--yes} || stop "could not add -rmbcppc-epp."
     T=$(mktemp -d /tmp/mendocino-cppc.XXXXXX)
     cat > "$T/runner" <<'SH'
@@ -91,8 +104,11 @@ case "$MODE" in
 # Installed by power-mendocino.sh cppc-on. CPPC autonomous mode (write-once ENABLE, min 16, max 166,
 # desired 0) through MendocinoPowerManagement's checks, then the EPP profile given as $1, re-applied
 # when the EPP the CPU reports is not the profile's any more (firmware restores it on a wake).
-# $1 may also be a number 0..255: that EPP value itself (mendocino-pmctl --cppc-epp).
+# $1 may also be a number 0..255: that EPP value itself (mendocino-pmctl --cppc-epp). With $2 and $3
+# (both): $2 is the EPP on AC power, $3 the EPP on battery ('pmset -g batt'); both follow the power
+# source and the reported EPP (a wake restores the firmware's EPP, the loop puts the profile back).
 P=${1:-balanced-efficiency}
+AC=$2 BATT=$3
 CTL=/usr/local/bin/mendocino-pmctl
 case "$P" in
   performance) W=0; A="--cppc-profile $P" ;; balanced) W=128; A="--cppc-profile $P" ;;
@@ -100,25 +116,47 @@ case "$P" in
   *[!0-9]*|'') P=balanced-efficiency; W=192; A="--cppc-profile $P" ;;
   *) W=$P; P="EPP $P"; A="--cppc-epp $W" ;;
 esac
+SRC() { pmset -g batt 2>/dev/null | sed -n "s/.*drawing from '\\(.*\\)'.*/\\1/p"; }
+EPP() { "$CTL" --cppc-status 2>/dev/null | awk 'NR > 2 && NF > 11 {print $12}' | sort -u | tr '\n' ' '; }
+if [ -n "$AC" ] && [ -n "$BATT" ]; then
+  W=$AC; A="--cppc-epp $W"; S=$(SRC); [ "$S" = "Battery Power" ] && { W=$BATT; A="--cppc-epp $W"; }
+  P="EPP AC $AC / batt $BATT"
+fi
 i=0; until "$CTL" --cppc-status >/dev/null 2>&1 || [ $i -ge 60 ]; do i=$((i + 1)); sleep 2; done
 echo "$(date '+%F %T') boot: $("$CTL" --cppc-auto 2>&1 | tail -1)"
-"$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') EPP profile $P ($W) applied" ||
-  echo "$(date '+%F %T') EPP profile $P NOT applied: $("$CTL" --cppc-status 2>&1 | head -1)"
+"$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') $P ($W) applied" ||
+  echo "$(date '+%F %T') $P NOT applied: $("$CTL" --cppc-status 2>&1 | head -1)"
+LAST=$(SRC)
 while sleep 60; do
-  E=$("$CTL" --cppc-status 2>/dev/null | awk 'NR > 2 && NF > 11 {print $12}' | sort -u | tr '\n' ' ')
+  S=$(SRC)
+  if [ -n "$AC" ] && [ -n "$BATT" ] && [ "$S" != "$LAST" ]; then
+    W=$AC; A="--cppc-epp $W"; [ "$S" = "Battery Power" ] && { W=$BATT; A="--cppc-epp $W"; }
+    LAST=$S
+    "$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') power source '$S': EPP $W applied" ||
+      echo "$(date '+%F %T') power source '$S': EPP $W NOT applied: $("$CTL" --cppc-status 2>&1 | head -1)"
+    continue
+  fi
+  E=$(EPP)
   [ "$E" = "$W " ] && continue
-  "$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') EPP was '$E', $P re-applied" ||
-    echo "$(date '+%F %T') EPP is '$E', $P NOT re-applied: $("$CTL" --cppc-status 2>&1 | head -1)"
+  "$CTL" $A >/dev/null 2>&1 && echo "$(date '+%F %T') EPP was '$E', $P ($W) re-applied" ||
+    echo "$(date '+%F %T') EPP is '$E', $P ($W) NOT re-applied: $("$CTL" --cppc-status 2>&1 | head -1)"
 done
 SH
+    if [ -n "$EPPAC" ]; then
+      ARGS="<string>$PROFILE</string><string>$EPPAC</string><string>$EPPBATT</string>"
+      MPMLABEL="--profile-epp-ac-$EPPAC-batt-$EPPBATT"
+    else
+      ARGS="<string>$PROFILE</string>"
+      MPMLABEL="--profile-$PROFILE"
+    fi
     cat > "$T/plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key><string>$LABEL</string>
-	<key>ProgramArguments</key><array><string>/bin/sh</string><string>$RUNNER</string><string>$PROFILE</string></array>
-	<key>EnvironmentVariables</key><dict><key>MPM_PROFILE</key><string>--profile-$PROFILE</string></dict>
+	<key>ProgramArguments</key><array><string>/bin/sh</string><string>$RUNNER</string>$ARGS</array>
+	<key>EnvironmentVariables</key><dict><key>MPM_PROFILE</key><string>$MPMLABEL</string></dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
 	<key>ThrottleInterval</key><integer>60</integer>
@@ -138,7 +176,11 @@ PL
     sudo install -m 755 -o root -g wheel "$T/runner" "$RUNNER"
     sudo install -m 644 -o root -g wheel "$T/plist" "$DAEMON"
     rm -rf "$T"
-    ok "LaunchDaemon $LABEL installed (profile $PROFILE, log /var/log/mendocino-cppc.log)"
+    if [ -n "$EPPAC" ]; then
+      ok "LaunchDaemon $LABEL installed (EPP $EPPAC on AC, $EPPBATT on battery, log /var/log/mendocino-cppc.log)"
+    else
+      ok "LaunchDaemon $LABEL installed (profile $PROFILE, log /var/log/mendocino-cppc.log)"
+    fi
     if sudo "$CTL" --cppc-status >/dev/null 2>&1; then
       sudo launchctl bootstrap system "$DAEMON" && ok "daemon started now"
     else
