@@ -60,7 +60,6 @@
 #   quiet      -rmbquiet      0188  skip per-event debug logs (passes, cursor images, brightness, stats); errors stay
 #   efiboot    -rmbefiboot    0195  with dalfb: fb 0's boot display through Apple's initializeBootDisplay (the kext's emulation is
 #                                   the way back when Apple's function declines); not tested on the hardware
-#   bootdiag   -rmbdalbootdiag 0194 log the register writes that can change the panel's picture, boot's first 25 s
 #   lenkeys    -rmbnolenkeys  0194  Fn brightness keys of the V14 G4 AMN (ACPI / Lenovo WMI notifies -> F14 / F15); on unless
 #                                   this switch is present; rmblenkeys=<down>,<up> names the two WMI key values
 #   conhold    -rmbconhold    0201  with dalapt, dalfb, dalpres and gopflip: no black gap in the boot, the firmware's picture stays
@@ -112,7 +111,6 @@ feature_arg() {
     gfxcap) echo "rmbgfxcapbatt=1400 183" ;;
     quiet) echo "-rmbquiet 188" ;;
     efiboot) echo "-rmbefiboot 195" ;;
-    bootdiag) echo "-rmbdalbootdiag 194" ;;
     lenkeys) echo "-rmbnolenkeys 194 1" ;;  # third field 1: the arg turns the feature off
     conhold) echo "-rmbconhold 201" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
@@ -179,7 +177,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor wifilog gopflip cppc hdmiout $DAL gfxcap quiet efiboot bootdiag lenkeys conhold agdctrace; do
+for f in hwcursor wifilog gopflip cppc hdmiout $DAL gfxcap quiet efiboot lenkeys conhold agdctrace; do
   read -r a n inv <<<"$(feature_arg $f)"
   printf '   %-10s %-18s %s\n' "$f" "$a" "$(state "${inv:-0}" "$a" "$n")"
 done

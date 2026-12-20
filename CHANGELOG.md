@@ -4,6 +4,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kext `0202`: probes and traces taken out, a short log (2026-12-20)
+
+Kext tree `0202` (local commit `4d6a484`, patch `0202`), about 2000 lines less. Installed on the V14 G4 AMN (Tahoe 26.7.3).
+
+- **Removed**: the HWLibs call traces, the stage 3 register samples, the LAPIC and interrupt dumps, the `AMDHWMemory` and submit probes and the boot register log, with the hooks they needed (`IOAcceleratorFamily2` is not patched any more). Their switches go with them: `-rmbdalbootdiag`, `-rmbgopcensus`, `-rmbnosubmit`, `-rmbsubmitscan`, `-rmbnoeoi0`, `-rmbnoierfix`.
+- **Logged only on a failure or with `-rmbverbose`**: what working code wrote for every event (brightness, keys, AUX, firmware, VCN).
+- **Kept**: the dry window, whose results the flips, the cursor, the backlight and the scaled modes use; every HDMI line; the stage 0 diagnostics, which do not run at stage 3.
+- **On the hardware** (one boot, 13:36): 512 log lines in the first two minutes, 153 of them HDMI's, against about 2000 in a boot of `0201`. Flips, cursor and brightness by Apple's DAL with 0 errors, no panic. The firmware's picture was released 3.0 s after the copy (`0201`: 2.2 s and 1.8 s).
+- **HDMI** (`hdmiout`, first run since kext `0182`): a 1920×1080 monitor plugged in after the boot was lit at 60 Hz 2.5 s later, flips and cursor went to Apple's DAL 5 s after that, and unplugging it was clean. Not tested: plugging it in again, sleep with HDMI connected.
+- Checked: `build-mac.sh` applies all 201 patches onto `87a01b5` and builds; the code section is identical to the `0202` that runs on the V14 G4 AMN.
+- `installer/features.sh` has no `bootdiag` any more. Where it was on, `-rmbdalbootdiag` stays in the boot-args and does nothing from `0202` on.
+
 ### Patches `0183` to `0201` in the series (2026-12-20)
 
 - One patch per kext label. `0184` and `0186` were made in several commits (`d6323f3`, `1048dc8`; `af323a1`, `d0b8d9b`, `5d190f1`, `9657a49`) and are one patch each here.

@@ -141,7 +141,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** There are **200 patch files** (`0001`–`0201`, no `0052`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number. See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** There are **201 patch files** (`0001`–`0202`, no `0052`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number. See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -168,7 +168,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | Cursor, aperture and AGDC answers from Apple's framebuffer | ✅ | `0158`–`0167` |
 | HDMI flips and cursor through Apple's display core | ✅ | `0173`–`0177` |
 | Panel brightness through Apple's display core | ✅ | `0178` |
-| No stand-in from the kext where Apple has the job; probes removed | ✅ | `0179`–`0182` |
+| No stand-in from the kext where Apple has the job; probes removed | ✅ | `0179`–`0182`, `0202` |
 
 ---
 
@@ -261,7 +261,7 @@ OpenCore (EFI/OC)
 | [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 200 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
-| [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, display boot diagnostics, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |
+| [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |
 | [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode/encode check), `metal-textest.swift`, `displaylink-rate.swift` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
 | [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
