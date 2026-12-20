@@ -134,7 +134,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **Video Engine** | **VCN 3.1.1** — decode H.264 / HEVC, encode H.264; MM hub **MMHUB 2.3** |
 | **Firmware** | **PSP & SMU 13.0.8** |
 | **Video Memory** | `2048 MB` UMA reserved from system RAM |
-| **CPU Power** | MendocinoPowerManagement, idle C2 (`-rmbpmidle-c2`) |
+| **CPU Power** | MendocinoPowerManagement, idle C2 (`-rmbpmidle-c2`); CPPC autonomous + EPP per power source (AC 224, battery 232, `power-mendocino.sh cppc-on --ac 224 --batt 232`) |
 | **Storage & Network** | Micron `MTFDKCD512QGN` 512 GB NVMe; MediaTek MT7921 (`14c3:7961`) Wi-Fi / Bluetooth; Realtek RTL8111 Ethernet |
 | **Other Kexts** | Lilu, VirtualSMC, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox, AirportMtkWlan / AirportMtkBt `2.4.7` |
 
@@ -156,6 +156,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **GPU-Composited Internal Display** (`AGDC`, `OTG0` timings, `HUBP0` linear page-flip; `WindowServer` ~3% CPU) | ✅ | **`0037–0041`** |
 | Live GPU clocks in `PerformanceStatistics` (`Core Clock(MHz)`, `Memory Clock(MHz)` for `ioreg`, Stats, iStat Menus) | ✅ | `0054` |
 | GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware; code removed in `0182`) | ❌ | `0053` |
+| GFXCLK capped on battery (`rmbgfxcapbatt=1400`: PMFW `SetSoftMaxGfxClk`, 1900 MHz restored on AC; verified 1400 MHz / 193 GFLOPS battery vs 1900 MHz / 276 GFLOPS AC) | ✅ | tree `0183` |
 | CPU-uploaded textures (striped Finder icons, broken text in Chrome/Electron) fixed: `pipeBankXor 0` in stage 3 | ✅ | patch `0057` |
 | Refresh rate from the panel's scan position (`60.01 Hz`) and vblank locked to it | ✅ | patch `0058` |
 | **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; on by default since `0072`) | ✅ | **`0055`, `0056`, `0060`–`0069`, `0072`** |
