@@ -1,0 +1,945 @@
+From 69e7cb15caf228c8909f1b5fe2ba2f6d29743c78 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sun, 20 Dec 2026 05:25:32 +0700
+Subject: [PATCH] RembrandtGfx: Apple's own boot display behind -rmbefiboot,
+ the Lenovo Fn brightness keys
+
+The readEfiBootData hook of 0184 panicked twice on the 19th, and the
+disassembly says why it could never have been the answer: on this
+platform AmdRadeonController::establishBootDisplay answers e00002f0
+whatever the parser holds, and invalidates the start-up mode on the way
+out. The adoption that matters is AmdRadeonFramebuffer::initializeBoot-
+Display, which enableController calls next: it takes the start-up mode
+from the parser, copies it to the active path, adds it, sets the links'
+stream state and DP config, sets fb 0's 0x10 flag and calls the stub's
+setDisplayMode. -rmbefiboot now seeds the parser's start-up path from
+the boot mode set's path (depth 0, the one the stub takes) and calls
+Apple's function in the dry window; the flag tells whether it took, and
+the emulation of 0186 stays as the fallback. The hook and the registry
+route are gone (6863975 has them).
+
+-rmbdalbootdiag logs, in the boot's first 25 s, every write that changes
+a register the panel's picture is made of, and after the boot mode set
+the live writes that changed one, per class: the glitch is to be read
+from these, not guessed.
+
+The Fn brightness keys of the V14 G4 AMN (-rmblenkeys, on unless
+-rmbnolenkeys): the firmware notifies WMIU 0xD0, which is the WMI event
+block's id, not a key, so BrightnessKeys (which never finds the panel
+under the spoofed GPU anyway) hears nothing. hotkeys.cpp listens on the
+Lenovo ACPI nodes, reads the key the block's query method returns, and
+names the two that step the panel with rmblenkeys=<down>,<up>; a step is
+F14 / F15 sent to VoodooPS2Keyboard, so macOS does the brightness
+itself. IOACPIFamily's evaluateObject is solved at runtime: the kext's
+declared libraries do not change.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/Makefile       |   2 +-
+ src/RembrandtGfx/display.cpp    | 295 +++++++++++++-----------
+ src/RembrandtGfx/hotkeys.cpp    | 385 ++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  14 +-
+ src/RembrandtGfx/mmio.cpp       |   5 +-
+ src/RembrandtGfx/rmb.hpp        |  14 +-
+ 6 files changed, 576 insertions(+), 139 deletions(-)
+ create mode 100644 src/RembrandtGfx/hotkeys.cpp
+
+diff --git a/src/RembrandtGfx/Makefile b/src/RembrandtGfx/Makefile
+index f1c04e1..32f9f3d 100644
+--- a/src/RembrandtGfx/Makefile
++++ b/src/RembrandtGfx/Makefile
+@@ -11,7 +11,7 @@ KFLAGS := -target x86_64-apple-macos10.15 -mkernel -nostdinc -fno-builtin -fno-c
+ CXXFLAGS := $(KFLAGS) -std=c++17 -fapple-kext -nostdlib -fno-rtti -fno-exceptions \
+             -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering \
+             -DPRODUCT_NAME=$(NAME) -DMODULE_VERSION=$(VER) -Wno-deprecated-declarations
+-OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o umdpatch.o disklog.o vramcrc.o ipdisc.o vcn.o fw.o plugin_start.o info.o
++OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o umdpatch.o disklog.o vramcrc.o ipdisc.o vcn.o fw.o plugin_start.o info.o hotkeys.o
+ KEXT   := $(NAME).kext/Contents
+ 
+ all: $(KEXT)/MacOS/$(NAME)
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index e1e6a65..4251e0e 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2535,7 +2535,43 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ namespace {
+ namespace daldry {
+ mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify, gPrepPlane, gUpdPlane;
+-mach_vm_address_t gCreateBootParser;  // 0184: AmdBootModeParser::createBootModeParser, for the parser the blocked init never made
++mach_vm_address_t gInitBootDisplay;  // 0194: AmdRadeonFramebuffer::initializeBootDisplay, Apple's own boot-display state (-rmbefiboot)
++// 0194 (-rmbdalbootdiag): what the boot mode set changed on the scanout. Every DAL write of the run is in the
++// record (the register, its value before, the value written); the live ones that changed a register are listed
++// per class here, in a text the summary thread prints once the disk log runs (the run is before it, 0137).
++bool gBootDiag;
++volatile int32_t gBootDiagN;  // lines of the write timeline (mmio.cpp)
++char gBootDiagText[3000];
++int gBootDiagLen;
++void bootDiagLive(const char *what, uint32_t from, uint32_t to) {
++	static const struct {
++		uint32_t c;
++		const char *name;
++	} cls[] = {{1, "FMT0"}, {2, "MPC colour"}, {4, "DPP0"}, {8, "HUBP0"}, {0x10, "OTG0/ODM0"}, {0x20, "SDP"}, {0, "update lock"}};
++	for (auto &k : cls) {
++		char b[560];
++		int o = snprintf(b, sizeof(b), "bootdiag: %s, live writes that changed a register - %s:", what, k.name), n = 0;
++		for (uint32_t i = from; i < to && i < RecN && gRec; i++) {
++			const Rec &e = gRec[i];
++			if (e.kind != KDal || e.cur == e.out)
++				continue;
++			bool lock = e.hw == Otg0Lock;
++			if (k.c ? ((liveClass(e.hw) & k.c & LiveClasses) == 0 || lock) : !lock)
++				continue;
++			if (n < 14)
++				o += snprintf(b + o, sizeof(b) - static_cast<size_t>(o), " %x:%x>%x", e.hw, e.cur, e.out);
++			n++;
++		}
++		if (!n)
++			continue;
++		if (n > 14)
++			o += snprintf(b + o, sizeof(b) - static_cast<size_t>(o), " (+%u more)", n - 14);
++		o += snprintf(b + o, sizeof(b) - static_cast<size_t>(o), "\n");
++		int room = static_cast<int>(sizeof(gBootDiagText)) - gBootDiagLen - 1;
++		int c = o < room ? o : room;
++		memcpy(gBootDiagText + gBootDiagLen, b, static_cast<size_t>(c)), gBootDiagLen += c;
++	}
++}
+ mach_vm_address_t gAddMode, gPopSave;  // 0134: AmdTimingList::addMode, populateAndSaveDisplayModeInformation
+ uint8_t *gLastPath;                    // 0134: the display path of this boot's mode set
+ bool gDone;
+@@ -2688,6 +2724,8 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	gLive = 0;
+ 	gSpWatch = false;
+ 	LOG("daldry: setDisplayMode wrote %u registers to the hardware; deepest stack below its frame %u bytes", gLiveN, gSpMax);
++	if (gBootDiag)
++		bootDiagLive("the boot mode set", w0, gRecN);
+ 	if (!quiet() || rs)
+ 		LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
+ 	gSum.setMode = rs, gSum.setModeMs = ms() - t0, gSum.w0 = w0, gSum.w1 = gRecN, gSum.live = gLiveN;  // 0137
+@@ -2711,6 +2749,8 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 			if (!quiet() || ru)
+ 				LOG("daldry: step updateSurfaceInfo = %x after %u ms, writes w%u..w%u, %u DMUB commands", ru, ms() - t1, w1, gRecN, gCmds - c1);
+ 			gSum.upd = ru;  // 0137
++			if (gBootDiag)
++				bootDiagLive("updateSurfaceInfo", w1, gRecN);
+ 			IOFree(pl, 0x200);
+ 		}
+ 	}
+@@ -2790,18 +2830,6 @@ void run() {
+ 		};
+ 		gSum.links = step("setupLinks", gSetupLinks);  // 0137: kept
+ 		gSum.detect = step("detectAllDisplays", gDetectAll);
+-		// rmb-efiboot (patch 0184): Apple's blocked init never creates the boot mode parser; create it
+-		// here the way establishBootDisplay expects (ctrl +0x7910, getBootModeParser reads it). Its init
+-		// runs readEfiBootData (our wrap injects ATY,EFIBootMode) and parseEfiBootData, so the boot
+-		// display below adopts the GOP's panel instead of bailing e00002f0.
+-		if (checkKernelArgument("-rmbefiboot")) {
+-			auto parser = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910);
+-			if (!parser && gCreateBootParser) {
+-				parser = reinterpret_cast<void *(*)(void *)>(gCreateBootParser)(reinterpret_cast<void *>(ctrl));
+-				*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910) = parser;
+-				LOG("efiboot: parser %s at ctrl +0x7910", parser ? "created" : "FAILED to create");
+-			}
+-		}
+ 		gSum.boot = step("establishBootDisplay", gBootDisplay);
+ 	}
+ 	if (r == 0)
+@@ -2824,14 +2852,16 @@ namespace {
+ namespace daldry {
+ void summary(void *, wait_result_t) {  // 0137: the results of the run, once the disk log runs
+ 	IOSleep(30000);
+-	if (gSum.ran)
+-		LOG("daldry: summary of the run in fb 0's enableController: powerUp %x, setupLinks %x, detectAllDisplays %x, "
+-		    "establishBootDisplay %x, setDisplayMode %x after %u ms (writes w%u..w%u, %u live), updateSurfaceInfo %x; "
+-		    "%u writes, %u DMUB commands; fb 0 Apple state %s",
+-		    gSum.power, gSum.links, gSum.detect, gSum.boot, gSum.setMode, gSum.setModeMs, gSum.w0, gSum.w1, gSum.live, gSum.upd,
+-		    gSum.total, gSum.cmds, gAppleFb0Fwd() ? "kept" : "not kept");
+-	else
+-		LOG("daldry: the boot run did not happen (it needs -rmbdalfb -rmbdallive -rmbdaldry): gopfb drives the display");
++		if (gSum.ran)
++			LOG("daldry: summary of the run in fb 0's enableController: powerUp %x, setupLinks %x, detectAllDisplays %x, "
++			    "establishBootDisplay %x, setDisplayMode %x after %u ms (writes w%u..w%u, %u live), updateSurfaceInfo %x; "
++			    "%u writes, %u DMUB commands; fb 0 Apple state %s",
++			    gSum.power, gSum.links, gSum.detect, gSum.boot, gSum.setMode, gSum.setModeMs, gSum.w0, gSum.w1, gSum.live, gSum.upd,
++			    gSum.total, gSum.cmds, gAppleFb0Fwd() ? "kept" : "not kept");
++		else
++			LOG("daldry: the boot run did not happen (it needs -rmbdalfb -rmbdallive -rmbdaldry): gopfb drives the display");
++		for (char *p = gBootDiagText, *nl; gBootDiagLen && (nl = strchr(p, '\n')); p = nl + 1)  // 0194
++			*nl = 0, LOG("%s", p);
+ }
+ }  // namespace daldry
+ }  // namespace
+@@ -2874,9 +2904,9 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gBootDisplay = patcher.solveSymbol(index, "__ZN34AMDRadeonX6000_AmdRadeonController20establishBootDisplayEv", address, size);
+ 	patcher.clearError();
+-	daldry::gCreateBootParser = patcher.solveSymbol(index,
+-	    "__ZN32AMDRadeonX6000_AmdBootModeParser20createBootModeParserEP35AMDRadeonX6000_IAmdRadeonController", address, size);
++	daldry::gInitBootDisplay = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer21initializeBootDisplayEv", address, size);
+ 	patcher.clearError();
++	daldry::gBootDiag = checkKernelArgument("-rmbdalbootdiag");
+ 	daldry::gInitPath = patcher.solveSymbol(index, "__ZN18AmdTimingUtilities21initializeDisplayPathEhP16AmdFbDisplayPath", address, size);
+ 	patcher.clearError();
+ 	daldry::gUpdateTiming = patcher.solveSymbol(index,
+@@ -2918,6 +2948,8 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+ 	    daldry::gOrgNotify ? "routed" : "NOT routed", daldry::gPrepPlane ? "found" : "MISSING", daldry::gUpdPlane ? "found" : "MISSING");
+ 	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
++	LOG("daldry: -rmbefiboot: AmdRadeonFramebuffer::initializeBootDisplay %s; -rmbdalbootdiag %s",
++	    daldry::gInitBootDisplay ? "found" : "NOT found (the emulation alone runs)", daldry::gBootDiag ? "on" : "off");
+ 	thread_t t;
+ 	if (kernel_thread_start(daldry::summary, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+@@ -4353,6 +4385,20 @@ bool wrapPanelSetDisplay(IOService *panel, IOService *display) {
+ 
+ }  // namespace
+ 
++uint32_t displayBrightnessNow() {
++	return displayGopFbBacklight() ? currentBrightness() : ~0u;
++}
++
++void displayBrightnessStep(int dir) {
++	int next = static_cast<int>(currentBrightness()) + dir * static_cast<int>(BrgtMax / 16);
++	if (next < 0)
++		next = 0;
++	if (next > static_cast<int>(BrgtMax))
++		next = BrgtMax;
++	bkltSet(static_cast<uintptr_t>(next) * BkltMax / BrgtMax);
++	LOG("lenkeys: panel step %s to %d of %u (no keyboard took the key)", dir < 0 ? "down" : "up", next, BrgtMax);
++}
++
+ void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	if (checkKernelArgument("-rmbnopanel"))
+ 		return;
+@@ -10987,6 +11033,71 @@ void dalAppleFbSetup() {
+ 	    gAppleFb0 ? "fb 0's Apple boot-display state KEPT" : "did not check out: state left as set, NOT marked kept");
+ }
+ 
++// 0194 (-rmbefiboot): Apple's own AmdRadeonFramebuffer::initializeBootDisplay (0xbf68fdc, Tahoe 26.7.3) builds fb 0's
++// boot-display state instead of the emulation above. What it does: isConsoleDevice (fb index == the parser's
++// bootDriverIndex), getStartUpMode into the connected path, copied to the active one, AmdTimingList::addMode, per
++// display AmdLink::setStreamState(0, 0) and setDpLinkConfig(getDpLinkConfig()), +0x89a4 |= 0x10,
++// populateAndSaveDisplayModeInformation, then setDisplayMode(mode, depth), which the stub answers. The emulation
++// skips the link calls. The start-up mode is put in the parser first, from the mode set's path, with depth 0, the
++// only depth the stub takes; gAppleFb0 is set for the call, the stub asks for it. Runs in the dry window, so the
++// link calls' writes are recorded. The function returns 0 either way: the flag tells. When Apple's did not take,
++// the emulation rebuilds the state as before.
++void dalBootDisplay() {
++	if (!checkKernelArgument("-rmbefiboot") || !daldry::gInitBootDisplay) {
++		dalAppleFbSetup();
++		return;
++	}
++	using namespace daldry;
++	using namespace gopfb;
++	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
++	auto d32 = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0u; };
++	uint64_t ctrl = rmbCtrl4a(), fb0 = q(ctrl, 0xc0), bmp = q(ctrl, 0x7910);
++	uint8_t fbIdx = fb0 ? *reinterpret_cast<volatile uint8_t *>(fb0 + 0x1e0) : 0xff;
++	if (!ctrl || !fb0 || !bmp || !gLastPath || !gfbOrgCur) {
++		LOG("efiboot: refused: controller %d fb0 %d parser %d path %d originals %d: the emulation runs",
++		    !!ctrl, !!fb0, !!bmp, !!gLastPath, !!gfbOrgCur);
++		dalAppleFbSetup();
++		return;
++	}
++	auto vfn = [&](uint64_t o, uint32_t slot) { return q(q(o, 0), slot); };
++	uint64_t con = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(ctrl, 0x908))(ctrl, fbIdx);
++	uint64_t act = reinterpret_cast<uint64_t (*)(uint64_t, uint32_t)>(vfn(ctrl, 0x900))(ctrl, fbIdx);
++	if (!con || !act) {
++		LOG("efiboot: refused: connected path %llx, active path %llx: the emulation runs", con, act);
++		dalAppleFbSetup();
++		return;
++	}
++	auto bmpPath = reinterpret_cast<uint8_t *>(bmp + 0x330);
++	gThr = current_thread();
++	daldry::gOn = true;
++	uint32_t w0 = gRecN;
++	memcpy(bmpPath, gLastPath, PathBytes);
++	bmpPath[0] = fbIdx;
++	bmpPath[0xc] = 0;
++	*reinterpret_cast<uint32_t *>(bmpPath + 8) = ModeApple;
++	*reinterpret_cast<uint32_t *>(bmpPath + 0x10) = ModeApple;
++	*reinterpret_cast<volatile uint8_t *>(bmp + 0x328) |= 1;
++	*reinterpret_cast<uint64_t *>(fb0 + 0x81d0) = con;
++	*reinterpret_cast<uint64_t *>(fb0 + 0x81c8) = act;
++	gAppleFb0 = true;
++	uint32_t r = reinterpret_cast<uint32_t (*)(void *)>(daldry::gInitBootDisplay)(reinterpret_cast<void *>(fb0));
++	daldry::gOn = false;
++	uint16_t fl = *reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4);
++	bool took = (fl & 0x10) != 0;
++	LOG("efiboot: initializeBootDisplay = %x; fb 0 flags %x; the paths' mode %x / %x; %u writes recorded in it: Apple's state %s", r, fl,
++	    d32(con, 8), d32(act, 8), gRecN - w0, took ? "KEPT" : "did not take");
++	if (!took) {
++		gAppleFb0 = false;
++		dalAppleFbSetup();
++		return;
++	}
++	IODisplayModeID m = 0;
++	IOIndex d = 0;
++	uint32_t rc = reinterpret_cast<uint32_t (*)(uint64_t, IODisplayModeID *, IOIndex *)>(gfbOrgCur)(fb0, &m, &d);
++	gAppleFb0 = rc == 0 && m == ModeApple;
++	LOG("dalfb: getCurrentDisplayMode %x: mode %x depth %d -> %s", rc, m, d, gAppleFb0 ? "fb 0's boot-display state is Apple's own" : "did not check out: NOT marked kept");
++}
++
+ // Patch 0136 (-rmbdalfb, with -rmbdaldry and -rmbdallive): gopfb off, step 1. The DAL run happens in
+ // AmdRadeonFramebuffer::enableController for fb 0 (gopfb::enable), before IOFramebuffer opens it, and fb 0's Apple
+ // boot-display state is then kept.
+@@ -11001,7 +11112,7 @@ void dalFbEarly() {
+ 		LOG("daldry: -rmbdalfb: running inside fb 0's enableController (before IOFramebuffer opens it)");
+ 	run();
+ 	if (gLastPath)
+-		dalAppleFbSetup();
++		dalBootDisplay();  // 0194: Apple's initializeBootDisplay with -rmbefiboot, the emulation otherwise
+ 	gEarly = false;
+ 	LOG("daldry: -rmbdalfb: early run over, fb 0 Apple state %s", gAppleFb0 ? "kept" : "NOT kept");
+ }
+@@ -11017,6 +11128,34 @@ bool displayGopFbBacklight() {
+ bool displayGopBlMayWrite(uint32_t reg) { return gBlCpuOnly && (reg == BlPwmCntl || reg == BlPwmLock); }
+ IOReturn displayGopFbEnable(void *fb) { return gopfb::enable(fb); }
+ 
++// 0194 (-rmbdalbootdiag): the first 25 s of the boot, every write that changes a register the panel's picture is made
++// of - Apple's DAL through the live window or this kext's, from the mode set or from anywhere else (mmio.cpp asks
++// before each write). The presenter's per flip and per colour change registers are left out: they would fill the cap
++// as soon as WindowServer flips.
++bool displayBootDiagReg(uint32_t hw) {
++	if (!daldry::gBootDiag || daldry::gBootDiagN >= 400)
++		return false;
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	if (ns > 25000000000ULL)
++		return false;
++	if (hw == BlPwmCntl || hw == BlPwmLock || hw == 0x5001 || hw == 0x5046 || hw == daldry::Otg0Lock || (hw >= 0x9155 && hw <= 0x9158))
++		return true;  // the backlight PWM, OTG0's clock control and control, the update lock, MPCC0's mux
++	if (hw == 0x3aca || hw == 0x3acb || hw == 0x3adb || hw == 0x41ad || (hw >= 0x41ee && hw <= 0x41fa) || (hw >= 0x9100 && hw <= 0x9149) ||
++	    hw == 0x900c)
++		return false;
++	return daldry::liveClass(hw) != 0;
++}
++void displayBootDiag(uint32_t hw, uint32_t val) {
++	uint32_t cur = mmioRead(hw);
++	if (cur == val)
++		return;
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	OSIncrementAtomic(&daldry::gBootDiagN);
++	LOG("bootdiag: +%llu ms %x: %x -> %x", ns / 1000000ULL, hw, cur, val);
++}
++
+ // rmbstage=3 -rmbfbstubs -rmbgopfb: route the stub virtuals. Without the argument nothing is routed.
+ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	using namespace gopfb;
+@@ -11245,114 +11384,6 @@ void displayStage4aOpen(KernelPatcher &patcher, size_t index, mach_vm_address_t
+ 		thread_deallocate(t);
+ }
+ 
+-namespace {
+-// rmb-efiboot (patch 0184): feed Apple's AmdBootModeParser the boot display the GOP lit, the way the
+-// EFI driver of a real Mac does (ATY,EFIBootMode, _NvramMultiLinkConfig, 0x203 bytes), so
+-// establishBootDisplay adopts the panel instead of bailing e00002f0 in 0 ms. The parser reads two
+-// registry properties off the controller (readEfiBootData, 2026-12-19 RE): ATY,EFIBootMode (515 B,
+-// populatePipeConfigWithBootMode) and saved-config (256 B, fallback, also needs @N,AAPL,boot-display).
+-// The record is built from the live OTG0 timing the GOP left; a wrong record only fails
+-// parseEfiBootData (e00002f0 again, everything as before), so the injection is safe to iterate.
+-mach_vm_address_t gOrgReadEfiBootData;
+-bool gEfiBootDone;
+-
+-uint64_t wrapReadEfiBootData(void *parser) {
+-	auto call = [&] { return reinterpret_cast<uint64_t (*)(void *)>(gOrgReadEfiBootData)(parser); };
+-	if (gEfiBootDone || !checkKernelArgument("-rmbefiboot"))
+-		return call();
+-	gEfiBootDone = true;
+-	LOG("efiboot: read call, stage %u armed %d", rmbStage(), rmbStage3Armed());
+-	if (rmbStage() != 3 || !rmbStage3Armed()) {
+-		LOG("efiboot: not stage 3 armed yet, skipping the injection");
+-		return call();
+-	}
+-	auto ctrl = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(parser) + 0x18);
+-	LOG("efiboot: controller %p", ctrl);
+-	if (!ctrl) {
+-		LOG("efiboot: no controller at parser+0x18, not injected");
+-		return call();
+-	}
+-	auto existing = reinterpret_cast<IORegistryEntry *>(ctrl)->getProperty("ATY,EFIBootMode");
+-	if (existing) {
+-		LOG("efiboot: ATY,EFIBootMode already present (%s), not injected", existing->getMetaClass()->getClassName());
+-		return call();
+-	}
+-	// The record: _NvramMultiLinkConfig, 0x203 bytes (2026-12-19 RE). The header timing at +0x1b8 is
+-	// TRUNCATED by the property size — exactly through the last field translateEfiTiming reads
+-	// (+0x4a, the digital bit) — so copying a full 0x6c entry there overflows the record (the panic
+-	// of the first build); only 0x203 - 0x1b8 = 0x4b bytes of it exist.
+-	LOG("efiboot: building the record from the live OTG0");
+-	uint8_t r[0x203] {};
+-	auto w32 = [&r](uint32_t o, uint32_t v) { memcpy(r + o, &v, 4); };
+-	constexpr uint32_t D = 0x34C0;  // OTG0 (dcn_3_1_6_offset.h)
+-	uint32_t htot = (mmioRead(D + 0x1b2a) & 0x7fff) + 1, vtot = (mmioRead(D + 0x1b2f) & 0x7fff) + 1;
+-	uint32_t hSa = mmioRead(D + 0x1b2c), hC = mmioRead(D + 0x1b2d);
+-	uint32_t vSa = mmioRead(D + 0x1b37), vC = mmioRead(D + 0x1b38);
+-	uint32_t vp = mmioRead(D + 0x5ea);
+-	uint32_t w = vp & 0x3fff, h = (vp >> 16) & 0x3fff;
+-	uint32_t hSo = hSa >> 16, hSe = hSa & 0xffff, vSo = vSa >> 16, vSe = vSa & 0xffff;
+-	uint32_t hSyncOff = hSo > w ? hSo - w : 0, hSyncW = hSe > hSo ? hSe - hSo : 0;
+-	uint32_t vSyncOff = vSo > h ? vSo - h : 0, vSyncW = vSe > vSo ? vSe - vSo : 0;
+-	uint64_t clock = static_cast<uint64_t>(htot) * vtot * 60;  // 60 as the parse seed; the measured rate comes later
+-	w32(0x000, 0x10000);                       // version, < 0x10001
+-	w32(0x008, 0x10000);
+-	w32(0x00C, 1);                             // link 0, +1
+-	w32(0x021, w);                             // -> dest+0xa8 (empirical)
+-	w32(0x025, h);                             // -> dest+0xac (empirical)
+-	constexpr uint32_t E = 0x29;               // entry[0]
+-	w32(E + 0x00, 0x10000);                    // version, < 0x10002
+-	w32(E + 0x08, 2);                          // pixelEncoding (RGB444 by the bit table)
+-	w32(E + 0x0C, 1);                          // depth
+-	memcpy(r + E + 0x10, &clock, 8);           // pixelClock Hz
+-	w32(E + 0x18, w);                          // hActive
+-	w32(E + 0x1C, h);                          // vActive
+-	w32(E + 0x20, htot > w ? htot - w : 0);    // hBlank
+-	w32(E + 0x24, vtot > h ? vtot - h : 0);    // vBlank
+-	w32(E + 0x2C, vtot > h ? vtot - h : 0);    // -> dest+0x54
+-	w32(E + 0x38, hSyncOff);                   // -> dest+0x48
+-	w32(E + 0x3C, hSyncW);                     // -> dest+0x4c
+-	w32(E + 0x41, vSyncOff);                   // -> dest+0x58
+-	w32(E + 0x45, vSyncW);                     // -> dest+0x5c
+-	r[E + 0x40] = static_cast<uint8_t>((hC >> 1) & 1);   // hSync polarity
+-	r[E + 0x49] = static_cast<uint8_t>((vC >> 1) & 1);   // vSync polarity
+-	r[E + 0x4A] = 1;                           // signalConfig digital
+-	memcpy(r + 0x1B8, r + E, sizeof(r) - 0x1B8);           // the header timing, TRUNCATED at 0x203
+-	w32(0x1D0, w);                             // the header's hActive (translate copies it to dest+0xb0)
+-	w32(0x1D4, h);                             // the header's vActive (dest+0xb4)
+-	LOG("efiboot: record built: %ux%u totals %ux%u clock %llu Hz sync h %u/%u v %u/%u", w, h, htot, vtot, clock,
+-	    hSyncOff, hSyncW, vSyncOff, vSyncW);
+-	LOG("efiboot: allocating OSData 0x203 bytes");
+-	auto d = OSData::withBytes(r, sizeof(r));
+-	if (!d) {
+-		LOG("efiboot: OSData::withBytes FAILED");
+-		return call();
+-	}
+-	LOG("efiboot: setting the property on the controller");
+-	bool ok = reinterpret_cast<IORegistryEntry *>(ctrl)->setProperty("ATY,EFIBootMode", d);
+-	d->release();
+-	LOG("efiboot: ATY,EFIBootMode %s on the controller", ok ? "set" : "FAILED to set");
+-	return call();
+-}
+-}  // namespace
+-
+-// rmb-efiboot (patch 0184): the route itself. processFramebuffer calls it; displayRoute never runs
+-// at stage 3 (s2 covers it there), so this is the only path that sees the Framebuffer kext.
+-void efibootRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	if (!checkKernelArgument("-rmbefiboot"))
+-		return;
+-	gOrgReadEfiBootData = patcher.solveSymbol(index, "__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", address, size);
+-	patcher.clearError();
+-	LOG("efiboot: readEfiBootData %s", gOrgReadEfiBootData ? "resolved" : "NOT resolved");
+-	if (gOrgReadEfiBootData) {
+-		KernelPatcher::RouteRequest rq {"__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", wrapReadEfiBootData, gOrgReadEfiBootData};
+-		if (!patcher.routeMultiple(index, &rq, 1, address, size))
+-			LOG("efiboot: readEfiBootData route failed (err %d)", patcher.getError());
+-		else
+-			LOG("efiboot: readEfiBootData routed");
+-		patcher.clearError();
+-	}
+-}
+-
+ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	gKeepPwrGate = checkKernelArgument("-rmbpwrgate");
+ 	gNoFwBl = checkKernelArgument("-rmbnofwbl");
+diff --git a/src/RembrandtGfx/hotkeys.cpp b/src/RembrandtGfx/hotkeys.cpp
+new file mode 100644
+index 0000000..cbcef65
+--- /dev/null
++++ b/src/RembrandtGfx/hotkeys.cpp
+@@ -0,0 +1,385 @@
++//
++//  RembrandtGfx: Lenovo Fn keys -> panel brightness (patch 0194, -rmblenkeys).
++//
++//  BrightnessKeys listens for ACPI 0x86 / 0x87 on a display device under the GPU Lilu calls the
++//  builtin video, and on this machine it never gets that far ("unable to register any interests
++//  for GFX notifications" on every boot: the 0x73FE spoof is not a GPU Lilu recognises). What
++//  the firmware sends for a Fn key is Notify(WMIU, 0xD0) (YogaSMC: "Unknown ACPI Notification
++//  0xD0", twice per press, and the same once early in every boot). 0xD0 is not a key: it is the
++//  notify id the WMI directory (_WDG) binds to the LENOVO_UTILITY_EVENT block, so the key is in
++//  the data the block's query method returns for it.
++//
++//  Every notification of the Lenovo devices is logged (bounded). Two kinds step the panel: 0x86 /
++//  0x87 on any of them, and a WMI event whose value rmblenkeys=<down>,<up> names (hex; a third
++//  number moves the value's byte offset in a data-block answer). A step is the key macOS handles
++//  itself, F14 / F15 (ADB 0x6b / 0x71), sent to VoodooPS2Keyboard with its kPS2K_notifyKeystroke
++//  message, the way BrightnessKeys does it: the HUD, the slider and the 'bklt' write are the
++//  system's own. A keyboard that did not take the key leaves the step to bkltSet.
++//
++
++#include <Headers/kern_api.hpp>
++#include "rmb.hpp"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IORegistryEntry.h>
++#include <IOKit/acpi/IOACPITypes.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <string.h>
++
++namespace {
++
++using EvaluateFn = IOReturn (*)(IOService *, const char *, OSObject **, OSObject **, uint32_t, uint32_t);
++using ValidateFn = IOReturn (*)(IOService *, const char *);
++// IOACPIPlatformDevice::evaluateObject / validateObject, solved from IOACPIFamily: the kext's Info.plist
++// stays as it is, and a miss only costs the WMI data (the notifies are still logged and 0x86 / 0x87
++// still step).
++EvaluateFn gEvaluate;
++ValidateFn gValidate;
++
++// VoodooPS2's message from an OEM ACPI / WMI event to the keyboard (ApplePS2Device.h): ApplePS2Keyboard
++// dispatches the ADB key in PS2KeyInfo like a typed one and answers with eatKey set.
++constexpr uint32_t Ps2KNotifyKeystroke = iokit_vendor_specific_msg(202);
++struct Ps2KeyInfo {
++	uint64_t time;
++	uint16_t adbKeyCode;
++	bool goingDown;
++	bool eatKey;
++};
++constexpr uint16_t AdbBrightnessDown = 0x6b;  // F14
++constexpr uint16_t AdbBrightnessUp = 0x71;    // F15
++constexpr uint32_t AcpiBrightnessUp = 0x86, AcpiBrightnessDown = 0x87;
++
++// One event block of a WMI directory: _WDG is 20-byte entries (GUID, two object id characters,
++// instance count, flags). An event-only block has the notify value as its first object character
++// and no readable object name, so its query method is WQ + that value in hex, WQ + the two
++// characters when they are printable, or _WED(notify) as the Windows WMI rules have it.
++struct Block {
++	uint8_t notify;
++	uint8_t flags;
++	char query[5];  // empty: nothing answers for it
++};
++
++struct Dev {
++	IOService *svc;
++	IONotifier *notifier;
++	char name[9];
++	bool wmi;
++	Block blocks[8];
++	uint32_t blockN;
++	uint32_t logged;
++	uint64_t lastKey, lastKeyNs;  // the same WMI key this close steps once: a press comes as two notifies
++};
++
++// The Lenovo devices, by IOACPIPlane name: the three WMI nodes, then the firmware's own video node
++// and its LCD (the standard brightness notifies), then the VPC / hotkey nodes.
++constexpr const char *const kDevNames[] {"WMIU", "WMI1", "WMI4", "VGA", "LCD", "VPC0", "HKDV", "ITSD"};
++Dev gDevs[arrsize(kDevNames)];
++uint64_t gDown = ~0ull, gUp = ~0ull;  // WMI event values that step the panel; ~0 = none named
++uint32_t gOffset = 2;                 // byte offset of the value in a data-block answer (past the instance count)
++int32_t gBusy[2];                     // a step thread running for the direction; 0 = none
++volatile int32_t gAgain[2];           // a step asked for while that thread ran
++int32_t gKeyLogs;
++int32_t gLogN;
++
++bool printable(uint8_t c) {
++	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++}
++
++// "down,up[,offset]" in hex, each number with or without 0x; skips a leading comma.
++bool hexValue(const char *&p, uint64_t &v) {
++	while (*p == ',' || *p == ' ')
++		p++;
++	if (!*p)
++		return false;
++	v = 0;
++	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
++		p += 2;
++	bool any = false;
++	for (; *p; p++) {
++		uint32_t d = *p >= '0' && *p <= '9' ? static_cast<uint32_t>(*p - '0') :
++		             *p >= 'a' && *p <= 'f' ? static_cast<uint32_t>(*p - 'a' + 10) :
++		             *p >= 'A' && *p <= 'F' ? static_cast<uint32_t>(*p - 'A' + 10) : ~0u;
++		if (d == ~0u)
++			break;
++		v = (v << 4) | d;
++		any = true;
++	}
++	return any;
++}
++
++IOReturn evaluate(Dev &d, const char *method, uint64_t arg, bool withArg, OSObject **result) {
++	if (!gEvaluate)
++		return kIOReturnNotFound;
++	OSObject *params[1] {};
++	if (withArg)
++		params[0] = OSNumber::withNumber(arg, 32);
++	IOReturn r = gEvaluate(d.svc, method, result, withArg ? params : nullptr, withArg ? 1 : 0, 0);
++	if (params[0])
++		params[0]->release();
++	return r;
++}
++
++void parseWdg(Dev &d, OSData *wdg) {
++	const uint8_t *b = static_cast<const uint8_t *>(wdg->getBytesNoCopy());
++	uint32_t n = wdg->getLength() / 20;
++	for (uint32_t i = 0; i < n; i++, b += 20) {
++		char guid[40];
++		size_t o = 0;
++		for (uint32_t k = 0; k < 16; k++) {  // the first three fields are little-endian
++			uint32_t j = k < 4 ? 3 - k : k < 6 ? 9 - k : k < 8 ? 13 - k : k;
++			o += static_cast<size_t>(snprintf(guid + o, sizeof(guid) - o, "%02x", b[j]));
++			if (k == 3 || k == 5 || k == 7)
++				guid[o++] = '-';
++		}
++		guid[o] = 0;
++		LOG("lenkeys: %s _WDG[%u] %s object %02x%02x instances %u flags %x", d.name, i, guid, b[16], b[17], b[18], b[19]);
++		if (!(b[19] & 8) || d.blockN >= arrsize(d.blocks))
++			continue;
++		// An expensive event block does not collect until WE<notify>(1) switches it on. Only the
++		// event blocks are touched: the rest belongs to YogaSMC and the other Lenovo drivers.
++		if (b[19] & 1) {
++			char we[5];
++			snprintf(we, sizeof(we), "WE%02X", b[16]);
++			OSObject *res = nullptr;
++			IOReturn r = evaluate(d, we, 1, true, &res);
++			if (res)
++				res->release();
++			LOG("lenkeys: %s %s(1) -> %x", d.name, we, r);
++		}
++		Block &blk = d.blocks[d.blockN];
++		blk.notify = b[16];
++		blk.flags = b[19];
++		char hex[5], alt[5] {};
++		snprintf(hex, sizeof(hex), "WQ%02X", b[16]);
++		if (printable(b[16]) && printable(b[17]))
++			snprintf(alt, sizeof(alt), "WQ%c%c", b[16], b[17]);
++		const char *found = nullptr;
++		if (gValidate) {
++			if (gValidate(d.svc, hex) == kIOReturnSuccess)
++				found = hex;
++			else if (alt[0] && gValidate(d.svc, alt) == kIOReturnSuccess)
++				found = alt;
++			else if (gValidate(d.svc, "_WED") == kIOReturnSuccess)
++				found = "_WED";
++		}
++		if (found)
++			memcpy(blk.query, found, sizeof(blk.query));
++		LOG("lenkeys: %s event block %02x: %s", d.name, blk.notify, found ? found : "no query method, logged without data");
++		d.blockN++;
++	}
++}
++
++// The key an answer carries: a number as it is; a data block has the WMI two-byte instance count
++// in front, so a little-endian 32-bit word is read at gOffset.
++uint64_t eventValue(OSObject *obj, char *text, size_t textSize) {
++	if (auto num = OSDynamicCast(OSNumber, obj)) {
++		snprintf(text, textSize, " key %llx", num->unsigned64BitValue());
++		return num->unsigned64BitValue();
++	}
++	auto data = OSDynamicCast(OSData, obj);
++	if (!data) {
++		snprintf(text, textSize, " %s", obj ? obj->getMetaClass()->getClassName() : "nothing");
++		return ~0ull;
++	}
++	const uint8_t *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
++	uint32_t len = data->getLength();
++	size_t o = static_cast<size_t>(snprintf(text, textSize, " data %u:", len));
++	for (uint32_t i = 0; i < len && i < 24 && o + 3 < textSize; i++)
++		o += static_cast<size_t>(snprintf(text + o, textSize - o, " %02x", b[i]));
++	if (gOffset > len || len - gOffset < 4)
++		return ~0ull;
++	return static_cast<uint64_t>(b[gOffset]) | static_cast<uint64_t>(b[gOffset + 1]) << 8 |
++	       static_cast<uint64_t>(b[gOffset + 2]) << 16 | static_cast<uint64_t>(b[gOffset + 3]) << 24;
++}
++
++void sendKey(int dir) {
++	IOService *kbd = nullptr;
++	if (auto matching = IOService::serviceMatching("ApplePS2Keyboard")) {
++		if (auto iter = IOService::getMatchingServices(matching)) {
++			kbd = OSDynamicCast(IOService, iter->getNextObject());
++			if (kbd)
++				kbd->retain();  // the iterator's reference ends with it
++			iter->release();
++		}
++		matching->release();
++	}
++	uint64_t now = 0;
++	clock_get_uptime(&now);
++	uint16_t adb = dir < 0 ? AdbBrightnessDown : AdbBrightnessUp;
++	bool sent = false;
++	if (kbd) {
++		Ps2KeyInfo info {now, adb, true, false};
++		kbd->message(Ps2KNotifyKeystroke, nullptr, &info);
++		sent = info.eatKey;
++		if (sent) {
++			Ps2KeyInfo up {now, adb, false, false};
++			kbd->message(Ps2KNotifyKeystroke, nullptr, &up);
++		}
++		kbd->release();
++	}
++	if (sent) {
++		if (OSIncrementAtomic(&gKeyLogs) < 12)
++			LOG("lenkeys: %s: F%d sent to the keyboard", dir < 0 ? "down" : "up", dir < 0 ? 14 : 15);
++	} else {
++		displayBrightnessStep(dir);
++	}
++}
++
++void stepThread(void *arg, wait_result_t) {
++	int dir = static_cast<int>(reinterpret_cast<intptr_t>(arg));
++	int i = dir < 0;
++	for (;;) {
++		sendKey(dir);
++		if (!gAgain[i])
++			break;
++		gAgain[i] = 0;
++	}
++	gBusy[i] = 0;
++}
++
++// One thread per direction at a time; a notify that arrives while it runs asks for one more step
++// (a held key repeats about 30 times a second).
++void step(int dir) {
++	int i = dir < 0;
++	if (OSIncrementAtomic(&gBusy[i]) != 0) {
++		OSDecrementAtomic(&gBusy[i]);
++		gAgain[i] = 1;
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(stepThread, reinterpret_cast<void *>(static_cast<intptr_t>(dir)), &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++	else
++		gBusy[i] = 0;
++}
++
++void onNotify(Dev &d, uint32_t value) {
++	char text[200] {};
++	int dir = 0;
++	if (value == AcpiBrightnessUp) {
++		dir = 1;
++		snprintf(text, sizeof(text), " (ACPI brightness up)");
++	} else if (value == AcpiBrightnessDown) {
++		dir = -1;
++		snprintf(text, sizeof(text), " (ACPI brightness down)");
++	}
++	// WMI: the notify names the block, the data says which key.
++	uint64_t key = ~0ull;
++	for (uint32_t i = 0; i < d.blockN; i++) {
++		const Block &blk = d.blocks[i];
++		if (blk.notify != value || !blk.query[0])
++			continue;
++		bool wed = !strcmp(blk.query, "_WED");
++		OSObject *result = nullptr;
++		IOReturn r = evaluate(d, blk.query, wed ? value : 0, true, &result);  // WQ takes the instance
++		size_t o = strlen(text);
++		snprintf(text + o, sizeof(text) - o, " [%s r %x]", blk.query, r);
++		key = eventValue(result, text, sizeof(text));
++		if (result)
++			result->release();
++		break;
++	}
++	if (key != ~0ull && (key == gDown || key == gUp)) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		bool again = key == d.lastKey && ns - d.lastKeyNs < 50000000ULL;  // 50 ms; a repeat is slower
++		d.lastKey = key;
++		d.lastKeyNs = ns;
++		if (!again)
++			dir = key == gDown ? -1 : 1;
++	}
++	if (d.logged++ < 24 || OSIncrementAtomic(&gLogN) % 40 == 0)
++		LOG("lenkeys: %s notify %02x%s, panel %x%s", d.name, value, text, displayBrightnessNow(),
++		    dir ? (dir < 0 ? ", step down" : ", step up") : "");
++	if (dir && displayBrightnessNow() != ~0u)
++		step(dir);
++}
++
++// registerInterest on an ACPI device: the notify value comes as a pointer to it (the argument
++// IOACPIPlatformDevice hands its driver too); a bare value is taken as it is.
++IOReturn interestHandler(void *, void *refCon, UInt32 type, IOService *provider, void *arg, vm_size_t) {
++	if (type == kIOACPIMessageDeviceNotification && arg) {
++		uintptr_t a = reinterpret_cast<uintptr_t>(arg);
++		onNotify(*static_cast<Dev *>(refCon), static_cast<int64_t>(a) < 0 ? *static_cast<volatile uint32_t *>(arg) : static_cast<uint32_t>(a));
++	}
++	return kIOReturnSuccess;
++}
++
++void initThread(void *, wait_result_t) {
++	bool on = !checkKernelArgument("-rmbnolenkeys");
++	// rmblenkeys=<down>,<up>[,<offset>]: the WMI event values (hex) that step the panel down / up,
++	// and where the value sits in a data-block answer.
++	char buf[64] {};
++	if (lilu_get_boot_args("rmblenkeys", &buf, sizeof(buf))) {
++		const char *p = buf;
++		uint64_t v;
++		if (hexValue(p, gDown)) {
++			if (hexValue(p, gUp)) {
++				if (hexValue(p, v) && v <= 60)
++					gOffset = static_cast<uint32_t>(v);
++			} else {
++				gUp = ~0ull;
++			}
++		} else {
++			gDown = ~0ull;
++		}
++	}
++	LOG("lenkeys: %s; WMI key values down %llx, up %llx (rmblenkeys=<down>,<up>[,<offset>]), value offset %u; WMI data read %s",
++	    on ? "on (-rmbnolenkeys = off)" : "off", gDown, gUp, gOffset, gEvaluate ? "ready" : "off: IOACPIFamily not solved");
++	if (!on)
++		return;
++	auto plane = IORegistryEntry::getPlane("IOACPIPlane");
++	uint32_t found = 0;
++	for (uint32_t tries = 0; tries < 60 && found < arrsize(kDevNames); tries++) {
++		if (tries)
++			IOSleep(500);
++		if (auto iter = plane ? IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively) : nullptr) {
++			while (auto entry = iter->getNextObject()) {
++				const char *name = entry->getName(plane);
++				if (!name)
++					continue;
++				uint32_t n;
++				for (n = 0; n < arrsize(kDevNames) && strcmp(name, kDevNames[n]); n++) {}
++				if (n == arrsize(kDevNames) || gDevs[n].svc)
++					continue;
++				found++;
++				Dev &d = gDevs[n];
++				d.svc = static_cast<IOService *>(entry);
++				d.svc->retain();
++				snprintf(d.name, sizeof(d.name), "%s", name);
++				d.wmi = name[0] == 'W';
++			}
++			iter->release();
++		}
++	}
++	for (auto &d : gDevs) {
++		if (!d.svc)
++			continue;
++		if (d.wmi && gEvaluate) {
++			OSObject *wdg = nullptr;
++			if (evaluate(d, "_WDG", 0, false, &wdg) == kIOReturnSuccess && OSDynamicCast(OSData, wdg))
++				parseWdg(d, OSDynamicCast(OSData, wdg));
++			else
++				LOG("lenkeys: %s: _WDG -> %x", d.name, wdg ? kIOReturnInvalid : kIOReturnNotFound);
++			if (wdg)
++				wdg->release();
++		}
++		d.notifier = d.svc->registerInterest(gIOGeneralInterest, interestHandler, nullptr, &d);
++		LOG("lenkeys: %s (%u event blocks): %s", d.name, d.blockN, d.notifier ? "listening" : "registerInterest failed");
++	}
++}
++
++}  // namespace
++
++// scanKmods, once IOACPIFamily is up: nothing is patched, two symbols are solved and the listener starts.
++void hotkeysRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	gEvaluate = reinterpret_cast<EvaluateFn>(patcher.solveSymbol(index, "__ZN20IOACPIPlatformDevice14evaluateObjectEPKcPP8OSObjectS4_jj", address, size));
++	gValidate = reinterpret_cast<ValidateFn>(patcher.solveSymbol(index, "__ZN20IOACPIPlatformDevice14validateObjectEPKc", address, size));
++	patcher.clearError();
++	thread_t t;
++	if (kernel_thread_start(initThread, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++	else
++		LOG("lenkeys: no thread, not started");
++}
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 22e282e..89cf612 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -23,6 +23,7 @@ static const char *pathPCI[] {"/System/Library/Extensions/IOPCIFamily.kext/Conte
+ static const char *pathBacklightExpert[] {"/System/Library/Extensions/AppleBacklightExpert.kext/Contents/MacOS/AppleBacklightExpert"};
+ static const char *pathIOGraphics[] {"/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily"};
+ static const char *pathAccelFamily[] {"/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2"};
++static const char *pathAcpi[] {"/System/Library/Extensions/IOACPIFamily.kext/Contents/MacOS/IOACPIFamily"};
+ static KernelPatcher::KextInfo kexts[] {
+ 	{"com.apple.kext.AMDRadeonX6000HWLibs", pathHWLibs, arrsize(pathHWLibs), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ 	{"com.apple.kext.AMDRadeonX6000Framebuffer", pathFB, arrsize(pathFB), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+@@ -36,12 +37,15 @@ static KernelPatcher::KextInfo kexts[] {
+ 	{"com.apple.iokit.IOGraphicsFamily", pathIOGraphics, arrsize(pathIOGraphics), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ 	// Patch 0123: IOAccelDisplayPipeUserClient2 (WindowServer's display pipes), diagnostics for fb1 (HDMI).
+ 	{"com.apple.iokit.IOAcceleratorFamily2", pathAccelFamily, arrsize(pathAccelFamily), {true}, {}, KernelPatcher::KextInfo::Unloaded},
++	// Patch 0194: IOACPIPlatformDevice::evaluateObject / validateObject for the Lenovo Fn keys (-rmblenkeys); nothing is patched.
++	{"com.apple.iokit.IOACPIFamily", pathAcpi, arrsize(pathAcpi), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+ };
+ constexpr size_t BacklightIdx = 4;
+ constexpr size_t PciIdx = 5;
+ constexpr size_t BacklightExpertIdx = 6;
+ constexpr size_t IOGraphicsIdx = 7;
+ constexpr size_t AccelFamilyIdx = 8;
++constexpr size_t AcpiIdx = 9;
+ static auto &kextHWLibs = kexts[0];
+ 
+ // Only hook functions whose first instructions are position-independent: Lilu copies them into
+@@ -803,7 +807,6 @@ static void processFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_add
+ 	// the accelerator gets its display-mode notification and becomes enabled. Register writes stay
+ 	// dropped and enableController is refused: the DAL does not run. See display.cpp stage4aOpen.
+ 	bool fbStubs = s3 && checkKernelArgument("-rmbfbstubs");
+-	efibootRoute(patcher, index, address, size);  // patch 0184: self-gated on -rmbefiboot
+ 	gHeadless = s2 && !fbStubs;
+ 	if (fbStubs && !gHeadless) {
+ 		gFbStagedOk = s2WritesBlocked;
+@@ -1309,7 +1312,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0193, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0194, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+@@ -1766,6 +1769,13 @@ static void scanKmods() {
+ 			LOG("found %s, size %zx", pci.id, size);
+ 			routePciDevid(*gPatcher, pci.loadIndex, kmod->address, size);
+ 		}
++		auto &acpi = kexts[AcpiIdx];
++		if (!hooked[AcpiIdx] && !strncmp(kmod->name, acpi.id, KMOD_MAX_NAME) && kinfoReady(AcpiIdx)) {
++			hooked[AcpiIdx] = true;
++			auto size = gPatcher->updateRunningInfo(acpi.loadIndex, kmod->address, kmod->size);
++			LOG("found %s, size %zx", acpi.id, size);
++			hotkeysRoute(*gPatcher, acpi.loadIndex, kmod->address, size);  // 0194
++		}
+ 	}
+ }
+ 
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 1c01a80..1f0c328 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -154,8 +154,11 @@ void mmioWrite(uint32_t reg, uint32_t value) {
+ 			LOG("mmio: stage %u dropped write %x = %x (#%u)", rmbStage(), reg, value, dropped);
+ 		return;
+ 	}
+-	if (mapMmio() && reg < RegApertureSize / 4)
++	if (mapMmio() && reg < RegApertureSize / 4) {
++		if (displayBootDiagReg(reg))  // 0194: -rmbdalbootdiag, false without it
++			displayBootDiag(reg, value);
+ 		gMmio[reg] = value;
++	}
+ }
+ 
+ // CPU-visible VRAM (BAR0, 256 MB window onto the carve-out), mapped one page at a time.
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 24509ee..02a6d31 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -147,9 +147,10 @@ uint32_t phyPeek();
+ // AppleGraphicsDeviceControl load address (its __TEXT), for AGDC statics.
+ void displaySetAgdcBase(mach_vm_address_t base);
+ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+-// Patch 0184 (-rmbefiboot): routes AmdBootModeParser::readEfiBootData so the GOP boot display record
+-// is injected as ATY,EFIBootMode before the parser reads it. Called from processFramebuffer (stage 3).
+-void efibootRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++// 0194 (-rmbdalbootdiag): mmio.cpp asks before every write of the boot's first 25 s; true for a register the
++// panel's picture is made of, and displayBootDiag logs the ones that change it.
++bool displayBootDiagReg(uint32_t hw);
++void displayBootDiag(uint32_t hw, uint32_t val);
+ // Stage 2 variant: register hooks only, writes dropped; false if any of them could not be installed.
+ bool displayRouteStage2(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ // Sub-stage 4a (rmbstage=3 plus -rmbfbstubs): opens framebuffer 0 once the accelerator is up.
+@@ -174,6 +175,13 @@ bool displayGopFbBacklight();
+ // Patch 0051: the 2 BL_PWM registers mmioWrite lets through in stage 3 for the gopfb brightness.
+ bool displayGopBlMayWrite(uint32_t reg);
+ IOReturn displayGopFbEnable(void *fb);  // kIOReturnSuccess once routed and the inherited mode is usable
++// 0194 (-rmblenkeys, hotkeys.cpp): the panel's brightness on the 'bklt' scale, ~0 without the gopfb
++// backlight; one sixteenth up / down on the same path for a key no keyboard took.
++uint32_t displayBrightnessNow();
++void displayBrightnessStep(int dir);
++// 0194: scanKmods once IOACPIFamily is up. Solves IOACPIPlatformDevice::evaluateObject / validateObject
++// (nothing patched) and starts the listener for the Lenovo Fn keys.
++void hotkeysRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ // Patch 0026: stops the interrupt ring and the MSI source if the kext started them (power handler).
+ void irqStopForShutdown(const char *why);
+ // Patch 0025: turns the interrupt rings off, whatever the stage (rmb-irq watchdog only).
+-- 
+2.50.1 (Apple Git-155)
+

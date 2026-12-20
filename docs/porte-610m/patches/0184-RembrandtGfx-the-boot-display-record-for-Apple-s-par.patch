@@ -1,0 +1,142 @@
+From ba65d898bd8f55742bd52b7864dcc8b6ce051124 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 16:45:31 +0700
+Subject: [PATCH] RembrandtGfx: the boot display record for Apple's parser
+ (rmb-efiboot)
+
+AmdBootModeParser reads two registry properties off the controller and
+builds the start-up display from them; with neither present
+establishBootDisplay bails e00002f0 in 0 ms and the panel stays gopfb's
+forever. -rmbefiboot routes readEfiBootData and sets ATY,EFIBootMode
+(_NvramMultiLinkConfig, 0x203 bytes) on the controller right before the
+read, built from the live OTG0 timing the GOP left (2026-12-19 RE:
+populatePipeConfigWithBootMode / translateEfiTiming / getStartUpMode /
+findBootDisplayPropertyIdx). A wrong record just fails parseEfiBootData
+like before, so the dry run iterates the layout safely.
+
+efiboot route resolution logged:
+
+The first boot showed the wrap never firing and nothing in the log said
+why: the route installed silently and the boot-arg token in features.sh
+lacked the dash, so -rmbefiboot never matched. The token is fixed there;
+the route now logs resolve/route state once per kext pass.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 79 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index fd2aa86..d97bbe3 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -11203,6 +11203,72 @@ void displayStage4aOpen(KernelPatcher &patcher, size_t index, mach_vm_address_t
+ 		thread_deallocate(t);
+ }
+ 
++namespace {
++// rmb-efiboot (patch 0184): feed Apple's AmdBootModeParser the boot display the GOP lit, the way the
++// EFI driver of a real Mac does (ATY,EFIBootMode, _NvramMultiLinkConfig, 0x203 bytes), so
++// establishBootDisplay adopts the panel instead of bailing e00002f0 in 0 ms. The parser reads two
++// registry properties off the controller (readEfiBootData, 2026-12-19 RE): ATY,EFIBootMode (515 B,
++// populatePipeConfigWithBootMode) and saved-config (256 B, fallback, also needs @N,AAPL,boot-display).
++// The record is built from the live OTG0 timing the GOP left; a wrong record only fails
++// parseEfiBootData (e00002f0 again, everything as before), so the injection is safe to iterate.
++mach_vm_address_t gOrgReadEfiBootData;
++bool gEfiBootDone;
++
++uint64_t wrapReadEfiBootData(void *parser) {
++	if (rmbStage() == 3 && rmbStage3Armed() && checkKernelArgument("-rmbefiboot") && !gEfiBootDone) {
++		gEfiBootDone = true;
++		auto ctrl = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(parser) + 0x18);
++		if (ctrl && !reinterpret_cast<IORegistryEntry *>(ctrl)->getProperty("ATY,EFIBootMode")) {
++			uint8_t r[0x203] {};
++			auto w32 = [&r](uint32_t o, uint32_t v) { memcpy(r + o, &v, 4); };
++			constexpr uint32_t D = 0x34C0;  // OTG0 (dcn_3_1_6_offset.h)
++			uint32_t htot = (mmioRead(D + 0x1b2a) & 0x7fff) + 1, vtot = (mmioRead(D + 0x1b2f) & 0x7fff) + 1;
++			uint32_t hSa = mmioRead(D + 0x1b2c), hC = mmioRead(D + 0x1b2d);
++			uint32_t vSa = mmioRead(D + 0x1b37), vC = mmioRead(D + 0x1b38);
++			uint32_t vp = mmioRead(D + 0x5ea);
++			uint32_t w = vp & 0x3fff, h = (vp >> 16) & 0x3fff;
++			uint32_t hSo = hSa >> 16, hSe = hSa & 0xffff, vSo = vSa >> 16, vSe = vSa & 0xffff;
++			uint32_t hSyncOff = hSo > w ? hSo - w : 0, hSyncW = hSe > hSo ? hSe - hSo : 0;
++			uint32_t vSyncOff = vSo > h ? vSo - h : 0, vSyncW = vSe > vSo ? vSe - vSo : 0;
++			uint64_t clock = static_cast<uint64_t>(htot) * vtot * 60;  // 60 as the parse seed; the measured rate comes later
++			w32(0x000, 0x10000);                       // version, < 0x10001
++			w32(0x008, 0x10000);
++			w32(0x00C, 1);                             // link 0, +1
++			w32(0x021, w);                             // -> dest+0xa8 (empirical)
++			w32(0x025, h);                             // -> dest+0xac (empirical)
++			constexpr uint32_t E = 0x29;               // entry[0]
++			w32(E + 0x00, 0x10000);                    // version, < 0x10002
++			w32(E + 0x08, 2);                          // pixelEncoding (RGB444 by the bit table)
++			w32(E + 0x0C, 1);                          // depth
++			memcpy(r + E + 0x10, &clock, 8);           // pixelClock Hz
++			w32(E + 0x18, w);                          // hActive
++			w32(E + 0x1C, h);                          // vActive
++			w32(E + 0x20, htot > w ? htot - w : 0);    // hBlank
++			w32(E + 0x24, vtot > h ? vtot - h : 0);    // vBlank
++			w32(E + 0x2C, vtot > h ? vtot - h : 0);    // -> dest+0x54
++			w32(E + 0x38, hSyncOff);                   // -> dest+0x48
++			w32(E + 0x3C, hSyncW);                     // -> dest+0x4c
++			w32(E + 0x41, vSyncOff);                   // -> dest+0x58
++			w32(E + 0x45, vSyncW);                     // -> dest+0x5c
++			r[E + 0x40] = static_cast<uint8_t>((hC >> 1) & 1);   // hSync polarity
++			r[E + 0x49] = static_cast<uint8_t>((vC >> 1) & 1);   // vSync polarity
++			r[E + 0x4A] = 1;                           // signalConfig digital
++			memcpy(r + 0x1B8, r + E, 0x6C);            // the header timing, a copy of entry[0]
++			w32(0x1D0, w);                             // -> dest+0xb0 (empirical)
++			w32(0x1D4, h);                             // -> dest+0xb4 (empirical)
++			auto d = OSData::withBytes(r, sizeof(r));
++			if (d) {
++				bool ok = reinterpret_cast<IORegistryEntry *>(ctrl)->setProperty("ATY,EFIBootMode", d);
++				d->release();
++				LOG("efiboot: ATY,EFIBootMode %s on the controller: %ux%u totals %ux%u clock %llu Hz sync h %u/%u v %u/%u",
++				    ok ? "set" : "FAILED to set", w, h, htot, vtot, clock, hSyncOff, hSyncW, vSyncOff, vSyncW);
++			}
++		}
++	}
++	return reinterpret_cast<uint64_t (*)(void *)>(gOrgReadEfiBootData)(parser);
++}
++}  // namespace
++
+ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	gKeepPwrGate = checkKernelArgument("-rmbpwrgate");
+ 	gNoFwBl = checkKernelArgument("-rmbnofwbl");
+@@ -11279,6 +11345,19 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+ 	}
+ 	gGetLink = patcher.solveSymbol(index, "__ZNK34AMDRadeonX6000_AmdRadeonController7getLinkEh", address, size);
+ 	gResetConnected = patcher.solveSymbol(index, "__ZN22AMDRadeonX6000_AmdLink20resetConnectedStatusEv", address, size);
++	// rmb-efiboot (patch 0184): run our property injection right before Apple's parser reads it.
++	gOrgReadEfiBootData = patcher.solveSymbol(index, "__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", address, size);
++	patcher.clearError();
++	if (checkKernelArgument("-rmbefiboot"))
++		LOG("efiboot: readEfiBootData %s", gOrgReadEfiBootData ? "resolved" : "NOT resolved (wrong kext pass)");
++	if (gOrgReadEfiBootData && checkKernelArgument("-rmbefiboot")) {
++		KernelPatcher::RouteRequest rq {"__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", wrapReadEfiBootData, gOrgReadEfiBootData};
++		if (!patcher.routeMultiple(index, &rq, 1, address, size))
++			LOG("efiboot: readEfiBootData route failed (err %d)", patcher.getError());
++		else
++			LOG("efiboot: readEfiBootData routed");
++		patcher.clearError();
++	}
+ 	patcher.clearError();
+ 	if (!patcher.routeMultiple(index, reqs, address, size))
+ 		LOG("dcn: failed to route DAL register callbacks (err %d)", patcher.getError());
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 3c2e477..95e62fc 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1308,7 +1308,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0183, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0184, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

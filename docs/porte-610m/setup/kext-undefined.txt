@@ -13,6 +13,7 @@ _IOSimpleLockUnlock
 _IOSleep
 _OSCompareAndSwap
 _OSCompareAndSwapPtr
+_OSDecrementAtomic
 _OSIncrementAtomic
 _OSReportWithBacktrace
 _PE_parse_boot_argn
@@ -99,6 +100,7 @@ __ZN15IORegistryEntry26_RESERVEDIORegistryEntry31Ev
 __ZN15IORegistryEntry7setNameEPK8OSSymbolPK15IORegistryPlane
 __ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane
 __ZN15IORegistryEntry8fromPathEPKcPK15IORegistryPlanePcPiPS_
+__ZN15IORegistryEntry8getPlaneEPKc
 __ZN15IORegistryEntry9detachAllEPK15IORegistryPlane
 __ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass
 __ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev
@@ -110,6 +112,7 @@ __ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task
 __ZN18IOMemoryDescriptor18getPhysicalAddressEv
 __ZN18IOMemoryDescriptor19createMappingInTaskEP4taskyjyy
 __ZN18IOMemoryDescriptor19withPhysicalAddressEyyj
+__ZN18IORegistryIterator11iterateOverEPK15IORegistryPlanej
 __ZN20OSCollectionIterator14withCollectionEPK12OSCollection
 __ZN6OSData9metaClassE
 __ZN6OSData9withBytesEPKvj
@@ -120,6 +123,7 @@ __ZN7LiluAPI13releaseAccessEv
 __ZN7LiluAPI13requestAccessEmb
 __ZN7OSArray12withCapacityEj
 __ZN8MachInfo16setKernelWritingEbP13_IOSimpleLock
+__ZN8OSNumber10withNumberEyj
 __ZN8OSNumber9metaClassE
 __ZN8OSObject18_RESERVEDOSObject0Ev
 __ZN8OSObject18_RESERVEDOSObject1Ev
@@ -283,6 +287,7 @@ __ZN9IOService9metaClassE
 __ZN9IOService9terminateEj
 __ZN9IOServiceC2EPK11OSMetaClass
 __ZN9IOServiceD2Ev
+__ZN9OSBoolean9metaClassE
 __ZNK11OSMetaClass12getClassNameEv
 __ZNK11OSMetaClass12getMetaClassEv
 __ZNK11OSMetaClass12taggedRetainEPKv
@@ -359,6 +364,7 @@ _clock_get_uptime
 _current_thread
 _gIODTPlane
 _gIOFirstPublishNotification
+_gIOGeneralInterest
 _kernel_task
 _kernel_thread_start
 _lilu
@@ -374,6 +380,7 @@ _panic
 _printf
 _registerPrioritySleepWakeInterest
 _snprintf
+_strchr
 _strcmp
 _strlen
 _strncmp
