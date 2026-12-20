@@ -1,0 +1,62 @@
+From bea93eee7787201fe3dea77afc4c29e7724492d0 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:13:43 +0700
+Subject: [PATCH] RembrandtGfx: the cs_blob validation note filtered too
+
+308 lines of 'unable to create a validated cs_blob object: 85' an
+evening, one per process that hits the code-signing path.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/disklog.cpp    | 7 +++++--
+ src/RembrandtGfx/kern_start.cpp | 2 +-
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index 74eb6c0..adde242 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -146,7 +146,8 @@ bool wifiNoise(const char *l, int n) {
+ 	// 0189: the sandbox denies, skywalk constraint errors, connection logs and MediaTek's AWDL notes
+ 	// repeat forever in the rendered lines (their os_log formats carry none of these prefixes).
+ 	static const char *const pats188[] {"LQM-WiFi", "connection_summary", "Sandbox", "deny(1)", "tcp connect", "MTK",
+-		"AWDL:", "process_matches_constraint", "unable to register any interests"};
++		"AWDL:", "process_matches_constraint", "unable to register any interests",
++		"unable to create a validated cs_blob"};
+ 	for (auto p : pats188)
+ 		if (has(p)) {
+ 			for (auto k : keep)
+@@ -337,7 +338,8 @@ void wrapConsoleWrite(const char *buf, int len) {
+ 		// 0188: the sandbox denies, non-fatal AMFI and the power/network chatter repeat forever; the
+ 		// kext's own lines and panics are never dropped (0187's lost log tail taught that).
+ 		static const char *const drop[] {"\"AppleKeyStore\"", "**** [IOBluetooth", "Sandbox", "AMFI: [non-fatal]",
+-			"ACMTRM", "PMRD:", "tx_flush", "disallowing unsupported code signature", "connection_summary", "LQM-WiFi"};
++			"ACMTRM", "PMRD:", "tx_flush", "disallowing unsupported code signature", "connection_summary", "LQM-WiFi",
++			"unable to create a validated cs_blob"};
+ 		static const char *const keep[] {"RembrandtGfx", "panic", "Mendocino", "disklog"};
+ 		for (auto pat : drop) {
+ 			int m = static_cast<int>(strlen(pat));
+@@ -366,6 +368,7 @@ void wrapOsLogWithArgs(void *oslog, uint32_t type, const char *fmt, void *args,
+ 			"\"AppleKeyStore\"",
+ 			"Sandbox", "AMFI: [non-fatal]", "ACMTRM", "PMRD:", "tx_flush",
+ 			"disallowing unsupported code signature", "connection_summary", "LQM-WiFi",
++			"unable to create a validated cs_blob",
+ 		};
+ 		for (auto pat : drop)
+ 			if (strstr(fmt, pat))
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 2b9e775..0c597da 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1309,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0191, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0192, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

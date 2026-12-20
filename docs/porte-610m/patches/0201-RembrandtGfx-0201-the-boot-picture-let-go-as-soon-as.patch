@@ -1,0 +1,182 @@
+From af5c87ee1a9df3aa991dc1e1a251bca05ceff98e Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:46:16 +0700
+Subject: [PATCH] RembrandtGfx: 0201, the boot picture let go as soon as
+ WindowServer has one
+
+WindowServer's first picture was ready 1.8 s after the seed, but the hold
+waited until 4.5 s for Apple's presenter to start. Three looks in a row
+that find a picture now end it, and gopfb flips until the presenter is
+live. Only the cursor stays hidden until then, 10 s at most.
+
+Booted on 2026-12-20: released after 2.2 s, not black once in the 2.0 s
+until the presenter took over, no errors in 441 flips.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 58 ++++++++++++++++++++++++++++-----
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index a9bc847..b161083 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -964,9 +964,10 @@ constexpr uint32_t Otg1Lock = 0x50cb;
+ // control 0x41b1, bit 0) is kept off the register whichever of the two cursor paths macOS drives; what Apple's path wrote is
+ // kept here for the release, gopfb's path is programmed again from its own state.
+ volatile uint32_t gConHold;
++volatile uint32_t gConCurHold;  // 0201: the cursor's own hold, until Apple's presenter is live
+ volatile uint32_t gConCur, gConCur2;
+ uint32_t conCurCtl(uint32_t hw, uint32_t v) {
+-	if (gConHold) {
++	if (gConCurHold) {
+ 		if (hw == 0x3b38)
+ 			gConCur = v;
+ 		else
+@@ -5505,7 +5506,8 @@ void scaleTick(uint32_t tick) {
+ //   conFlip     Apple's presenter's live flips too: noted, not written;
+ //   conLook     the tick thread looks at the newest surface held (all black? conBlank: 32 by 24 pixels through the carve-out, at
+ //               most every 40 ms) and lets go when it is not blank and Apple's presenter is live (loginwindow's boot screen
+-//               here), or, never without an end, 15 s after the first flip held or 25 s after the seed.
++//               here), or, never without an end, 15 s after the first flip held or 25 s after the seed. 0201: when three looks in
++//               a row found a picture, presenter or not; only the cursor waits for the presenter (conCurLook).
+ // 0197: the seed of 0196 never took ("not the same memory", first boot on 20/12): it copied through the carve-out and checked
+ // through the BAR. Now both sides of the copy are the BAR, as the kernel console and the hardware cursor (0071) write it, so
+ // there are no two views to disagree. The carve-out is still needed to look at WindowServer's surfaces: they lie at VRAM
+@@ -5517,6 +5519,8 @@ void scaleTick(uint32_t tick) {
+ bool gConOn, gConCarve;  // gConCarve: the carve-out was seen to be the memory the BAR shows
+ volatile uint32_t gConKept, gConSurfaces, gConLooks;  // flips kept off the panel (both paths), surfaces among them, blank looks
+ volatile uint64_t gConArmed, gConFirst, gConLookAt, gConPic, gConAgain;  // gConAgain (0200): blank looks after it; gConPic (0199): the first surface that is not blank was seen
++volatile uint64_t gConFreed;  // 0201: the end of the hold
++volatile uint32_t gConLit, gConAfter, gConAfterB;  // looks in a row with a picture; looks after the hold, black ones among them
+ uint64_t gConLast, gConMc, gConHi;
+ volatile bool gConSeeded, gConLog;
+ const char *gConWhy;
+@@ -5742,6 +5746,13 @@ void conRelease(const char *why) {
+ 		return;
+ 	gConWas = 0;
+ 	gConWhy = why, gConLog = true;  // written down at the next tick, with the registers as they are then
++	gConFreed = conNs();
++	flipTiling(true);  // ADDR_CONFIG / TILING_CONFIG for WindowServer's surfaces, as the first flip of gopfb would have
++}
++// 0201: the cursor, hidden until Apple's presenter is live: WindowServer's arrow stood at the top left of the empty screen (0194).
++void conCurRelease() {
++	if (!OSCompareAndSwap(1, 0, &daldry::gConCurHold))
++		return;
+ 	if (gCurApple) {  // Apple's cursor: the two controls as it last wrote them
+ 		if (daldry::gConCur)
+ 			daldry::liveWrite(0x3b38, daldry::gConCur);
+@@ -5749,7 +5760,6 @@ void conRelease(const char *why) {
+ 			daldry::liveWrite(0x41b1, daldry::gConCur2);
+ 	} else if (gCurReady && gCurImage && gFbPtr[0])
+ 		curReprogram(gFbPtr[0]);
+-	flipTiling(true);  // ADDR_CONFIG / TILING_CONFIG for WindowServer's surfaces, as the first flip of gopfb would have
+ }
+ // 0197: from the tick thread, once a frame while the hold lasts: time to let go? The DAL's window lock is only tried, the tick
+ // never waits for it; with it no flip of Apple's presenter is half done, and the next one goes to the panel by itself.
+@@ -5767,8 +5777,15 @@ void conLook() {
+ 		if (blank)
+ 			gConLooks = gConLooks + 1, gConAgain = gConAgain + (gConPic ? 1 : 0);
+ 		else if (!gConPic && gConCarve)
+-			gConPic = now;  // 0199: only noted: how long the presenter's start keeps a picture that is there off the panel
+-		if (gPresOn && !blank)
++			gConPic = now;
++		// Patch 0201: a picture is enough, it need not be Apple's presenter that shows it: that one starts some 2.7 s later (30
++		// transactions, then 1.5 s of rest), with the boot picture standing still and WindowServer's ready behind it (boot of 0200:
++		// there after 1.8 s, never black again, shown after 4.5 s). Until then gopfb flips, as in every boot before 0196. Three
++		// looks in a row, so that one frame between black ones does not flash.
++		gConLit = blank ? 0 : gConLit + 1;
++		if (!gPresOn && gConCarve && gConLit >= 3)
++			why = "WindowServer has a picture, gopfb shows it until Apple's presenter is live";
++		else if (gPresOn && !blank)
+ 			why = gConCarve ? "the newest surface is not blank" : "Apple's presenter is live, its surfaces cannot be looked at";
+ 	}
+ 	if (!why)
+@@ -5777,11 +5794,34 @@ void conLook() {
+ 	if (locked && !daldry::gTryLock(gWinLock))
+ 		return;  // busy: at the next tick
+ 	conRelease(why);
++	if (gPresOn)
++		conCurRelease();
+ 	if (gConKept && gConLast)
+ 		gopFlipProgram(gConLast);  // the newest frame held: what gopfb would have shown all along
+ 	if (locked)
+ 		IOLockUnlock(gWinLock);
+ }
++// 0201: from the tick thread between the end of the hold and the presenter's start, 10 s at most. Was the screen black in between?
++void conCurLook() {
++	uint64_t now = conNs();
++	if (!gPresOn && now - gConFreed < 10000000000ULL) {
++		if (now - gConLookAt < 40000000ULL)
++			return;
++		gConLookAt = now, gConAfter = gConAfter + 1;
++		if (gFlipLast && conBlank(gFlipLast))
++			gConAfterB = gConAfterB + 1;
++		return;
++	}
++	bool locked = gWinLock && daldry::gTryLock;
++	if (locked && !daldry::gTryLock(gWinLock))
++		return;  // busy: at the next tick
++	bool on = gPresOn;
++	conCurRelease();
++	if (locked)
++		IOLockUnlock(gWinLock);
++	LOG("conhold: the cursor is macOS' again %llu ms after the hold (%s); looked at the newest surface %u times meanwhile, black %u times; HUBP0 at %x_%08x",
++	    (now - gConFreed) / 1000000, on ? "Apple's presenter is live" : "no presenter in 10 s", gConAfter, gConAfterB, mmioRead(0x3acb), mmioRead(0x3aca));
++}
+ void gopFlipProgram(uint64_t a) {
+ 	if (conKeep(a))
+ 		return;
+@@ -5960,6 +6000,8 @@ void tickThread(void *, wait_result_t) {
+ 		}
+ 		if (daldry::gConHold)  // 0196, 0197
+ 			conLook();
++		else if (daldry::gConCurHold && gConFreed)  // 0201
++			conCurLook();
+ 		if (gFlipOn && gFlipPtr && gMode.ok && !gTxniLive) {  // 0157: macOS reuses the flip once it is told
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr);
+ 			if (a && a != gFlipLast) {
+@@ -6764,7 +6806,7 @@ IODeviceMemory *appleAperture(void *fb) {
+ 		gConSeeded = true;
+ 		gConWas = 0;  // 0200
+ 		if (!conSeed(m->getPhysicalAddress(), m->getLength(), false))
+-			daldry::gConHold = false;  // without the console on the panel the hold would only hide the cursor
++			daldry::gConHold = daldry::gConCurHold = false;  // without the console on the panel the hold would only hide the cursor
+ 	}
+ 	vram->release();
+ 	return m;
+@@ -8349,7 +8391,7 @@ void curLock(bool on) {
+ void curW(uint32_t reg, uint32_t v) {
+ 	if (gCurApple)  // 0159
+ 		return;
+-	if (daldry::gConHold && (reg == 0x34C0 + 0x678 || reg == 0x34C0 + 0xcf1))
++	if (daldry::gConCurHold && (reg == 0x34C0 + 0x678 || reg == 0x34C0 + 0xcf1))
+ 		v &= ~1u;  // 0196: the cursor stays off the panel while the boot console is held
+ 	mmioWrite(reg, v);
+ 	if (gHdmiMirror)
+@@ -11735,7 +11777,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
+ 	gDalApt = gRouted && checkKernelArgument("-rmbdalapt") && checkKernelArgument("-rmbdalfb");  // 0162
+ 	gConOn = gDalApt && checkKernelArgument("-rmbconhold");  // 0196
+-	daldry::gConHold = gConOn && checkKernelArgument("-rmbdalpres");  // the hold ends with the presenter's flip: without it only the seed
++	daldry::gConHold = daldry::gConCurHold = gConOn && checkKernelArgument("-rmbdalpres");  // the hold ends with the presenter's flip: without it only the seed
+ 	gConArmed = conNs();
+ 	LOG("conhold: %s",
+ 	    !gConOn ? "off"
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 7b3ec82..6ba3d41 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1312,7 +1312,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0200, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0201, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

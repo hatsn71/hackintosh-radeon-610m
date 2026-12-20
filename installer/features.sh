@@ -56,6 +56,15 @@
 #   scfast     -rmbscfast     0180  with dalscflip: Apple's flips and cursor do not wait 2 s after a mode switch (step 5)
 #   nogop      -rmbnogop      0181  with gopoff: no spare gopfb for what Apple has; what fails is asked of Apple again, if Apple's part
 #                                   stops for good the picture stands still until a restart (step 5)
+#   gfxcap     rmbgfxcapbatt=1400 0183  GFXCLK DPM maximum capped on battery (MHz; bare or out-of-range = 1400)
+#   quiet      -rmbquiet      0188  skip per-event debug logs (passes, cursor images, brightness, stats); errors stay
+#   efiboot    -rmbefiboot    0195  with dalfb: fb 0's boot display through Apple's initializeBootDisplay (the kext's emulation is
+#                                   the way back when Apple's function declines); not tested on the hardware
+#   bootdiag   -rmbdalbootdiag 0194 log the register writes that can change the panel's picture, boot's first 25 s
+#   lenkeys    -rmbnolenkeys  0194  Fn brightness keys of the V14 G4 AMN (ACPI / Lenovo WMI notifies -> F14 / F15); on unless
+#                                   this switch is present; rmblenkeys=<down>,<up> names the two WMI key values
+#   conhold    -rmbconhold    0201  with dalapt, dalfb, dalpres and gopflip: no black gap in the boot, the firmware's picture stays
+#                                   on the panel until WindowServer has one (in the kext since 0196, right since 0201)
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -100,6 +109,12 @@ feature_arg() {
     gopoff) echo "-rmbgopoff 179" ;;
     scfast) echo "-rmbscfast 180" ;;
     nogop) echo "-rmbnogop 181" ;;
+    gfxcap) echo "rmbgfxcapbatt=1400 183" ;;
+    quiet) echo "-rmbquiet 188" ;;
+    efiboot) echo "-rmbefiboot 195" ;;
+    bootdiag) echo "-rmbdalbootdiag 194" ;;
+    lenkeys) echo "-rmbnolenkeys 194 1" ;;  # third field 1: the arg turns the feature off
+    conhold) echo "-rmbconhold 201" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -112,14 +127,14 @@ while [ $# -gt 0 ]; do
     --kext) NEWKEXT=$2; shift ;;
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^# in ~\/Radeon610M-kexts/p' "$0"; exit 0 ;;
     dal) for d in $DAL; do FEATS+=("$d"); done ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
   shift
 done
-[ -n "$MODE" ] || { sed -n '2,62p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,/^# in ~\/Radeon610M-kexts/p' "$0"; exit 2; }
 case "$MODE" in on|off) [ ${#FEATS[@]} -gt 0 ] || { echo "name at least one feature (see --help)"; exit 2; } ;; esac
 
 step() { printf '\n== %s\n' "$*"; }
@@ -156,14 +171,17 @@ label_num() {  # "kext patch 00NN" -> NN (0 if unknown)
 }
 get_args() { /usr/libexec/PlistBuddy -c "Print :NVRAM:Add:$BOOTGUID:boot-args" "$CONFIG" 2>/dev/null || true; }
 has() { local a; for a in $1; do [ "$a" = "$2" ] && return 0; done; return 1; }
+state() {  # $1 = 1 when the feature's arg switches it off, $3 = the kext that has it
+  if [ "$1" = 1 ]; then [ "$HAVE" -ge "$3" ] || { echo "not in this kext"; return; }; has "$ARGS" "$2" && echo off || echo on; else has "$ARGS" "$2" && echo on || echo off; fi
+}
 
 ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor wifilog gopflip cppc hdmiout $DAL agdctrace; do
-  read -r a n <<<"$(feature_arg $f)"
-  printf '   %-10s %-14s %s\n' "$f" "$a" "$(has "$ARGS" "$a" && echo on || echo off)"
+for f in hwcursor wifilog gopflip cppc hdmiout $DAL gfxcap quiet efiboot bootdiag lenkeys conhold agdctrace; do
+  read -r a n inv <<<"$(feature_arg $f)"
+  printf '   %-10s %-18s %s\n' "$f" "$a" "$(state "${inv:-0}" "$a" "$n")"
 done
 echo "   (video decode: bash $HERE/vcn-test.sh status; CPU idle: bash $HERE/power-mendocino.sh status)"
 [ "$MODE" = status ] && exit 0
@@ -179,13 +197,17 @@ fi
 
 NEED=0; NEW=$ARGS
 for f in "${FEATS[@]}"; do
-  read -r a n <<<"$(feature_arg "$f")"
-  if [ "$MODE" = on ]; then
+  read -r a n inv <<<"$(feature_arg "$f")"
+  ON=$MODE
+  if [ "${inv:-0}" = 1 ]; then  # an off switch: 'on' takes the arg out, 'off' puts it in
+    if [ "$MODE" = on ]; then ON=off; else ON=on; fi
+  fi
+  if [ "$ON" = on ]; then
     has "$NEW" "$a" || NEW="$NEW $a"
-    [ "$n" -gt "$NEED" ] && NEED=$n
   else
     NEW=$(for x in $NEW; do [ "$x" = "$a" ] || printf '%s ' "$x"; done)
   fi
+  if [ "$MODE" = on ] && [ "$n" -gt "$NEED" ]; then NEED=$n; fi  # only a feature switched on needs the kext that has it
 done
 NEW=$(echo $NEW)
 
