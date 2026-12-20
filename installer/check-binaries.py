@@ -36,8 +36,11 @@ FB = "com.apple.kext.AMDRadeonX6000Framebuffer"
 ACCEL = "com.apple.kext.AMDRadeonX6000"
 HWLIBS = "com.apple.kext.AMDRadeonX6000HWLibs"
 HWSERV = "com.apple.kext.AMDRadeonX6000HWServices"
+# The kexts kern_start.cpp names in kexts[] (their symbols are solved at run time, none is patched).
 OTHERS = ["com.apple.driver.AppleBacklight", "com.apple.iokit.IOPCIFamily", "com.apple.kernel",
-          "com.apple.AppleGraphicsDeviceControl", "com.apple.driver.usb.AppleUSBXHCI"]
+          "com.apple.AppleGraphicsDeviceControl", "com.apple.driver.usb.AppleUSBXHCI",
+          "com.apple.driver.AppleBacklightExpert", "com.apple.iokit.IOGraphicsFamily",
+          "com.apple.iokit.IOAcceleratorFamily2", "com.apple.iokit.IOACPIFamily"]
 REQUIRED = (HWLIBS, FB, ACCEL, HWSERV, "com.apple.iokit.IOPCIFamily", "com.apple.kernel")
 
 # --------------------------------------------------------------------- Mach-O fileset (KC)
@@ -237,6 +240,8 @@ def check_symbols(where, source):
     names = set()
     for f in glob.glob(os.path.join(source, "*.cpp")):
         names.update(re.findall(r'"(_[A-Za-z0-9_]+)"', open(f, encoding="utf-8", errors="replace").read()))
+    # "_WDG", "_WED", ... are ACPI method names the code evaluates, not kernel symbols.
+    names = {n for n in names if not re.match(r"^_[A-Z0-9]{1,4}$", n)}
     every = set()
     for bid, kc in where.items():
         every.update(kc.symbols(bid))
