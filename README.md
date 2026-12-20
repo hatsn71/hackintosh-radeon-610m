@@ -26,7 +26,7 @@ The driver now runs on **macOS Tahoe 26.7.3 (`25G342`)** as well, with Metal and
 
 Out of the box, macOS ships zero support for AMD Mendocino (`GC 10.3.7`): `ioreg -c IOAccelerator` comes up empty, no Apple kext matches `0x1506`, and existing community AMD APU efforts — such as NootedRed (Vega) and Radeonized for the 680M ([`src/common/rb_gpuname.h:57`](https://github.com/FranciumOS-org/Radeonized/blob/a5399fe1f3f0338dce3996c6638e78822c5d942c/src/common/rb_gpuname.h#L57-L58)) — do not support the 610M.
 
-This project applies a **181-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
+This project applies a **200-patch series** on top of **RembrandtGfx** (a [Lilu](https://github.com/acidanthera/Lilu) kernel plugin) to adapt Apple's **Navi 23** graphics stack (`AMDRadeonX6000`, `AMDRadeonX6000Framebuffer`, `AMDRadeonX6000HWLibs`, and the user-space Metal driver) at runtime to Mendocino's much smaller silicon — discovered boot by boot by cross-checking live hardware measurements against Linux `amdgpu`, Mesa, and Apple binary disassembly.
 
 ### What Works
 
@@ -142,7 +142,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** There are **181 patch files** (`0001`–`0182`, no `0052`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; `0182` logs its own number. See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** There are **200 patch files** (`0001`–`0201`, no `0052`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number. See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -156,7 +156,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **GPU-Composited Internal Display** (`AGDC`, `OTG0` timings, `HUBP0` linear page-flip; `WindowServer` ~3% CPU) | ✅ | **`0037–0041`** |
 | Live GPU clocks in `PerformanceStatistics` (`Core Clock(MHz)`, `Memory Clock(MHz)` for `ioreg`, Stats, iStat Menus) | ✅ | `0054` |
 | GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware; code removed in `0182`) | ❌ | `0053` |
-| GFXCLK capped on battery (`rmbgfxcapbatt=1400`: PMFW `SetSoftMaxGfxClk`, 1900 MHz restored on AC; verified 1400 MHz / 193 GFLOPS battery vs 1900 MHz / 276 GFLOPS AC) | ✅ | tree `0183` |
+| GFXCLK capped on battery (`rmbgfxcapbatt=1400`: PMFW `SetSoftMaxGfxClk`, 1900 MHz restored on AC; verified 1400 MHz / 193 GFLOPS battery vs 1900 MHz / 276 GFLOPS AC) | ✅ | `0183` |
 | CPU-uploaded textures (striped Finder icons, broken text in Chrome/Electron) fixed: `pipeBankXor 0` in stage 3 | ✅ | patch `0057` |
 | Refresh rate from the panel's scan position (`60.01 Hz`) and vblank locked to it | ✅ | patch `0058` |
 | **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; on by default since `0072`) | ✅ | **`0055`, `0056`, `0060`–`0069`, `0072`** |
@@ -239,7 +239,7 @@ OpenCore (EFI/OC)
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
  │   ├─ hardware video: on by default since 0072 (-rmbnovcn = off)
  │   └─ optional: -rmbhwcursor, -rmbhdmiout and the -rmbdal* set (features.sh on hwcursor hdmiout dal)
- └─ Lilu + RembrandtGfx (181 patches over upstream 87a01b5)
+ └─ Lilu + RembrandtGfx (200 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
@@ -259,7 +259,7 @@ OpenCore (EFI/OC)
 | Path | Contents |
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 181 patches in the series, applicable via `git am` onto upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 200 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, display boot diagnostics, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |

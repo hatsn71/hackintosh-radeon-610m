@@ -1,0 +1,148 @@
+From eeeb0ea75d2c8a930fd45b87b4ce7279444e3a6e Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:46:15 +0700
+Subject: [PATCH] RembrandtGfx: 0199, the DAL's polls answered while the scaled
+ modes are computed dry
+
+In the dry window the registers the DAL waits for (flip pending, MPCC
+idle) can never change, so each scaled mode waited until its timeouts.
+daldry::read answers them while scaleCompute runs: 6 to 13 ms a mode
+instead of about 600.
+
+Booted on 2026-12-20: released 4.0 s after the seed, the line remained.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 52 ++++++++++++++++++++++++++-------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 43 insertions(+), 11 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index a51ca10..6bda2b7 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -755,6 +755,7 @@ struct PollNote {
+ 	uint32_t hw, n, us, prev;
+ };
+ bool gPollOn;
++uint32_t gDryDone;  // 0199: answers in place of the hardware
+ PollNote gPolls[12], gPauses[12];
+ uint32_t gPollsN, gPausesN, gPollHw, gPollC;
+ uint64_t gPollT0, gPollLast;
+@@ -790,11 +791,19 @@ void pollNote(uint32_t hw) {
+ 	gPollLast = now;
+ }
+ void pollStart() {
+-	gPollsN = gPausesN = gPollC = gPollHw = 0;
++	gPollsN = gPausesN = gPollC = gPollHw = gDryDone = 0;
+ 	gPollLast = mach_absolute_time();
+ 	gPollOn = true;
+ }
++void pollStop() {
++	gPollOn = false;
++	uint32_t us = pollUs(gPollLast, mach_absolute_time());
++	if (us >= 5000)
++		pollAdd(gPauses, gPausesN, ~0u, gPollHw, 1, us);  // 0199: after the last read
++	pollEnd();
++}
+ void pollLog(const char *who) {
++	LOG("%s: %u answers in place of the hardware", who, gDryDone);
+ 	for (uint32_t i = 0; i < gPollsN; i++)
+ 		LOG("%s: waited for hw %x: %u reads, %u us", who, gPolls[i].hw, gPolls[i].n, gPolls[i].us);
+ 	for (uint32_t i = 0; i < gPausesN; i++)
+@@ -803,8 +812,28 @@ void pollLog(const char *who) {
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
+ bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	OSIncrementAtomic(&gReads);
+-	if (gPollOn)
++	if (gPollOn) {
+ 		pollNote(hw);
++		// Patch 0199: what a dry setDisplayMode waited for in vain, 100000 turns each (0198, and the 26.7.3 framebuffer kext
++		// disassembled): HUBP0's flip, pending as long as DCSURF_FLIP_CONTROL says so or SURFACE_EARLIEST_INUSE is not the
++		// address the DAL asked for (0.3 to 0.4 s), and MPCC_STATUS of the MPCC it took out of the tree (0.2 s). Nothing it
++		// writes in here reaches the hardware, which goes on with the picture it has. The answer is what it would read if it had.
++		if ((hw == 0x3ae5 && get(0x3aca, v)) || (hw == 0x3ae6 && get(0x3acb, v))) {
++			gDryDone++;
++			OSIncrementAtomic(&gHits);
++			return true;
++		}
++		if (hw == 0x3adb && get(hw, v)) {
++			v &= ~0x100u;  // SURFACE_FLIP_PENDING
++			OSIncrementAtomic(&gHits);
++			return true;
++		}
++		if (hw == 0x900d) {
++			v = (mmioRead(hw) & ~2u) | 1u;  // MPCC_IDLE, not MPCC_BUSY
++			gDryDone++;
++			return true;
++		}
++	}
+ 	if (gPres && presReg(hw))
+ 		return false;  // 0155: what the presenter writes for real it also reads for real
+ 	if (gCurWin && curReg(hw))
+@@ -5474,7 +5503,7 @@ void scaleTick(uint32_t tick) {
+ // the DAL's DMCUB buffers in the firmware console's memory, is not copied along.
+ bool gConOn, gConCarve;  // gConCarve: the carve-out was seen to be the memory the BAR shows
+ volatile uint32_t gConKept, gConSurfaces, gConLooks;  // flips kept off the panel (both paths), surfaces among them, blank looks
+-volatile uint64_t gConArmed, gConFirst, gConLookAt;
++volatile uint64_t gConArmed, gConFirst, gConLookAt, gConPic;  // gConPic (0199): the first surface that is not blank was seen
+ uint64_t gConLast, gConMc, gConHi;
+ volatile bool gConSeeded, gConLog;
+ const char *gConWhy;
+@@ -5686,11 +5715,14 @@ void conLook() {
+ 		why = gConSeeded ? "25 s after the seed" : "25 s without Apple's screen";
+ 	else if (gConKept && now > gConFirst && now - gConFirst > 15000000000ULL)
+ 		why = "15 s after the first flip held";
+-	else if (gConKept && last && gPresOn && now - gConLookAt >= 40000000ULL) {
++	else if (gConKept && last && (gPresOn || (gConCarve && !gConPic)) && now - gConLookAt >= 40000000ULL) {
+ 		gConLookAt = now;
+-		if (conBlank(last))
++		bool blank = conBlank(last);
++		if (blank)
+ 			gConLooks = gConLooks + 1;
+-		else
++		else if (!gConPic && gConCarve)
++			gConPic = now;  // 0199: only noted: how long the presenter's start keeps a picture that is there off the panel
++		if (gPresOn && !blank)
+ 			why = gConCarve ? "the newest surface is not blank" : "Apple's presenter is live, its surfaces cannot be looked at";
+ 	}
+ 	if (!why)
+@@ -5874,9 +5906,10 @@ void tickThread(void *, wait_result_t) {
+ 		gTicks++;
+ 		if (gConLog) {  // 0196
+ 			gConLog = false;
+-			LOG("conhold: released (%s): %u flips kept off the panel, %u changes of surface, %u blank looks, %llu ms after the seed; HUBP0 at %x_%08x, "
++			LOG("conhold: released (%s): %u flips kept off the panel, %u changes of surface, %u blank looks, %llu ms after the seed (the first flip after %llu ms, the first picture after %llu ms); HUBP0 at %x_%08x, "
+ 			    "cursor CONTROL %x, CNVC %x",
+-			    gConWhy, gConKept, gConSurfaces, gConLooks, (conNs() - gConArmed) / 1000000, mmioRead(0x3acb), mmioRead(0x3aca), mmioRead(0x3b38), mmioRead(0x41b1));
++			    gConWhy, gConKept, gConSurfaces, gConLooks, (conNs() - gConArmed) / 1000000, gConFirst > gConArmed ? (gConFirst - gConArmed) / 1000000 : 0,
++			    gConPic > gConArmed ? (gConPic - gConArmed) / 1000000 : 0, mmioRead(0x3acb), mmioRead(0x3aca), mmioRead(0x3b38), mmioRead(0x41b1));
+ 		}
+ 		if (daldry::gConHold)  // 0196, 0197
+ 			conLook();
+@@ -6383,8 +6416,7 @@ uint32_t scaleCompute(void *fb, uint32_t w, uint32_t h) {
+ 		gRawThr = current_thread();
+ 		daldry::pollStart();  // 0198
+ 		r = reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOIndex)>(gfbOrgSetMode)(fb, Id, 1);
+-		daldry::gPollOn = false;
+-		daldry::pollEnd();
++		daldry::pollStop();
+ 		gRawThr = nullptr;
+ 		for (size_t i = 0; i < arrsize(keys); i++)  // gopfb's layout back at once (0028b)
+ 			if (old[i])
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 419a2db..7ac5e6d 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1312,7 +1312,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0198, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0199, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

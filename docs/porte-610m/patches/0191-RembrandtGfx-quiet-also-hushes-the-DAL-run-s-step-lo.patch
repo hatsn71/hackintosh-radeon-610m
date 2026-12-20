@@ -1,0 +1,110 @@
+From fbaf374e17cc8d90acbaf6c3a6d0c053cfac9bc7 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:04:25 +0700
+Subject: [PATCH] RembrandtGfx: quiet also hushes the DAL run's step logs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The DAL run is not skippable — its mode set configures the pipe under
+Apple's path and its powerUp initializes the DAL state the live pieces
+consume — so quiet now keeps the work and drops the narration: the
+step start/result lines (results still log on failure), the 1000-write
+progress, and the enableController banner. The summary and every error
+stay.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 23 +++++++++++++++--------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 859964b..e1e6a65 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -1050,7 +1050,7 @@ void write(uint32_t kind, uint32_t dal, uint32_t hw, uint32_t val, void *ra) {
+ 		gRec[i] = {ms(), kind, dal, hw, cur, val, out, callerOffFwd(ra)};
+ 	else
+ 		OSIncrementAtomic(&gRecLost);
+-	if ((i + 1) % 1000 == 0)
++	if (!quiet() && (i + 1) % 1000 == 0)
+ 		LOG("daldry: +%u ms, %u writes so far (last %x -> hw %x = %x)", ms(), i + 1, dal, hw, val);
+ }
+ // DMUB inbox-1 commands between the DAL's old and new WPTR, from the ring the DAL set CW4 to.
+@@ -2678,7 +2678,8 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	path[PathSlot0SeamlessBit] |= 1;  // 0130
+ 	LOG("daldry: display path: fb 0, 1 display on link 0 (connected %u), updateDisplayPathTiming = %x", conn, ru);
+ 	uint32_t w0 = gRecN, c0 = gCmds, t0 = ms();
+-	LOG("daldry: step setDisplayMode from w%u at +%u ms", w0, t0);
++	if (!quiet())
++		LOG("daldry: step setDisplayMode from w%u at +%u ms", w0, t0);
+ 	gSp0 = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+ 	gSpMax = 0;
+ 	gSpWatch = true;
+@@ -2687,7 +2688,8 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	gLive = 0;
+ 	gSpWatch = false;
+ 	LOG("daldry: setDisplayMode wrote %u registers to the hardware; deepest stack below its frame %u bytes", gLiveN, gSpMax);
+-	LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
++	if (!quiet() || rs)
++		LOG("daldry: step setDisplayMode = %x after %u ms, writes w%u..w%u, %u DMUB commands", rs, ms() - t0, w0, gRecN, gCmds - c0);
+ 	gSum.setMode = rs, gSum.setModeMs = ms() - t0, gSum.w0 = w0, gSum.w1 = gRecN, gSum.live = gLiveN;  // 0137
+ 	if (rs == 0 && *reinterpret_cast<uint16_t *>(path + 0x754)) {
+ 		// 0101: the flip path. AmdDalHelper::updateSurfaceInfo(plane, path) = DAL interface vt 0x180 with an
+@@ -2701,11 +2703,13 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 			uint32_t rp = reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gPrepPlane)(dal, path, pl);
+ 			LOG("daldry: plane: prepareDalDisplaySurfaceParameters = %x, address %llx", rp, *reinterpret_cast<uint64_t *>(pl + 8));
+ 			uint32_t w1 = gRecN, c1 = gCmds, t1 = ms();
+-			LOG("daldry: step updateSurfaceInfo from w%u at +%u ms", w1, t1);
++			if (!quiet())
++				LOG("daldry: step updateSurfaceInfo from w%u at +%u ms", w1, t1);
+ 			gLive = LiveClasses;
+ 			uint32_t ru = rp ? 0xdead : reinterpret_cast<uint32_t (*)(uint64_t, uint8_t *, uint8_t *)>(gUpdPlane)(dal, pl, path);
+ 			gLive = 0;
+-			LOG("daldry: step updateSurfaceInfo = %x after %u ms, writes w%u..w%u, %u DMUB commands", ru, ms() - t1, w1, gRecN, gCmds - c1);
++			if (!quiet() || ru)
++				LOG("daldry: step updateSurfaceInfo = %x after %u ms, writes w%u..w%u, %u DMUB commands", ru, ms() - t1, w1, gRecN, gCmds - c1);
+ 			gSum.upd = ru;  // 0137
+ 			IOFree(pl, 0x200);
+ 		}
+@@ -2777,9 +2781,11 @@ void run() {
+ 		// mode from AmdBootModeParser checked against the links).
+ 		auto step = [&](const char *name, mach_vm_address_t fn) {
+ 			uint32_t w0 = gRecN, t0 = ms();
+-			LOG("daldry: step %s from w%u at +%u ms", name, w0, t0);
++			if (!quiet())
++				LOG("daldry: step %s from w%u at +%u ms", name, w0, t0);
+ 			uint32_t rr = fn ? reinterpret_cast<uint32_t (*)(uint64_t)>(fn)(ctrl) : 0xdead;
+-			LOG("daldry: step %s = %x after %u ms, writes w%u..w%u", name, rr, ms() - t0, w0, gRecN);
++			if (!quiet())
++				LOG("daldry: step %s = %x after %u ms, writes w%u..w%u", name, rr, ms() - t0, w0, gRecN);
+ 			return rr;
+ 		};
+ 		gSum.links = step("setupLinks", gSetupLinks);  // 0137: kept
+@@ -10991,7 +10997,8 @@ void dalFbEarly() {
+ 		return;
+ 	tried = true;
+ 	gEarly = true;
+-	LOG("daldry: -rmbdalfb: running inside fb 0's enableController (before IOFramebuffer opens it)");
++	if (!quiet())
++		LOG("daldry: -rmbdalfb: running inside fb 0's enableController (before IOFramebuffer opens it)");
+ 	run();
+ 	if (gLastPath)
+ 		dalAppleFbSetup();
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index f89e92b..2b9e775 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1309,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0190, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0191, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

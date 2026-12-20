@@ -1,0 +1,94 @@
+From 1a0eb5e27e721cc5243bbd439ba9e2907c1f0b78 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:43:51 +0700
+Subject: [PATCH] RembrandtGfx: the disklog drops macOS' own chatter too
+
+Quiet took the kext's per-event lines out, but 2.5k lines an evening
+still came from macOS itself: the wifi filter missed LQM-WiFi (its
+pattern was all-caps), and the sandbox denies, non-fatal AMFI notes,
+PMRD assertions, ACMTRM, tx_flush, the skywalk connection summaries and
+the code-signature page-shift note repeat forever through
+console_write. The console filter drops them now, but never a line that
+carries RembrandtGfx, panic, Mendocino or disklog text.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/disklog.cpp    | 29 ++++++++++++++++++++++++++---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index 3c567c4..ba35d45 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -142,6 +142,15 @@ bool wifiNoise(const char *l, int n) {
+ 				return true;
+ 		return false;
+ 	};
++	// 0188: the wifi filter missed the mixed-case spelling, and the network summaries chatter too.
++	static const char *const pats188[] {"LQM-WiFi", "connection_summary"};
++	for (auto p : pats188)
++		if (has(p)) {
++			for (auto k : keep)
++				if (has(k))
++					return false;
++			return true;
++		}
+ 	for (auto p : pats)
+ 		if (has(p)) {
+ 			for (auto k : keep)
+@@ -322,14 +331,26 @@ mach_vm_address_t orgConsoleWrite, orgOsLogWithArgs;
+ 
+ void wrapConsoleWrite(const char *buf, int len) {
+ 	if (buf && len > 0) {
+-		static const char *const drop[] {"\"AppleKeyStore\"", "**** [IOBluetooth"};
++		// 0188: the sandbox denies, non-fatal AMFI and the power/network chatter repeat forever; the
++		// kext's own lines and panics are never dropped (0187's lost log tail taught that).
++		static const char *const drop[] {"\"AppleKeyStore\"", "**** [IOBluetooth", "Sandbox", "AMFI: [non-fatal]",
++			"ACMTRM", "PMRD:", "tx_flush", "disallowing unsupported code signature", "connection_summary", "LQM-WiFi"};
++		static const char *const keep[] {"RembrandtGfx", "panic", "Mendocino", "disklog"};
+ 		for (auto pat : drop) {
+ 			int m = static_cast<int>(strlen(pat));
+ 			for (int i = 0; i + m <= len; i++)
+-				if (!strncmp(buf + i, pat, m))
+-					return;
++				if (!strncmp(buf + i, pat, m)) {
++					for (auto k : keep) {
++						int km = static_cast<int>(strlen(k));
++						for (int j = 0; j + km <= len; j++)
++							if (!strncmp(buf + j, k, km))
++								goto pass;
++					}
++					return;  // drop: a noise pattern matched and nothing kept it
++				}
+ 		}
+ 	}
++pass:
+ 	FunctionCast(wrapConsoleWrite, orgConsoleWrite)(buf, len);
+ }
+ 
+@@ -340,6 +361,8 @@ void wrapOsLogWithArgs(void *oslog, uint32_t type, const char *fmt, void *args,
+ 			"operation %s(sel:",
+ 			"**** [IOBluetooth",
+ 			"\"AppleKeyStore\"",
++			"Sandbox", "AMFI: [non-fatal]", "ACMTRM", "PMRD:", "tx_flush",
++			"disallowing unsupported code signature", "connection_summary", "LQM-WiFi",
+ 		};
+ 		for (auto pat : drop)
+ 			if (strstr(fmt, pat))
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index f563cc3..e293a8f 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1309,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0188, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0189, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

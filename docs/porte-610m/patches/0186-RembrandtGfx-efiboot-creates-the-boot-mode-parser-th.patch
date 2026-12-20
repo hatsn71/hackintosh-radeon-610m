@@ -1,0 +1,105 @@
+From 22619d3cc58b0571342777ad11c40c575adaa29f Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:11:26 +0700
+Subject: [PATCH] RembrandtGfx: efiboot creates the boot mode parser the
+ blocked init skipped
+
+The route was fine, readEfiBootData just never ran: only Apple's DAL init
+creates the parser, and stage 3 blocks that. The dry window now creates
+it itself (createBootModeParser into ctrl +0x7910, what getBootModeParser
+reads) right before establishBootDisplay, so its init chain runs
+readEfiBootData (the wrap injects) and parseEfiBootData. The wrap also
+logs its calls now.
+
+the ctrl arg is an integer in the dry window, cast it:
+
+efiboot's wrap reports every path and drops the armed gate:
+
+The wrap fired and went silent: the stage/armed gate may have eaten it
+25 ms after the preflight, and an already-present property or a missing
+controller said nothing. Every path logs now, and the armed gate is gone
+(a registry property is inert on its own).
+
+getProperty returns OSObject, log the class not the length:
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 25 +++++++++++++++++++++++--
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index afa412f..3dcbc3c 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2522,6 +2522,7 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ namespace {
+ namespace daldry {
+ mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify, gPrepPlane, gUpdPlane;
++mach_vm_address_t gCreateBootParser;  // 0184: AmdBootModeParser::createBootModeParser, for the parser the blocked init never made
+ mach_vm_address_t gAddMode, gPopSave;  // 0134: AmdTimingList::addMode, populateAndSaveDisplayModeInformation
+ uint8_t *gLastPath;                    // 0134: the display path of this boot's mode set
+ bool gDone;
+@@ -2770,6 +2771,18 @@ void run() {
+ 		};
+ 		gSum.links = step("setupLinks", gSetupLinks);  // 0137: kept
+ 		gSum.detect = step("detectAllDisplays", gDetectAll);
++		// rmb-efiboot (patch 0184): Apple's blocked init never creates the boot mode parser; create it
++		// here the way establishBootDisplay expects (ctrl +0x7910, getBootModeParser reads it). Its init
++		// runs readEfiBootData (our wrap injects ATY,EFIBootMode) and parseEfiBootData, so the boot
++		// display below adopts the GOP's panel instead of bailing e00002f0.
++		if (checkKernelArgument("-rmbefiboot")) {
++			auto parser = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910);
++			if (!parser && gCreateBootParser) {
++				parser = reinterpret_cast<void *(*)(void *)>(gCreateBootParser)(reinterpret_cast<void *>(ctrl));
++				*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910) = parser;
++				LOG("efiboot: parser %s at ctrl +0x7910", parser ? "created" : "FAILED to create");
++			}
++		}
+ 		gSum.boot = step("establishBootDisplay", gBootDisplay);
+ 	}
+ 	if (r == 0)
+@@ -2842,6 +2855,9 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gBootDisplay = patcher.solveSymbol(index, "__ZN34AMDRadeonX6000_AmdRadeonController20establishBootDisplayEv", address, size);
+ 	patcher.clearError();
++	daldry::gCreateBootParser = patcher.solveSymbol(index,
++	    "__ZN32AMDRadeonX6000_AmdBootModeParser20createBootModeParserEP35AMDRadeonX6000_IAmdRadeonController", address, size);
++	patcher.clearError();
+ 	daldry::gInitPath = patcher.solveSymbol(index, "__ZN18AmdTimingUtilities21initializeDisplayPathEhP16AmdFbDisplayPath", address, size);
+ 	patcher.clearError();
+ 	daldry::gUpdateTiming = patcher.solveSymbol(index,
+@@ -11215,10 +11231,15 @@ mach_vm_address_t gOrgReadEfiBootData;
+ bool gEfiBootDone;
+ 
+ uint64_t wrapReadEfiBootData(void *parser) {
+-	if (rmbStage() == 3 && rmbStage3Armed() && checkKernelArgument("-rmbefiboot") && !gEfiBootDone) {
++	if (!gEfiBootDone && checkKernelArgument("-rmbefiboot")) {
+ 		gEfiBootDone = true;
+ 		auto ctrl = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(parser) + 0x18);
+-		if (ctrl && !reinterpret_cast<IORegistryEntry *>(ctrl)->getProperty("ATY,EFIBootMode")) {
++		auto existing = ctrl ? reinterpret_cast<IORegistryEntry *>(ctrl)->getProperty("ATY,EFIBootMode") : nullptr;
++		if (!ctrl)
++			LOG("efiboot: no controller at parser+0x18, not injected");
++		else if (existing)
++			LOG("efiboot: ATY,EFIBootMode already present (%s), not injected", existing->getMetaClass()->getClassName());
++		else {
+ 			uint8_t r[0x203] {};
+ 			auto w32 = [&r](uint32_t o, uint32_t v) { memcpy(r + o, &v, 4); };
+ 			constexpr uint32_t D = 0x34C0;  // OTG0 (dcn_3_1_6_offset.h)
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index d692ea4..eb3934d 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1309,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0185, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0186, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

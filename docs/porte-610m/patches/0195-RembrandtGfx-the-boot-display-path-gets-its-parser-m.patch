@@ -1,0 +1,255 @@
+From ede7a883a0329c53793bb4f6d870c135c61bdc98 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:50:12 +0700
+Subject: [PATCH] RembrandtGfx: the boot-display path gets its parser made, the
+ boot log's first lines printed late
+
+Boot 1 of 0194 (V14 G4 AMN, Tahoe 26.7.3, -rmbefiboot off) came up
+clean, and showed two things the log had to tell.
+
+initializeBootDisplay asks the controller's boot mode parser which
+framebuffer is the console, and the controller has none: nothing in
+Apple's start makes one on this platform. 0194 had dropped the only
+code that made it along with the hook, so -rmbefiboot would have
+refused for want of a parser. It is made again, without the hook and
+without the property: createBootModeParser allocates and runs
+initWithController, which reads the registry, finds no boot data on a
+hackintosh and returns true all the same. The object stays; the
+controller's pointer goes back to 0 once Apple's function has run, so
+no other Apple code sees a parser it never had.
+
+The brightness keys work through the ACPI notifies after all: the
+firmware tells LCD 0x86 / 0x87 (and VPC0 0x80), F14 / F15 go to
+VoodooPS2Keyboard, and macOS steps its own curve (measured: f9, 144,
+197, 1e7, 243, 2b0, 333). The listener's start is long before the disk
+log begins (the kernel's buffer has wrapped by the 11th second), so
+its lines are collected and printed 30 s in.
+
+bootdiag: the cap of 400 was spent on the brightness ramp's lock
+toggles by +22.2 s. The backlight lock register leaves the timeline
+and the cap is 1000. What the boot changes on the panel's picture is
+now known: the DAL mode set at +14.35 s (alpha and expansion mode in
+the formatter, spatial dither, the colour module taken out of bypass,
+the scaler bypassed, fetch parameters and watermarks, the MPC mode,
+the DP stream control) and the ramp from +21.4 s; nothing in between.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 36 +++++++++++++++++++++-----
+ src/RembrandtGfx/hotkeys.cpp    | 46 +++++++++++++++++++++++++++------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 3 files changed, 69 insertions(+), 15 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 4251e0e..172ea47 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2536,6 +2536,7 @@ namespace {
+ namespace daldry {
+ mach_vm_address_t gPowerUp, gSetupLinks, gDetectAll, gBootDisplay, gInitPath, gUpdateTiming, gSetMode, gOrgNotify, gPrepPlane, gUpdPlane;
+ mach_vm_address_t gInitBootDisplay;  // 0194: AmdRadeonFramebuffer::initializeBootDisplay, Apple's own boot-display state (-rmbefiboot)
++mach_vm_address_t gCreateBootParser;  // 0195: AmdBootModeParser::createBootModeParser, for the parser the controller does not have here
+ // 0194 (-rmbdalbootdiag): what the boot mode set changed on the scanout. Every DAL write of the run is in the
+ // record (the register, its value before, the value written); the live ones that changed a register are listed
+ // per class here, in a text the summary thread prints once the disk log runs (the run is before it, 0137).
+@@ -2906,6 +2907,8 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	patcher.clearError();
+ 	daldry::gInitBootDisplay = patcher.solveSymbol(index, "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer21initializeBootDisplayEv", address, size);
+ 	patcher.clearError();
++	daldry::gCreateBootParser = patcher.solveSymbol(index, "__ZN32AMDRadeonX6000_AmdBootModeParser20createBootModeParserEP35AMDRadeonX6000_IAmdRadeonController", address, size);
++	patcher.clearError();
+ 	daldry::gBootDiag = checkKernelArgument("-rmbdalbootdiag");
+ 	daldry::gInitPath = patcher.solveSymbol(index, "__ZN18AmdTimingUtilities21initializeDisplayPathEhP16AmdFbDisplayPath", address, size);
+ 	patcher.clearError();
+@@ -2948,8 +2951,9 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+ 	    daldry::gOrgNotify ? "routed" : "NOT routed", daldry::gPrepPlane ? "found" : "MISSING", daldry::gUpdPlane ? "found" : "MISSING");
+ 	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
+-	LOG("daldry: -rmbefiboot: AmdRadeonFramebuffer::initializeBootDisplay %s; -rmbdalbootdiag %s",
+-	    daldry::gInitBootDisplay ? "found" : "NOT found (the emulation alone runs)", daldry::gBootDiag ? "on" : "off");
++	LOG("daldry: -rmbefiboot: AmdRadeonFramebuffer::initializeBootDisplay %s, AmdBootModeParser::createBootModeParser %s; -rmbdalbootdiag %s",
++	    daldry::gInitBootDisplay ? "found" : "NOT found (the emulation alone runs)", daldry::gCreateBootParser ? "found" : "NOT found (no parser: the emulation alone runs)",
++	    daldry::gBootDiag ? "on" : "off");
+ 	thread_t t;
+ 	if (kernel_thread_start(daldry::summary, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+@@ -11042,6 +11046,13 @@ void dalAppleFbSetup() {
+ // only depth the stub takes; gAppleFb0 is set for the call, the stub asks for it. Runs in the dry window, so the
+ // link calls' writes are recorded. The function returns 0 either way: the flag tells. When Apple's did not take,
+ // the emulation rebuilds the state as before.
++// 0195: initializeBootDisplay wants the controller's parser (isConsoleDevice asks it for the console's index), and
++// the controller has none: nothing in Apple's start makes one on this platform (0184). createBootModeParser (0xbf7a790)
++// allocates 0xb18 bytes and runs initWithController (0xbf7a808: the super init, two controller pointers, the start-up
++// path cleared, readEfiBootData, which finds no boot data here and does not fail on it), and frees the object when
++// that returns false. No hook and no property any more: the parser is made the way a Mac without boot data makes it.
++// It stays allocated; the controller's pointer goes back to 0 after Apple's function ran, so no other Apple code
++// sees a parser it never had.
+ void dalBootDisplay() {
+ 	if (!checkKernelArgument("-rmbefiboot") || !daldry::gInitBootDisplay) {
+ 		dalAppleFbSetup();
+@@ -11052,10 +11063,20 @@ void dalBootDisplay() {
+ 	auto q = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint64_t *>(p + o) : 0ULL; };
+ 	auto d32 = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<volatile uint32_t *>(p + o) : 0u; };
+ 	uint64_t ctrl = rmbCtrl4a(), fb0 = q(ctrl, 0xc0), bmp = q(ctrl, 0x7910);
++	bool mine = false;
++	if (ctrl && !bmp && daldry::gCreateBootParser) {
++		bmp = reinterpret_cast<uint64_t (*)(uint64_t)>(daldry::gCreateBootParser)(ctrl);
++		mine = bmp != 0;
++		if (mine)
++			*reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910) = bmp;
++		LOG("efiboot: boot mode parser %s (createBootModeParser, no hook, no property)", mine ? "made" : "NOT made: it answered 0, the emulation runs");
++	}
+ 	uint8_t fbIdx = fb0 ? *reinterpret_cast<volatile uint8_t *>(fb0 + 0x1e0) : 0xff;
+ 	if (!ctrl || !fb0 || !bmp || !gLastPath || !gfbOrgCur) {
+ 		LOG("efiboot: refused: controller %d fb0 %d parser %d path %d originals %d: the emulation runs",
+ 		    !!ctrl, !!fb0, !!bmp, !!gLastPath, !!gfbOrgCur);
++		if (mine)
++			*reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910) = 0;
+ 		dalAppleFbSetup();
+ 		return;
+ 	}
+@@ -11082,6 +11103,8 @@ void dalBootDisplay() {
+ 	gAppleFb0 = true;
+ 	uint32_t r = reinterpret_cast<uint32_t (*)(void *)>(daldry::gInitBootDisplay)(reinterpret_cast<void *>(fb0));
+ 	daldry::gOn = false;
++	if (mine)  // 0195: the controller had no parser before and has none again
++		*reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(ctrl) + 0x7910) = 0;
+ 	uint16_t fl = *reinterpret_cast<volatile uint16_t *>(fb0 + 0x89a4);
+ 	bool took = (fl & 0x10) != 0;
+ 	LOG("efiboot: initializeBootDisplay = %x; fb 0 flags %x; the paths' mode %x / %x; %u writes recorded in it: Apple's state %s", r, fl,
+@@ -11130,16 +11153,17 @@ IOReturn displayGopFbEnable(void *fb) { return gopfb::enable(fb); }
+ 
+ // 0194 (-rmbdalbootdiag): the first 25 s of the boot, every write that changes a register the panel's picture is made
+ // of - Apple's DAL through the live window or this kext's, from the mode set or from anywhere else (mmio.cpp asks
+-// before each write). The presenter's per flip and per colour change registers are left out: they would fill the cap
+-// as soon as WindowServer flips.
++// before each write), 1000 lines at most. The presenter's per flip and per colour change registers are left out:
++// they would fill the cap as soon as WindowServer flips; so is the backlight's lock register, which the boot's
++// brightness ramp (about +21.4 s) toggles twice a step (0194's cap of 400 was spent on it by +22.2 s).
+ bool displayBootDiagReg(uint32_t hw) {
+-	if (!daldry::gBootDiag || daldry::gBootDiagN >= 400)
++	if (!daldry::gBootDiag || daldry::gBootDiagN >= 1000)
+ 		return false;
+ 	uint64_t ns = 0;
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+ 	if (ns > 25000000000ULL)
+ 		return false;
+-	if (hw == BlPwmCntl || hw == BlPwmLock || hw == 0x5001 || hw == 0x5046 || hw == daldry::Otg0Lock || (hw >= 0x9155 && hw <= 0x9158))
++	if (hw == BlPwmCntl || hw == 0x5001 || hw == 0x5046 || hw == daldry::Otg0Lock || (hw >= 0x9155 && hw <= 0x9158))
+ 		return true;  // the backlight PWM, OTG0's clock control and control, the update lock, MPCC0's mux
+ 	if (hw == 0x3aca || hw == 0x3acb || hw == 0x3adb || hw == 0x41ad || (hw >= 0x41ee && hw <= 0x41fa) || (hw >= 0x9100 && hw <= 0x9149) ||
+ 	    hw == 0x900c)
+diff --git a/src/RembrandtGfx/hotkeys.cpp b/src/RembrandtGfx/hotkeys.cpp
+index cbcef65..8b25522 100644
+--- a/src/RembrandtGfx/hotkeys.cpp
++++ b/src/RembrandtGfx/hotkeys.cpp
+@@ -81,6 +81,33 @@ int32_t gBusy[2];                     // a step thread running for the direction
+ volatile int32_t gAgain[2];           // a step asked for while that thread ran
+ int32_t gKeyLogs;
+ int32_t gLogN;
++// The disk log only keeps the kernel log from about the 11th second on (the buffer wraps before the disk is up),
++// and the listener starts long before that. Its lines are collected here and printed once the log runs.
++char gInitText[4096];
++int gInitLen;
++
++void note(const char *line) {
++	int room = static_cast<int>(sizeof(gInitText)) - gInitLen - 24;
++	int o = room > 0 ? snprintf(gInitText + gInitLen, static_cast<size_t>(room), "lenkeys: %s\n", line) : 0;
++	if (o > room - 1)
++		o = room - 1;
++	gInitLen += o < 0 ? 0 : o;
++}
++
++template <class... A>
++void notef(const char *fmt, A... a) {
++	char b[360];
++	snprintf(b, sizeof(b), fmt, a...);
++	note(b);
++}
++
++// 30 s in, when the disk log runs (as the daldry summary does).
++void hotkeysNoteFlush() {
++	IOSleep(30000);
++	for (char *p = gInitText, *nl; gInitLen && (nl = strchr(p, '\n')); p = nl + 1)
++		*nl = 0, LOG("%s", p);
++	gInitLen = 0;
++}
+ 
+ bool printable(uint8_t c) {
+ 	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+@@ -133,7 +160,7 @@ void parseWdg(Dev &d, OSData *wdg) {
+ 				guid[o++] = '-';
+ 		}
+ 		guid[o] = 0;
+-		LOG("lenkeys: %s _WDG[%u] %s object %02x%02x instances %u flags %x", d.name, i, guid, b[16], b[17], b[18], b[19]);
++		notef("%s _WDG[%u] %s object %02x%02x instances %u flags %x", d.name, i, guid, b[16], b[17], b[18], b[19]);
+ 		if (!(b[19] & 8) || d.blockN >= arrsize(d.blocks))
+ 			continue;
+ 		// An expensive event block does not collect until WE<notify>(1) switches it on. Only the
+@@ -145,7 +172,7 @@ void parseWdg(Dev &d, OSData *wdg) {
+ 			IOReturn r = evaluate(d, we, 1, true, &res);
+ 			if (res)
+ 				res->release();
+-			LOG("lenkeys: %s %s(1) -> %x", d.name, we, r);
++			notef("%s %s(1) -> %x", d.name, we, r);
+ 		}
+ 		Block &blk = d.blocks[d.blockN];
+ 		blk.notify = b[16];
+@@ -165,7 +192,7 @@ void parseWdg(Dev &d, OSData *wdg) {
+ 		}
+ 		if (found)
+ 			memcpy(blk.query, found, sizeof(blk.query));
+-		LOG("lenkeys: %s event block %02x: %s", d.name, blk.notify, found ? found : "no query method, logged without data");
++		notef("%s event block %02x: %s", d.name, blk.notify, found ? found : "no query method, logged without data");
+ 		d.blockN++;
+ 	}
+ }
+@@ -325,10 +352,12 @@ void initThread(void *, wait_result_t) {
+ 			gDown = ~0ull;
+ 		}
+ 	}
+-	LOG("lenkeys: %s; WMI key values down %llx, up %llx (rmblenkeys=<down>,<up>[,<offset>]), value offset %u; WMI data read %s",
+-	    on ? "on (-rmbnolenkeys = off)" : "off", gDown, gUp, gOffset, gEvaluate ? "ready" : "off: IOACPIFamily not solved");
+-	if (!on)
++	notef("%s; WMI key values down %llx, up %llx (rmblenkeys=<down>,<up>[,<offset>]), value offset %u; WMI data read %s",
++	      on ? "on (-rmbnolenkeys = off)" : "off", gDown, gUp, gOffset, gEvaluate ? "ready" : "off: IOACPIFamily not solved");
++	if (!on) {
++		hotkeysNoteFlush();
+ 		return;
++	}
+ 	auto plane = IORegistryEntry::getPlane("IOACPIPlane");
+ 	uint32_t found = 0;
+ 	for (uint32_t tries = 0; tries < 60 && found < arrsize(kDevNames); tries++) {
+@@ -361,13 +390,14 @@ void initThread(void *, wait_result_t) {
+ 			if (evaluate(d, "_WDG", 0, false, &wdg) == kIOReturnSuccess && OSDynamicCast(OSData, wdg))
+ 				parseWdg(d, OSDynamicCast(OSData, wdg));
+ 			else
+-				LOG("lenkeys: %s: _WDG -> %x", d.name, wdg ? kIOReturnInvalid : kIOReturnNotFound);
++				notef("%s: _WDG -> %x", d.name, wdg ? kIOReturnInvalid : kIOReturnNotFound);
+ 			if (wdg)
+ 				wdg->release();
+ 		}
+ 		d.notifier = d.svc->registerInterest(gIOGeneralInterest, interestHandler, nullptr, &d);
+-		LOG("lenkeys: %s (%u event blocks): %s", d.name, d.blockN, d.notifier ? "listening" : "registerInterest failed");
++		notef("%s (%u event blocks): %s", d.name, d.blockN, d.notifier ? "listening" : "registerInterest failed");
+ 	}
++	hotkeysNoteFlush();
+ }
+ 
+ }  // namespace
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 89cf612..5929945 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1312,7 +1312,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0194, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0195, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

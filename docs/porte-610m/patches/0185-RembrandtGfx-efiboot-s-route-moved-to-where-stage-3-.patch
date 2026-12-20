@@ -1,0 +1,106 @@
+From 9e2f76f8ea863e85b95f010c7ff98e34a0ab5bc6 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 16:53:49 +0700
+Subject: [PATCH] RembrandtGfx: efiboot's route moved to where stage 3 actually
+ routes
+
+Two boots showed not one efiboot line: displayRoute is skipped at stage 3
+(processFramebuffer's s2 covers it there and displayRouteGopFb runs
+instead), so the readEfiBootData solve never executed. efibootRoute is
+now its own exported hook, called from processFramebuffer where the
+Framebuffer kext is really processed, and it logs resolve and route.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 31 ++++++++++++++++++-------------
+ src/RembrandtGfx/kern_start.cpp |  3 ++-
+ src/RembrandtGfx/rmb.hpp        |  3 +++
+ 3 files changed, 23 insertions(+), 14 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index d97bbe3..afa412f 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -11269,6 +11269,24 @@ uint64_t wrapReadEfiBootData(void *parser) {
+ }
+ }  // namespace
+ 
++// rmb-efiboot (patch 0184): the route itself. processFramebuffer calls it; displayRoute never runs
++// at stage 3 (s2 covers it there), so this is the only path that sees the Framebuffer kext.
++void efibootRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	if (!checkKernelArgument("-rmbefiboot"))
++		return;
++	gOrgReadEfiBootData = patcher.solveSymbol(index, "__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", address, size);
++	patcher.clearError();
++	LOG("efiboot: readEfiBootData %s", gOrgReadEfiBootData ? "resolved" : "NOT resolved");
++	if (gOrgReadEfiBootData) {
++		KernelPatcher::RouteRequest rq {"__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", wrapReadEfiBootData, gOrgReadEfiBootData};
++		if (!patcher.routeMultiple(index, &rq, 1, address, size))
++			LOG("efiboot: readEfiBootData route failed (err %d)", patcher.getError());
++		else
++			LOG("efiboot: readEfiBootData routed");
++		patcher.clearError();
++	}
++}
++
+ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	gKeepPwrGate = checkKernelArgument("-rmbpwrgate");
+ 	gNoFwBl = checkKernelArgument("-rmbnofwbl");
+@@ -11345,19 +11363,6 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+ 	}
+ 	gGetLink = patcher.solveSymbol(index, "__ZNK34AMDRadeonX6000_AmdRadeonController7getLinkEh", address, size);
+ 	gResetConnected = patcher.solveSymbol(index, "__ZN22AMDRadeonX6000_AmdLink20resetConnectedStatusEv", address, size);
+-	// rmb-efiboot (patch 0184): run our property injection right before Apple's parser reads it.
+-	gOrgReadEfiBootData = patcher.solveSymbol(index, "__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", address, size);
+-	patcher.clearError();
+-	if (checkKernelArgument("-rmbefiboot"))
+-		LOG("efiboot: readEfiBootData %s", gOrgReadEfiBootData ? "resolved" : "NOT resolved (wrong kext pass)");
+-	if (gOrgReadEfiBootData && checkKernelArgument("-rmbefiboot")) {
+-		KernelPatcher::RouteRequest rq {"__ZN32AMDRadeonX6000_AmdBootModeParser15readEfiBootDataEv", wrapReadEfiBootData, gOrgReadEfiBootData};
+-		if (!patcher.routeMultiple(index, &rq, 1, address, size))
+-			LOG("efiboot: readEfiBootData route failed (err %d)", patcher.getError());
+-		else
+-			LOG("efiboot: readEfiBootData routed");
+-		patcher.clearError();
+-	}
+ 	patcher.clearError();
+ 	if (!patcher.routeMultiple(index, reqs, address, size))
+ 		LOG("dcn: failed to route DAL register callbacks (err %d)", patcher.getError());
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 95e62fc..d692ea4 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -803,6 +803,7 @@ static void processFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_add
+ 	// the accelerator gets its display-mode notification and becomes enabled. Register writes stay
+ 	// dropped and enableController is refused: the DAL does not run. See display.cpp stage4aOpen.
+ 	bool fbStubs = s3 && checkKernelArgument("-rmbfbstubs");
++	efibootRoute(patcher, index, address, size);  // patch 0184: self-gated on -rmbefiboot
+ 	gHeadless = s2 && !fbStubs;
+ 	if (fbStubs && !gHeadless) {
+ 		gFbStagedOk = s2WritesBlocked;
+@@ -1308,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0184, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0185, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 3a0f08a..26ec13e 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -145,6 +145,9 @@ uint32_t phyPeek();
+ // AppleGraphicsDeviceControl load address (its __TEXT), for AGDC statics.
+ void displaySetAgdcBase(mach_vm_address_t base);
+ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++// Patch 0184 (-rmbefiboot): routes AmdBootModeParser::readEfiBootData so the GOP boot display record
++// is injected as ATY,EFIBootMode before the parser reads it. Called from processFramebuffer (stage 3).
++void efibootRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ // Stage 2 variant: register hooks only, writes dropped; false if any of them could not be installed.
+ bool displayRouteStage2(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ // Sub-stage 4a (rmbstage=3 plus -rmbfbstubs): opens framebuffer 0 once the accelerator is up.
+-- 
+2.50.1 (Apple Git-155)
+
