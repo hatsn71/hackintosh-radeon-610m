@@ -1,0 +1,104 @@
+From 2b54a0e5e4f2a9bb9e82d1615068120e971e725c Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 23:56:19 +0700
+Subject: [PATCH] RembrandtGfx: the last steady chatter filtered, the irq
+ snapshot quiet
+
+On the 0191 boot about 340 lines a minute still reached the log file
+after boot. 0192's cs_blob filter takes the largest share; the rest is
+whole rendered lines whose prefix no list names: the power-management
+(PMRD:) and APFS flush (tx_flush) lines that 0189's console and os_log
+lists name by format only, udp connects, the file provider's readdir
+trace, the key-store and HID notes. They join wifiNoise's rendered-line
+list, next to the keep list. A sleep entry keeps its PMRD lines: they
+are what the stall panic reads.
+
+The irq watchdog's register snapshot (10 lines) came once a minute
+whatever -rmbquiet said; under quiet it now comes every 30 minutes,
+like the other periodic summaries.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/disklog.cpp    | 11 ++++++++++-
+ src/RembrandtGfx/kern_start.cpp |  8 ++++----
+ src/RembrandtGfx/rmb.hpp        |  2 ++
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index adde242..e64a154 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -145,14 +145,23 @@ bool wifiNoise(const char *l, int n) {
+ 	// 0188: the wifi filter missed the mixed-case spelling, and the network summaries chatter too.
+ 	// 0189: the sandbox denies, skywalk constraint errors, connection logs and MediaTek's AWDL notes
+ 	// repeat forever in the rendered lines (their os_log formats carry none of these prefixes).
++	// 0193: about 340 lines a minute still reached the file after boot (0191 boot), 42% of them whole
++	// rendered lines with a plain prefix: the power-management and APFS flush lines that 0189's
++	// console and os_log lists name by format, udp connects, the file provider's readdir trace, the
++	// key-store and HID notes.
+ 	static const char *const pats188[] {"LQM-WiFi", "connection_summary", "Sandbox", "deny(1)", "tcp connect", "MTK",
+ 		"AWDL:", "process_matches_constraint", "unable to register any interests",
+-		"unable to create a validated cs_blob"};
++		"unable to create a validated cs_blob", "PMRD: ", "tx_flush", "udp connect",
++		"readdir:start:vp:", "readdir:finish:offset:", ":lifs_readdir_request:", "IOUC AppleKeyStoreUserClient",
++		"HIDRMDeviceState: Unknown"};
+ 	for (auto p : pats188)
+ 		if (has(p)) {
+ 			for (auto k : keep)
+ 				if (has(k))
+ 					return false;
++			// A sleep entry's PMRD lines are what stallPanic reads (pmOpen): they stay in the file too.
++			if (gSleepAt && has("PMRD: "))
++				return false;
+ 			return true;
+ 		}
+ 	for (auto p : pats)
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 0c597da..22e282e 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -404,7 +404,7 @@ struct IrqStorm {
+ };
+ // One step of the watchdog, every 100 ms: true once the ring had to be stopped.
+ static bool irqWatch() {
+-	static uint32_t lastCalls, lastEntries, quiet;
++	static uint32_t lastCalls, lastEntries, steps;
+ 	static bool stopped;
+ 	if (stopped || !gIrqMgr)
+ 		return stopped;
+@@ -455,8 +455,8 @@ static bool irqWatch() {
+ 		if (pci && idx >= 0)
+ 			LOG("irq: WATCHDOG: disableInterrupt(%d) = %x", idx, pci->disableInterrupt(idx));
+ 		ihSnap("stopped");
+-	} else if (++quiet % 600 == 0) {
+-		ihSnap("alive");  // once a minute
++	} else if (++steps % static_cast<uint32_t>(quiet() ? 18000 : 600) == 0) {
++		ihSnap("alive");  // once a minute, every 30 minutes under -rmbquiet (0193)
+ 	}
+ 	return stopped;
+ }
+@@ -1309,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0192, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0193, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 26ec13e..24509ee 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -15,6 +15,8 @@ extern "C" int printf(const char *fmt, ...) __printflike(1, 2);
+ // -rmbverbose: bulk bring-up tracing (DAL log, DAL write log, DMUB ring dumps, register
+ // snapshots). Off by default: ~1 MB of synchronous serial printf slows the whole boot.
+ bool rmbVerbose();
++// -rmbquiet (0188): per-event debug lines skipped. Read once; defined in display.cpp.
++bool quiet();
+ // 610M port: staged bring-up. rmbStage() is
+ //   1  default (also rmbstage=1 or any unknown value): no kernel or kext code patched, no write to PCI
+ //      config space or to the USB4 router; the only GPU registers written are MM_INDEX and MM_INDEX_HI
+-- 
+2.50.1 (Apple Git-155)
+

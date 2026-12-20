@@ -1,0 +1,180 @@
+From e237bc6b596bc09f561c7df3f83b349b7e32bf9d Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 19:04:21 +0700
+Subject: [PATCH] RembrandtGfx: efiboot's header timing truncated at 0x203,
+ armed gate back
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The panic of the first efiboot build: the header timing copy wrote
+0x1b8..0x224 into a 0x203-byte record — 33 bytes of stack smash. The
+property size is exact: 0x203 - 0x1b8 = 0x4b, right through the last
+field translateEfiTiming reads (the digital bit at +0x4a). The copy is
+truncated now, the armed gate is back, and every step of the injection
+logs, so the next boot says exactly where anything stops.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 131 ++++++++++++++++++--------------
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ 2 files changed, 76 insertions(+), 57 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 3dcbc3c..cdb602a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -11231,62 +11231,81 @@ mach_vm_address_t gOrgReadEfiBootData;
+ bool gEfiBootDone;
+ 
+ uint64_t wrapReadEfiBootData(void *parser) {
+-	if (!gEfiBootDone && checkKernelArgument("-rmbefiboot")) {
+-		gEfiBootDone = true;
+-		auto ctrl = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(parser) + 0x18);
+-		auto existing = ctrl ? reinterpret_cast<IORegistryEntry *>(ctrl)->getProperty("ATY,EFIBootMode") : nullptr;
+-		if (!ctrl)
+-			LOG("efiboot: no controller at parser+0x18, not injected");
+-		else if (existing)
+-			LOG("efiboot: ATY,EFIBootMode already present (%s), not injected", existing->getMetaClass()->getClassName());
+-		else {
+-			uint8_t r[0x203] {};
+-			auto w32 = [&r](uint32_t o, uint32_t v) { memcpy(r + o, &v, 4); };
+-			constexpr uint32_t D = 0x34C0;  // OTG0 (dcn_3_1_6_offset.h)
+-			uint32_t htot = (mmioRead(D + 0x1b2a) & 0x7fff) + 1, vtot = (mmioRead(D + 0x1b2f) & 0x7fff) + 1;
+-			uint32_t hSa = mmioRead(D + 0x1b2c), hC = mmioRead(D + 0x1b2d);
+-			uint32_t vSa = mmioRead(D + 0x1b37), vC = mmioRead(D + 0x1b38);
+-			uint32_t vp = mmioRead(D + 0x5ea);
+-			uint32_t w = vp & 0x3fff, h = (vp >> 16) & 0x3fff;
+-			uint32_t hSo = hSa >> 16, hSe = hSa & 0xffff, vSo = vSa >> 16, vSe = vSa & 0xffff;
+-			uint32_t hSyncOff = hSo > w ? hSo - w : 0, hSyncW = hSe > hSo ? hSe - hSo : 0;
+-			uint32_t vSyncOff = vSo > h ? vSo - h : 0, vSyncW = vSe > vSo ? vSe - vSo : 0;
+-			uint64_t clock = static_cast<uint64_t>(htot) * vtot * 60;  // 60 as the parse seed; the measured rate comes later
+-			w32(0x000, 0x10000);                       // version, < 0x10001
+-			w32(0x008, 0x10000);
+-			w32(0x00C, 1);                             // link 0, +1
+-			w32(0x021, w);                             // -> dest+0xa8 (empirical)
+-			w32(0x025, h);                             // -> dest+0xac (empirical)
+-			constexpr uint32_t E = 0x29;               // entry[0]
+-			w32(E + 0x00, 0x10000);                    // version, < 0x10002
+-			w32(E + 0x08, 2);                          // pixelEncoding (RGB444 by the bit table)
+-			w32(E + 0x0C, 1);                          // depth
+-			memcpy(r + E + 0x10, &clock, 8);           // pixelClock Hz
+-			w32(E + 0x18, w);                          // hActive
+-			w32(E + 0x1C, h);                          // vActive
+-			w32(E + 0x20, htot > w ? htot - w : 0);    // hBlank
+-			w32(E + 0x24, vtot > h ? vtot - h : 0);    // vBlank
+-			w32(E + 0x2C, vtot > h ? vtot - h : 0);    // -> dest+0x54
+-			w32(E + 0x38, hSyncOff);                   // -> dest+0x48
+-			w32(E + 0x3C, hSyncW);                     // -> dest+0x4c
+-			w32(E + 0x41, vSyncOff);                   // -> dest+0x58
+-			w32(E + 0x45, vSyncW);                     // -> dest+0x5c
+-			r[E + 0x40] = static_cast<uint8_t>((hC >> 1) & 1);   // hSync polarity
+-			r[E + 0x49] = static_cast<uint8_t>((vC >> 1) & 1);   // vSync polarity
+-			r[E + 0x4A] = 1;                           // signalConfig digital
+-			memcpy(r + 0x1B8, r + E, 0x6C);            // the header timing, a copy of entry[0]
+-			w32(0x1D0, w);                             // -> dest+0xb0 (empirical)
+-			w32(0x1D4, h);                             // -> dest+0xb4 (empirical)
+-			auto d = OSData::withBytes(r, sizeof(r));
+-			if (d) {
+-				bool ok = reinterpret_cast<IORegistryEntry *>(ctrl)->setProperty("ATY,EFIBootMode", d);
+-				d->release();
+-				LOG("efiboot: ATY,EFIBootMode %s on the controller: %ux%u totals %ux%u clock %llu Hz sync h %u/%u v %u/%u",
+-				    ok ? "set" : "FAILED to set", w, h, htot, vtot, clock, hSyncOff, hSyncW, vSyncOff, vSyncW);
+-			}
+-		}
+-	}
+-	return reinterpret_cast<uint64_t (*)(void *)>(gOrgReadEfiBootData)(parser);
++	auto call = [&] { return reinterpret_cast<uint64_t (*)(void *)>(gOrgReadEfiBootData)(parser); };
++	if (gEfiBootDone || !checkKernelArgument("-rmbefiboot"))
++		return call();
++	gEfiBootDone = true;
++	LOG("efiboot: read call, stage %u armed %d", rmbStage(), rmbStage3Armed());
++	if (rmbStage() != 3 || !rmbStage3Armed()) {
++		LOG("efiboot: not stage 3 armed yet, skipping the injection");
++		return call();
++	}
++	auto ctrl = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(parser) + 0x18);
++	LOG("efiboot: controller %p", ctrl);
++	if (!ctrl) {
++		LOG("efiboot: no controller at parser+0x18, not injected");
++		return call();
++	}
++	auto existing = reinterpret_cast<IORegistryEntry *>(ctrl)->getProperty("ATY,EFIBootMode");
++	if (existing) {
++		LOG("efiboot: ATY,EFIBootMode already present (%s), not injected", existing->getMetaClass()->getClassName());
++		return call();
++	}
++	// The record: _NvramMultiLinkConfig, 0x203 bytes (2026-12-19 RE). The header timing at +0x1b8 is
++	// TRUNCATED by the property size — exactly through the last field translateEfiTiming reads
++	// (+0x4a, the digital bit) — so copying a full 0x6c entry there overflows the record (the panic
++	// of the first build); only 0x203 - 0x1b8 = 0x4b bytes of it exist.
++	LOG("efiboot: building the record from the live OTG0");
++	uint8_t r[0x203] {};
++	auto w32 = [&r](uint32_t o, uint32_t v) { memcpy(r + o, &v, 4); };
++	constexpr uint32_t D = 0x34C0;  // OTG0 (dcn_3_1_6_offset.h)
++	uint32_t htot = (mmioRead(D + 0x1b2a) & 0x7fff) + 1, vtot = (mmioRead(D + 0x1b2f) & 0x7fff) + 1;
++	uint32_t hSa = mmioRead(D + 0x1b2c), hC = mmioRead(D + 0x1b2d);
++	uint32_t vSa = mmioRead(D + 0x1b37), vC = mmioRead(D + 0x1b38);
++	uint32_t vp = mmioRead(D + 0x5ea);
++	uint32_t w = vp & 0x3fff, h = (vp >> 16) & 0x3fff;
++	uint32_t hSo = hSa >> 16, hSe = hSa & 0xffff, vSo = vSa >> 16, vSe = vSa & 0xffff;
++	uint32_t hSyncOff = hSo > w ? hSo - w : 0, hSyncW = hSe > hSo ? hSe - hSo : 0;
++	uint32_t vSyncOff = vSo > h ? vSo - h : 0, vSyncW = vSe > vSo ? vSe - vSo : 0;
++	uint64_t clock = static_cast<uint64_t>(htot) * vtot * 60;  // 60 as the parse seed; the measured rate comes later
++	w32(0x000, 0x10000);                       // version, < 0x10001
++	w32(0x008, 0x10000);
++	w32(0x00C, 1);                             // link 0, +1
++	w32(0x021, w);                             // -> dest+0xa8 (empirical)
++	w32(0x025, h);                             // -> dest+0xac (empirical)
++	constexpr uint32_t E = 0x29;               // entry[0]
++	w32(E + 0x00, 0x10000);                    // version, < 0x10002
++	w32(E + 0x08, 2);                          // pixelEncoding (RGB444 by the bit table)
++	w32(E + 0x0C, 1);                          // depth
++	memcpy(r + E + 0x10, &clock, 8);           // pixelClock Hz
++	w32(E + 0x18, w);                          // hActive
++	w32(E + 0x1C, h);                          // vActive
++	w32(E + 0x20, htot > w ? htot - w : 0);    // hBlank
++	w32(E + 0x24, vtot > h ? vtot - h : 0);    // vBlank
++	w32(E + 0x2C, vtot > h ? vtot - h : 0);    // -> dest+0x54
++	w32(E + 0x38, hSyncOff);                   // -> dest+0x48
++	w32(E + 0x3C, hSyncW);                     // -> dest+0x4c
++	w32(E + 0x41, vSyncOff);                   // -> dest+0x58
++	w32(E + 0x45, vSyncW);                     // -> dest+0x5c
++	r[E + 0x40] = static_cast<uint8_t>((hC >> 1) & 1);   // hSync polarity
++	r[E + 0x49] = static_cast<uint8_t>((vC >> 1) & 1);   // vSync polarity
++	r[E + 0x4A] = 1;                           // signalConfig digital
++	memcpy(r + 0x1B8, r + E, sizeof(r) - 0x1B8);           // the header timing, TRUNCATED at 0x203
++	w32(0x1D0, w);                             // the header's hActive (translate copies it to dest+0xb0)
++	w32(0x1D4, h);                             // the header's vActive (dest+0xb4)
++	LOG("efiboot: record built: %ux%u totals %ux%u clock %llu Hz sync h %u/%u v %u/%u", w, h, htot, vtot, clock,
++	    hSyncOff, hSyncW, vSyncOff, vSyncW);
++	LOG("efiboot: allocating OSData 0x203 bytes");
++	auto d = OSData::withBytes(r, sizeof(r));
++	if (!d) {
++		LOG("efiboot: OSData::withBytes FAILED");
++		return call();
++	}
++	LOG("efiboot: setting the property on the controller");
++	bool ok = reinterpret_cast<IORegistryEntry *>(ctrl)->setProperty("ATY,EFIBootMode", d);
++	d->release();
++	LOG("efiboot: ATY,EFIBootMode %s on the controller", ok ? "set" : "FAILED to set");
++	return call();
+ }
+ }  // namespace
+ 
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index eb3934d..3787fe5 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1309,7 +1309,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0186, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0187, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

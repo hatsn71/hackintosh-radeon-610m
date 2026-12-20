@@ -1,0 +1,162 @@
+From a44e609ae356027af633d06588447e5367e53520 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sat, 19 Dec 2026 15:10:41 +0700
+Subject: [PATCH] RembrandtGfx: GFXCLK capped on battery (rmbgfxcapbatt=MHz)
+
+The PMFW scales GFXCLK 400..1900 MHz by itself and never used more than
+the battery needs, but it also keeps the full 1900 MHz available on
+battery, where a heavy tab costs more watts than the 2 CUs are worth.
+SetSoftMaxGfxClk (0x1B, yellow_carp_ppt.c:947-990) caps the DPM maximum;
+with rmbgfxcapbatt=MHz a thread started by smu_hw_init follows
+AppleSmartBattery's ExternalConnected every 30 s: on battery it sends
+the cap (again every tick, so it survives a PMFW-side reset), when the
+charger returns it sends the published 1900 MHz back, and while the
+machine is on AC it sends nothing (the firmware maximum is 1900 anyway).
+Nothing is sent past a power event and the flag is off without the
+boot-arg. Out-of-range or bare values fall back to 1400 MHz.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/smu.cpp        | 68 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index a34d000..3c2e477 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1308,7 +1308,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0182, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0183, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 03d0b61..0a4c021 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "rmb.hpp"
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSBoolean.h>
+ 
+ namespace {
+ 
+@@ -28,8 +30,12 @@ enum : uint32_t {
+ 	// yellow_carp_dpm_set_vcn_enable / _jpeg_enable, yellow_carp_ppt.c:223-250).
+ 	PPSMC_MSG_PowerUpVcn = 0x07,
+ 	PPSMC_MSG_PowerUpJpeg = 0x22,
++	// rmbgfxcapbatt=MHz (patch 0083): SetSoftMaxGfxClk caps the GFXCLK DPM maximum, argument in MHz
++	// (smu_v13_0_1_ppsmc.h; Linux sends it from yellow_carp_ppt.c:947-990 with the same ID).
++	PPSMC_MSG_SetSoftMaxGfxClk = 0x1B,
+ };
+ bool gVcnPower, gVcnPowered;  // patch 0055 (-rmbvcnfw): send PowerUpVcn/Jpeg; PowerUpVcn accepted
++uint32_t gGfxCap;             // rmbgfxcapbatt=MHz: GFXCLK DPM maximum on battery, 0 = off
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
+ IOLock *gSmuLock;  // patch 0036: callers on different threads share the MP1 mailbox
+ 
+@@ -52,7 +58,8 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	bool armed = stage == 3 && rmbStage3Armed();
+ 	bool allowed = msg == PPSMC_MSG_GetSmuVersion || (armed && msg == PPSMC_MSG_DisallowGfxOff) ||
+ 	               (armed && (msg == PPSMC_MSG_GetGfxclkFrequency || msg == PPSMC_MSG_GetFclkFrequency)) ||
+-	               (armed && gVcnPower && (msg == PPSMC_MSG_PowerUpVcn || msg == PPSMC_MSG_PowerUpJpeg));
++	               (armed && gVcnPower && (msg == PPSMC_MSG_PowerUpVcn || msg == PPSMC_MSG_PowerUpJpeg)) ||
++	               (armed && gGfxCap && msg == PPSMC_MSG_SetSoftMaxGfxClk);
+ 	if ((stage == 2 || stage == 3) && !allowed) {
+ 		LOG("smu: stage %u, msg %#x not sent", stage, msg);
+ 		return 0;
+@@ -81,6 +88,9 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ uint8_t gContext[0x100];  // opaque handle handed back to TTL
+ uint32_t gPmfwResp, gPmfwVersion;  // what GetSmuVersion returned at this boot (stage 3 preflight)
+ 
++bool gfxOnBattery();
++void gfxCapWatch(void *, wait_result_t);  // rmbgfxcapbatt=MHz (patch 0083), started by smuHwInit
++
+ const char *const opNames[] {
+ 	"event_notify", "full_asic_reset", "per_engine_reset", "pp_table_control", "overdrive_control",
+ 	"fan_control", "thermal_control", "fullscreen_event", "dpm_control", "power_control",
+@@ -159,6 +169,12 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
+ 		LOG("smu_hw_init: PowerUpVcn resp %u, PowerUpJpeg resp %u (-rmbvcnfw)", rv, rj);
+ 		vcnStatusLog("after PowerUpVcn");
+ 	}
++	if (gGfxCap) {  // rmbgfxcapbatt=MHz: cap the GFXCLK DPM maximum on battery (patch 0083)
++		thread_t t;
++		if (kernel_thread_start(gfxCapWatch, nullptr, &t) == KERN_SUCCESS)
++			thread_deallocate(t);
++		LOG("gfxcap: battery cap thread started (rmbgfxcapbatt=%u MHz, first send up to 90 s + 30 s)", gGfxCap);
++	}
+ 	applyGcGolden();
+ 	startGoldenGuard();
+ 	if (rmbStage() == 3)  // headless: the DMCUB the firmware started keeps running, nobody touches it
+@@ -182,6 +198,48 @@ uint64_t smuSwExit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+ 	return 0;
+ }
+ 
++// rmbgfxcapbatt=MHz (patch 0083): on battery the GFXCLK DPM maximum is capped (SetSoftMaxGfxClk
++// 0x1B, argument in MHz), back to the published 1900 MHz when the charger returns. A 30 s loop
++// follows AppleSmartBattery's "ExternalConnected"; on battery the cap is re-sent every tick so it
++// survives a PMFW-side reset, on AC only the change is sent (the firmware maximum is 1900 anyway).
++// Nothing is sent past a power event (gSmuWatchStop) and sleep is not supported in stage 3.
++bool gfxOnBattery() {
++	static IOService *batt;
++	if (!batt) {
++		auto m = IOService::serviceMatching("AppleSmartBattery");
++		if (m) {
++			batt = IOService::waitForMatchingService(m, 10 * 1000 * 1000 * 1000ull);
++			m->release();
++		}
++		if (!batt) {
++			LOG("gfxcap: no AppleSmartBattery, the machine counts as plugged in");
++			return false;
++		}
++	}
++	auto ac = OSDynamicCast(OSBoolean, batt->getProperty("ExternalConnected"));
++	return ac && !ac->getValue();
++}
++
++void gfxCapWatch(void *, wait_result_t) {
++	IOSleep(90 * 1000);  // init, WindowServer's first frames and the desktop are done by then
++	if (gSmuWatchStop)
++		return;
++	bool wasBattery = gfxOnBattery();
++	for (;;) {
++		IOSleep(30 * 1000);
++		if (gSmuWatchStop)
++			return;
++		bool b = gfxOnBattery();
++		bool steady = b == wasBattery && !b;  // AC and it was AC: nothing to do
++		wasBattery = b;
++		if (steady)
++			continue;
++		uint32_t mhz = b ? gGfxCap : 1900;
++		uint32_t resp = sendMsg(PPSMC_MSG_SetSoftMaxGfxClk, mhz);
++		LOG("gfxcap: %s, SetSoftMaxGfxClk %u MHz resp %u", b ? "battery" : "AC", mhz, resp);
++	}
++}
++
+ }  // namespace
+ 
+ // Patch 0036, called by powerHandler at shutdown, restart and sleep entry. Patch 0053: GFX must be
+@@ -220,6 +278,14 @@ void smuWatchStop() { gSmuWatchStop = true; }
+ 
+ void smuClockInit() {
+ 	gVcnPower = vcnArg("-rmbvcnfw");                         // patch 0055; 0072: on by default
++	if (checkKernelArgument("rmbgfxcapbatt")) {              // patch 0083
++		uint32_t cap = 0;
++		lilu_get_boot_args("rmbgfxcapbatt", &cap, sizeof(cap));
++		if (cap < 400 || cap > 1900)
++			cap = 1400;  // the bare flag, or a value outside the DPM range: the tested default
++		gGfxCap = cap;
++		LOG("gfxcap: GFXCLK capped to %u MHz on battery (rmbgfxcapbatt)", gGfxCap);
++	}
+ 	if (!gSmuLock) {
+ 		gSmuLock = IOLockAlloc();
+ 		if (!gSmuLock)
+-- 
+2.50.1 (Apple Git-155)
+

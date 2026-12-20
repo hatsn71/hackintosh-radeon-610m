@@ -1,0 +1,345 @@
+From 238a01920070481cdb774d1e985f5fd8ff226e26 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sun, 20 Dec 2026 09:46:16 +0700
+Subject: [PATCH] RembrandtGfx: 0200, the console moved before the DAL's
+ power-up, no line across the boot picture
+
+The DAL's power-up writes its buffers into the firmware console while that
+is still on the panel, 0.3 s before the clean copy. conSeedEarly makes
+the copy right before the power-up; the DAL keeps seeing the firmware
+console's address (gConWas). The picture is put together and cleaned in
+RAM before it is written. The end of the hold logs whether a line was
+in Apple's screen.
+
+Booted on 2026-12-20: no line, no flicker, released after 4.5 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 163 +++++++++++++++++++++-----------
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ 2 files changed, 107 insertions(+), 58 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 6bda2b7..a9bc847 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -36,6 +36,8 @@ bool quiet() {
+ // 0196: gopfb's side of the boot console hold (conhold), called from the DAL's presenter window in daldry below.
+ namespace gopfb {
+ bool conFlip(uint32_t hw, uint32_t val);
++void conSeedEarly();         // 0200
++extern uint64_t gConWas;     // 0200: the firmware console's address while the DAL must not see that HUBP0 has left it
+ }
+ 
+ namespace {
+@@ -812,6 +814,14 @@ void pollLog(const char *who) {
+ // A read in the window: true with v = what the DAL is shown instead of the hardware.
+ bool read(uint32_t dal, uint32_t hw, uint32_t &v) {
+ 	OSIncrementAtomic(&gReads);
++	// Patch 0200: the boot picture is moved before the DAL powers up (conSeedEarly). It inherits the firmware's surface: what
++	// HUBP0 is told and what it shows (SURFACE_INUSE, EARLIEST_INUSE) stays the firmware console's address for it, as before.
++	if (uint64_t was = gopfb::gConWas; was && (hw == 0x3aca || hw == 0x3acb || hw == 0x3ae1 || hw == 0x3ae2 || hw == 0x3ae5 || hw == 0x3ae6)) {
++		if ((hw != 0x3aca && hw != 0x3acb) || !get(hw, v))
++			v = hw == 0x3acb || hw == 0x3ae2 || hw == 0x3ae6 ? static_cast<uint32_t>(was >> 32) & 0xffff : static_cast<uint32_t>(was);
++		OSIncrementAtomic(&gHits);
++		return true;
++	}
+ 	if (gPollOn) {
+ 		pollNote(hw);
+ 		// Patch 0199: what a dry setDisplayMode waited for in vain, 100000 turns each (0198, and the 26.7.3 framebuffer kext
+@@ -2810,6 +2820,8 @@ void modeSet(uint64_t ctrl, uint64_t dal) {
+ 	// the 0100 mode set programmed no surface), +0xc depth mode 1 as initializeDisplayPath left it.
+ 	uint64_t asic = q(ctrl, 0x7900), fbBase = asic ? reinterpret_cast<uint64_t (*)(uint64_t)>(q(q(asic, 0), 0x178))(asic) : 0;
+ 	uint64_t surf = (uint64_t)(mmioRead(Seg2 + 0x60b) & 0xffff) << 32 | mmioRead(Seg2 + 0x60a);
++	if (gopfb::gConWas)
++		surf = gopfb::gConWas;  // 0200
+ 	uint32_t pitch = (mmioRead(Seg2 + 0x607) & 0x3fff) + 1;
+ 	// 0138: offset 0 is a surface too: at enableController time HUBP0 still scans the GOP console out of VRAM +0
+ 	if (fbBase && surf >= fbBase) {
+@@ -2913,6 +2925,7 @@ void run() {
+ 	// 0127, 0129: the DAL is to keep the GOP's display (see IfacePowerDownOnBoot, IfaceAllowSeamless)
+ 	*reinterpret_cast<volatile uint8_t *>(iface + IfacePowerDownOnBoot) = 0;
+ 	*reinterpret_cast<volatile uint8_t *>(iface + IfaceAllowSeamless) = 1;
++	gopfb::conSeedEarly();  // 0200: the DAL's buffers go into the firmware console's memory
+ 	LOG("daldry: calling AmdDalHelper::powerUp in a dry window (writes, VBIOS tables and DMUB commands recorded, none reach "
+ 	    "the hardware; if the log stops after this line, the DAL panicked or hung)");
+ 	dsync(2000);
+@@ -5503,7 +5516,7 @@ void scaleTick(uint32_t tick) {
+ // the DAL's DMCUB buffers in the firmware console's memory, is not copied along.
+ bool gConOn, gConCarve;  // gConCarve: the carve-out was seen to be the memory the BAR shows
+ volatile uint32_t gConKept, gConSurfaces, gConLooks;  // flips kept off the panel (both paths), surfaces among them, blank looks
+-volatile uint64_t gConArmed, gConFirst, gConLookAt, gConPic;  // gConPic (0199): the first surface that is not blank was seen
++volatile uint64_t gConArmed, gConFirst, gConLookAt, gConPic, gConAgain;  // gConAgain (0200): blank looks after it; gConPic (0199): the first surface that is not blank was seen
+ uint64_t gConLast, gConMc, gConHi;
+ volatile bool gConSeeded, gConLog;
+ const char *gConWhy;
+@@ -5515,18 +5528,24 @@ uint64_t conNs() {
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+ 	return ns;
+ }
+-// The firmware console into the aperture, HUBP0 at the aperture, before the kernel console moves there. Both through the BAR
+-// (0197), write-combined like the kernel console's own mapping; a read of it is slow, so the copy has a time limit, and until it
+-// is complete HUBP0 is not touched. Called once, in a thread that may wait.
+-bool conSeed(IODeviceMemory *aperture) {
++// The firmware console into the aperture, HUBP0 at the aperture, before the kernel console moves there. The picture is put
++// together in RAM first and then written through the BAR (0197), write-combined like the kernel console's own mapping.
++// Patch 0200: twice. Early, right before the DAL powers up: from then on its DMCUB buffers (the VBIOS copy, the mailbox) lie in
++// the firmware console's memory, and stood as a speckled line across the boot picture until the second time, 0.3 s later. That one
++// is fb 0's first getApertureRange, as in 0196: the bar has moved on in the old place meanwhile. It writes over the picture on the
++// panel, so what is not to be seen must not get into it: hence RAM.
++uint64_t gConWas;
++constexpr uint64_t ConAt = 0x1000000;  // FbOffset, below
++bool conSeed(uint64_t phys, uint64_t room, bool early) {
+ 	constexpr uint64_t Bar = 0x10000000ULL, Rgb = 0x00ffffff00ffffffULL, Limit = 3000000000ULL;
+ 	constexpr uint32_t Enough = 4096;
++	const char *when = early ? "before the DAL's power-up" : "with the kernel console";
+ 	uint32_t bytes = static_cast<uint32_t>(static_cast<uint64_t>(gMode.rowBytes) * gMode.h);
+ 	uint64_t off = gMode.hubpMc - gMode.fbBaseMc, basePhys = gMode.consolePhys - off;
+-	uint64_t phys = aperture->getPhysicalAddress(), dst = phys - basePhys, mc = gMode.fbBaseMc + dst;
++	uint64_t dst = phys - basePhys, mc = gMode.fbBaseMc + dst;
+ 	const char *why = !gGopFlipWrites ? "-rmbgopflip is off"
+ 	                  : !gMode.consolePhys || !gMode.fbBaseMc || gMode.hubpMc < gMode.fbBaseMc || gMode.consolePhys < off ? "no firmware console"
+-	                  : phys < basePhys || !bytes || (gMode.rowBytes & 7) || gMode.w * 4 > gMode.rowBytes || gMode.w < 64 || bytes > aperture->getLength() || (mc & 0xff) ? "the aperture is not a surface of its own"
++	                  : phys < basePhys || !bytes || (gMode.rowBytes & 7) || gMode.w * 4 > gMode.rowBytes || gMode.w < 64 || bytes > room || (mc & 0xff) ? "the aperture is not a surface of its own"
+ 	                  : off >= Bar || dst >= Bar || off + bytes > Bar || dst + bytes > Bar ? "not inside the BAR's 256 MB"
+ 	                  : off < dst + bytes && dst < off + bytes ? "the aperture overlaps the firmware console"
+ 	                                                           : nullptr;
+@@ -5544,97 +5563,123 @@ bool conSeed(IODeviceMemory *aperture) {
+ 	};
+ 	// 0198: eight rows at a time. First read through the carve-out, whose proof is made on the way (0197 measured it: the same
+ 	// memory); reading all of it through the BAR took 0.96 s with the boot standing still, and is left for when the proof fails.
+-	uint32_t rb = gMode.rowBytes, h = gMode.h, chunk = rb * 8;
++	uint32_t rb = gMode.rowBytes, h = gMode.h, chunk = rb * 8, words = rb / 8;
+ 	volatile uint8_t *cp = nullptr;
+ 	IOMemoryMap *ms = mapBar(gMode.consolePhys, bytes), *md = mapBar(phys, bytes), *mcv = carveMapRw(off, bytes, &cp);
+-	auto stage = static_cast<uint64_t *>(IOMalloc(chunk));
++	auto pic = static_cast<uint64_t *>(IOMalloc(bytes));
+ 	uint64_t t0 = conNs(), ns = 0;
+ 	uint32_t at = 0, bad = 0, looked = 0, lit = 0, differ = 0, firstAt = 0, row0 = ~0u, row1 = 0, cleaned = 0;
+ 	uint64_t firstBar = 0, firstCarve = 0;
+-	bool fast = false, mapped = ms && md && stage;
++	bool fast = false, mapped = ms && md && pic;
+ 	for (int pass = mcv ? 0 : 1; mapped && pass < 2; pass++) {
+ 		auto s = reinterpret_cast<volatile const uint64_t *>(ms->getVirtualAddress());
+ 		auto d = reinterpret_cast<volatile uint64_t *>(md->getVirtualAddress());
+ 		auto from = pass ? s : reinterpret_cast<volatile const uint64_t *>(cp);
+-		uint64_t bg = 0;
+ 		at = bad = looked = cleaned = row1 = 0, row0 = ~0u, ns = 0, t0 = conNs();
+ 		for (; at < bytes && ns < Limit; ns = conNs() - t0) {
+ 			uint32_t n = bytes - at < chunk ? bytes - at : chunk;
+-			for (uint32_t i = 0; i < n / 8; i++)
+-				stage[i] = from[at / 8 + i];
+-			memcpy(const_cast<uint64_t *>(d) + at / 8, stage, n);
+-			if (!at)
+-				bg = stage[0] & Rgb;
+-			// Something in the 32 pixels at the left or right edge: neither the logo nor the bar.
+-			for (uint32_t y = 0; y < n / rb; y++)
+-				for (uint32_t i = 0; i < 16; i++)
+-					if ((stage[y * rb / 8 + i] & Rgb) != bg || (stage[(y * rb + gMode.w * 4) / 8 - 1 - i] & Rgb) != bg) {
+-						row0 = row0 == ~0u ? at / rb + y : row0, row1 = at / rb + y;
+-						break;
+-					}
++			for (uint32_t i = at / 8; i < (at + n) / 8; i++)
++				pic[i] = from[i];
+ 			if (!pass)  // the same pixels through the BAR: only those that are not black say anything
+-				for (uint32_t i = 0; i < n / 8 && lit < Enough; i++) {
+-					if (!(stage[i] & Rgb))
++				for (uint32_t i = at / 8; i < (at + n) / 8 && lit < Enough; i++) {
++					if (!(pic[i] & Rgb))
+ 						continue;
+ 					lit++;
+-					uint64_t v = s[at / 8 + i];
+-					if (v != stage[i] && !differ++)
+-						firstAt = at + i * 8, firstBar = v, firstCarve = stage[i];
++					uint64_t v = s[i];
++					if (v != pic[i] && !differ++)
++						firstAt = i * 8, firstBar = v, firstCarve = pic[i];
+ 				}
+ 			at += n;
+ 		}
+ 		if (!pass)
+ 			gConCarve = lit >= 64 && differ <= lit / 16;  // the bar may be drawn while it is compared
+-		// The line across the boot picture: the DAL's power-up, some 0.2 s before this, put its DMCUB buffers (the VBIOS copy, the
+-		// mailbox at VRAM +4ab600 on 20/12) into memory this picture still stood in. They stay where they are; the copy gets
+-		// the background there. Many rows are text (-v), not buffers: left alone.
+-		if (at >= bytes && row0 != ~0u && row1 - row0 < 64) {
++		if (!pass && !gConCarve)
++			continue;  // not proven: nothing of it goes to the aperture
++		if (at < bytes)
++			break;
++		// Rows with something in the 32 pixels at the left or right edge, neither the logo nor the bar: the DAL's buffers. They
++		// stay where they are, the picture gets the background there. Many rows are text (-v): left alone.
++		uint64_t bg = pic[0] & Rgb;
++		for (uint32_t y = 0; y < h; y++)
++			for (uint32_t i = 0; i < 16; i++)
++				if ((pic[y * words + i] & Rgb) != bg || (pic[y * words + gMode.w / 2 - 1 - i] & Rgb) != bg) {
++					row0 = row0 == ~0u ? y : row0, row1 = y;
++					break;
++				}
++		if (row0 != ~0u && row1 - row0 < 64) {
+ 			uint32_t a = row0 ? row0 - 1 : 0, b = row1 + 1 < h ? row1 + 1 : h - 1;
+-			for (uint32_t i = a * (rb / 8); i < (b + 1) * (rb / 8); i++)
+-				d[i] = bg;
++			for (uint32_t i = a * words; i < (b + 1) * words; i++)
++				pic[i] = bg;
+ 			cleaned = b - a + 1;
+ 		}
++		memcpy(const_cast<uint64_t *>(d), pic, bytes);
+ 		__asm__ volatile("mfence" ::: "memory");
+-		if (at >= bytes)
+-			for (uint32_t y = h / 48; y < h; y += h / 24) {  // did it arrive? The bar may move on meanwhile: a few may differ
+-				if (cleaned && y + 1 >= row0 && y <= row1 + 1)
+-					continue;
+-				for (uint32_t x = gMode.w / 64; x < gMode.w; x += gMode.w / 32, looked++) {
+-					uint32_t i = (y * rb + x * 4) / 8;
+-					bad += s[i] != d[i];
+-				}
+-			}
++		for (uint32_t y = h / 48; y < h; y += h / 24)  // did it arrive?
++			for (uint32_t x = gMode.w / 64; x < gMode.w; x += gMode.w / 32, looked++)
++				bad += pic[y * words + x / 2] != d[y * words + x / 2];
+ 		fast = !pass;
+-		if (!pass && gConCarve && at >= bytes && bad <= looked / 16)
++		if (bad <= looked / 16)
+ 			break;
+ 	}
+-	if (stage)
+-		IOFree(stage, chunk);
++	if (pic)
++		IOFree(pic, bytes);
+ 	if (ms)
+ 		ms->release();
+ 	if (md)
+ 		md->release();
+ 	if (mcv)
+ 		mcv->release();
+-	LOG("conhold: carve-out against BAR: %u words that are not black, %u differ%s (first at +%x: BAR %llx, carve-out %llx)", lit, differ,
++	LOG("conhold: %s: carve-out against BAR: %u words that are not black, %u differ%s (first at +%x: BAR %llx, carve-out %llx)", when, lit, differ,
+ 	    gConCarve ? ": the same memory" : ": NOT proven, no surface will count as blank", firstAt, firstBar, firstCarve);
+ 	if (row0 != ~0u)
+ 		LOG("conhold: rows %u to %u of the firmware console hold something from edge to edge (VRAM +%llx to +%llx): %s", row0, row1,
+ 		    off + static_cast<uint64_t>(row0) * rb, off + static_cast<uint64_t>(row1 + 1) * rb,
+ 		    cleaned ? "the DAL's buffers, background in Apple's screen" : "too many for buffers, copied as they are");
+-	if (!mapped || at < bytes || bad > looked / 16) {  // a part of the aperture may hold a copy by now: harmless, nothing scans it
+-		LOG("conhold: NOT seeded: %s (%x of %x bytes in %llu ms, %u of %u pixels differ)",
+-		    !mapped ? "no mapping" : at < bytes ? "the copy through the BAR takes too long" : "the copy did not arrive", at, bytes, ns / 1000000, bad, looked);
++	if (!mapped || at < bytes || bad > looked / 16) {
++		LOG("conhold: %s: NOT seeded: %s (%x of %x bytes in %llu ms, %u of %u pixels differ)",
++		    when, !mapped ? "no mapping" : at < bytes ? "the copy through the BAR takes too long" : "the copy did not arrive", at, bytes, ns / 1000000, bad, looked);
+ 		return false;
+ 	}
+ 	gConMc = mc, gConArmed = conNs();
+ 	mmioWrite(0x3acb, static_cast<uint32_t>(mc >> 32) & 0xffff);
+ 	mmioWrite(0x3aca, static_cast<uint32_t>(mc));  // as every gopfb flip: high then low, latched at the next vupdate
+-	LOG("conhold: seeded: the firmware console (%x bytes at VRAM +%llx) copied through the %s into Apple's screen at VRAM +%llx in %llu us, "
++	LOG("conhold: %s: seeded: the firmware console (%x bytes at VRAM +%llx) copied through the %s into Apple's screen at VRAM +%llx in %llu us, "
+ 	    "%u of %u pixels differ; HUBP0 pointed at it, now %x_%08x",
+-	    bytes, off, fast ? "carve-out" : "BAR", dst, ns / 1000, bad, looked, mmioRead(0x3acb), mmioRead(0x3aca));
++	    when, bytes, off, fast ? "carve-out" : "BAR", dst, ns / 1000, bad, looked, mmioRead(0x3acb), mmioRead(0x3aca));
+ 	return true;
+ }
++// 0200: from daldry::run, before the DAL powers up. Where the aperture will be is known: "ATY,fb_offset", behind the 16 MB of the
++// console reservation, in the block that only macOS' screen goes into. If it does not work out, it is 0199's one seed.
++void conSeedEarly() {
++	static bool done;
++	if (done || !daldry::gConHold || gConSeeded || !gMode.ok || !gMode.consolePhys || gMode.hubpMc < gMode.fbBaseMc)
++		return;
++	done = true;
++	uint64_t phys = gMode.consolePhys - (gMode.hubpMc - gMode.fbBaseMc) + ConAt;
++	if (conSeed(phys, static_cast<uint64_t>(gMode.rowBytes) * gMode.h, true))
++		gConWas = gMode.hubpMc;
++}
++// 0200: what Apple's screen held when the hold ended: rows with something at their edges (a line would be one of them).
++void conEdges() {
++	uint32_t rb = gMode.rowBytes, n = 0, r0 = 0, r1 = 0;
++	uint64_t off = gConMc - gMode.fbBaseMc;
++	if (!gConCarve || !gConMc || gConMc < gMode.fbBaseMc)
++		return;
++	volatile uint8_t *p = nullptr;
++	IOMemoryMap *m = carveMapRw(off, rb * gMode.h, &p);
++	if (!m)
++		return;
++	for (uint32_t y = 0; y < gMode.h; y++) {
++		auto q = reinterpret_cast<volatile const uint64_t *>(p + static_cast<size_t>(y) * rb);
++		bool lit = false;
++		for (uint32_t i = 0; i < 16 && !lit; i++)
++			lit = (q[i] & 0x00ffffff00ffffffULL) != 0;
++		if (lit)
++			r0 = n++ ? r0 : y, r1 = y;
++	}
++	m->release();
++	LOG("conhold: Apple's screen at the end of the hold: %u rows with something at the left edge (%u to %u)", n, r0, r1);
++}
+ // A flip of fb 0 that came to gopfb while the hold lasts: kept off the panel.
+ bool conKeep(uint64_t a) {
+ 	if (!daldry::gConHold)
+@@ -5695,6 +5740,7 @@ bool conFlip(uint32_t hw, uint32_t val) {
+ void conRelease(const char *why) {
+ 	if (!OSCompareAndSwap(1, 0, &daldry::gConHold))
+ 		return;
++	gConWas = 0;
+ 	gConWhy = why, gConLog = true;  // written down at the next tick, with the registers as they are then
+ 	if (gCurApple) {  // Apple's cursor: the two controls as it last wrote them
+ 		if (daldry::gConCur)
+@@ -5715,11 +5761,11 @@ void conLook() {
+ 		why = gConSeeded ? "25 s after the seed" : "25 s without Apple's screen";
+ 	else if (gConKept && now > gConFirst && now - gConFirst > 15000000000ULL)
+ 		why = "15 s after the first flip held";
+-	else if (gConKept && last && (gPresOn || (gConCarve && !gConPic)) && now - gConLookAt >= 40000000ULL) {
++	else if (gConKept && last && (gPresOn || gConCarve) && now - gConLookAt >= 40000000ULL) {
+ 		gConLookAt = now;
+ 		bool blank = conBlank(last);
+ 		if (blank)
+-			gConLooks = gConLooks + 1;
++			gConLooks = gConLooks + 1, gConAgain = gConAgain + (gConPic ? 1 : 0);
+ 		else if (!gConPic && gConCarve)
+ 			gConPic = now;  // 0199: only noted: how long the presenter's start keeps a picture that is there off the panel
+ 		if (gPresOn && !blank)
+@@ -5906,10 +5952,11 @@ void tickThread(void *, wait_result_t) {
+ 		gTicks++;
+ 		if (gConLog) {  // 0196
+ 			gConLog = false;
+-			LOG("conhold: released (%s): %u flips kept off the panel, %u changes of surface, %u blank looks, %llu ms after the seed (the first flip after %llu ms, the first picture after %llu ms); HUBP0 at %x_%08x, "
++			LOG("conhold: released (%s): %u flips kept off the panel, %u changes of surface, %u blank looks, %llu ms after the seed (the first flip after %llu ms, the first picture after %llu ms, blank again %llu times); HUBP0 at %x_%08x, "
+ 			    "cursor CONTROL %x, CNVC %x",
+ 			    gConWhy, gConKept, gConSurfaces, gConLooks, (conNs() - gConArmed) / 1000000, gConFirst > gConArmed ? (gConFirst - gConArmed) / 1000000 : 0,
+-			    gConPic > gConArmed ? (gConPic - gConArmed) / 1000000 : 0, mmioRead(0x3acb), mmioRead(0x3aca), mmioRead(0x3b38), mmioRead(0x41b1));
++			    gConPic > gConArmed ? (gConPic - gConArmed) / 1000000 : 0, gConAgain, mmioRead(0x3acb), mmioRead(0x3aca), mmioRead(0x3b38), mmioRead(0x41b1));
++			conEdges();
+ 		}
+ 		if (daldry::gConHold)  // 0196, 0197
+ 			conLook();
+@@ -6010,6 +6057,7 @@ mach_vm_address_t gfbOrgRegIrq, gfbOrgUnregIrq, gfbOrgSetIrqState;
+ // scanning out the console at VRAM offset 0 (aperture unchanged, BAR0 + 0); the accelerator's own
+ // screen resource sits at VRAM + 16 MB until patch 0029 points the HUBP0 at it.
+ constexpr uint64_t NdrvReserve = 0x1000000, FbOffset = 0x1000000;
++static_assert(ConAt == FbOffset, "0200");
+ // Patch 0120: fb1's screen right after fb0's (fb0's 1080p screen is 0x7e9000 bytes), still inside the 0xa000000
+ // block set_display_mode_and_vram frees. 0119 gave fb1 no "ATY,fb_offset", so the accelerator reserved it at
+ // offset 0, on top of the console reservation, failed twice and IOAccelDisplayMachine::display_mode_did_change
+@@ -6714,7 +6762,8 @@ IODeviceMemory *appleAperture(void *fb) {
+ 		    m ? "" : ": NOT made, gopfb's");
+ 	if (m && daldry::gConHold && !gConSeeded) {  // 0196: before findConsole moves the kernel console into this aperture
+ 		gConSeeded = true;
+-		if (!conSeed(m))
++		gConWas = 0;  // 0200
++		if (!conSeed(m->getPhysicalAddress(), m->getLength(), false))
+ 			daldry::gConHold = false;  // without the console on the panel the hold would only hide the cursor
+ 	}
+ 	vram->release();
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 7ac5e6d..7b3ec82 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1312,7 +1312,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0199, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0200, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

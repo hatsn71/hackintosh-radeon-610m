@@ -116,8 +116,8 @@ gva_pref() {
     warn "could not write $P; hardware video stays in software for apps until: sudo defaults write $P gvaForceAMDKE -bool YES"
 }
 
-kext_label() {  # "kext patch 00NN" of a kext's binary
-  local l; l=$(strings "$1/Contents/MacOS/RembrandtGfx" 2>/dev/null | grep -Eo 'kext patch 00[0-9]+[a-z]?' | head -1 || true)
+kext_label() {  # "kext patch 00NN" / "0NNN" of a kext's binary
+  local l; l=$(strings "$1/Contents/MacOS/RembrandtGfx" 2>/dev/null | grep -Eo 'kext patch 0*[0-9]+[a-z]?' | head -1 || true)
   echo "${l:-unknown label}"
 }
 

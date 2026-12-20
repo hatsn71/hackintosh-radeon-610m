@@ -1,0 +1,364 @@
+From 28b83c946f8f706320053a9384a2595590445c0a Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Sun, 20 Dec 2026 06:47:13 +0700
+Subject: [PATCH] RembrandtGfx: 0196, no black gap in the boot: the console
+ follows the kernel into Apple's screen and stays until WindowServer has a
+ picture (-rmbconhold)
+
+The boot of 20/12 (0194, bootdiag) showed why the panel goes black for three
+seconds and comes back with WindowServer's arrow at the top left: at +14.4 s
+WindowServer's open of fb 0 makes IOFramebuffer::doSetup map fb 0's system
+aperture (Apple's screen at VRAM + 0x1000000) and findConsole switch the kernel
+console to it, while HUBP0 kept scanning the firmware's GOP console at VRAM + 0,
+so the logo and the bar froze; at +17.9 s the accelerator's first 'amtr' flips
+pointed HUBP0 at WindowServer's surfaces, which nothing had drawn yet, and they
+stayed black until loginwindow's boot screen at +21.2 s. It was not the colour
+module of the boot mode set, as the first reading of the timeline guessed.
+
+-rmbconhold (with -rmbdalapt, -rmbdalfb, -rmbgopflip and -rmbdalpres; off
+unless set):
+- conSeed: once, from fb 0's first getApertureRange, before findConsole, the
+  firmware console is copied into the aperture, chunk by chunk through the
+  carve-out with each chunk compared against the BAR first, and HUBP0 is pointed
+  at the aperture: the same picture from then on, in the memory the kernel
+  console draws into.
+- conKeep: gopfb's flips stay off the panel while the hold lasts; the cursor's
+  enable bit is kept off the register on both cursor paths (curW, conCurCtl).
+- conFlip: Apple's presenter's live flips are held too as long as their surface
+  is all black (32 by 24 pixels through the carve-out, at most every 40 ms).
+- conRelease: the first presenter flip whose surface is not blank lets go, writes
+  the held address, the cursor and the tiling registers; and never without an
+  end: 15 s after the first flip held, or 25 s after the seed.
+
+flipTiling takes a noLog flag for the release, which may run under the
+accelerator's locks.
+
+Co-Authored-By: ZCode (GLM) <noreply@example.invalid>
+---
+ src/RembrandtGfx/display.cpp    | 225 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ 2 files changed, 223 insertions(+), 4 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 172ea47..05dcd82 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -33,6 +33,12 @@ bool quiet() {
+ 	return q;
+ }
+ 
++// 0196: gopfb's side of the boot console hold (conhold), called from the DAL's presenter window in daldry below.
++namespace gopfb {
++void conRelease(const char *why);
++bool conFlip(uint32_t hw, uint32_t val);
++}
++
+ namespace {
+ 
+ const DcnRemap *find(uint32_t reg) {
+@@ -861,6 +867,22 @@ PresKept gPresOther[64];  // registers left out although the DAL wanted another
+ volatile bool gPres1;
+ volatile uint32_t gPres1Live, gPres1Kept;
+ constexpr uint32_t Otg1Lock = 0x50cb;
++// 0196 (-rmbconhold): the boot console stays on the panel until Apple's presenter has a frame of its own (gopfb's conSeed,
++// conKeep, conFlip, conRelease). While the hold lasts the enable bit of the cursor (HUBP0_CURSOR_CONTROL 0x3b38 and CNVC_CUR0's
++// control 0x41b1, bit 0) is kept off the register whichever of the two cursor paths macOS drives; what Apple's path wrote is
++// kept here for the release, gopfb's path is programmed again from its own state.
++volatile uint32_t gConHold;
++volatile uint32_t gConCur, gConCur2;
++uint32_t conCurCtl(uint32_t hw, uint32_t v) {
++	if (gConHold) {
++		if (hw == 0x3b38)
++			gConCur = v;
++		else
++			gConCur2 = v;
++		v &= ~1u;
++	}
++	return v;
++}
+ bool presReg(uint32_t hw) {
+ 	if (gPresDry)
+ 		return false;
+@@ -878,6 +900,11 @@ void presWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 			return;
+ 		}
+ 		gPresLiveN++;
++		if (gConHold && gPresFlip && (hw == 0x3aca || hw == 0x3acb) && !gopfb::conFlip(hw, val)) {  // 0196: its surface is blank
++			put(hw, val);  // the panel keeps the boot console; the address stays in the shadow
++			gPresKeptN++;
++			return;
++		}
+ 		if (hw == 0x9102) {  // every word of the gamma table with its own index (0154)
+ 			liveWrite(0x9101, gPresIdx++ & 0x1ff);
+ 			liveWrite(hw, val);
+@@ -952,7 +979,7 @@ void curWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 	}
+ 	if (kind == KDal && curReg(hw)) {
+ 		gCurLiveN++;
+-		liveWrite(hw, val);
++		liveWrite(hw, (hw == 0x3b38 || hw == 0x41b1) ? conCurCtl(hw, val) : val);  // 0196
+ 		return;
+ 	}
+ 	put(hw, val);
+@@ -5134,7 +5161,7 @@ volatile uint64_t gFlipPtr;
+ // (bits 9/11) cleared, DIM_TYPE kept. Written before the address so the flip latches them together;
+ // only when the value changes. Anything out of range leaves both registers alone.
+ volatile uint32_t gTilingLast = 0xffffffff, gAddrCfgLast = 0xffffffff;
+-void flipTiling() {
++void flipTiling(bool noLog = false) {  // 0196: noLog = called under the accelerator's locks
+ 	constexpr uint32_t D = 0x34C0;
+ 	if (!gFlipPtr)
+ 		return;
+@@ -5154,7 +5181,7 @@ void flipTiling() {
+ 	if (addrCfg == gAddrCfgLast && tiling == gTilingLast)
+ 		return;
+ 	static uint32_t changes;
+-	if (changes++ < 10)
++	if (changes++ < 10 && !noLog)
+ 		LOG("gopfb: flip tiling: pipes %u ilv %u frags %u pkrs %u sw %u -> ADDR_CONFIG %x (was %x) TILING_CONFIG %x (was %x)", pipes, ilv, frags,
+ 		    pkrs, sw, addrCfg, mmioRead(D + 0x5e6), tiling, cur);
+ 	mmioWrite(D + 0x5e6, addrCfg);
+@@ -5371,7 +5398,169 @@ void scaleTick(uint32_t tick) {
+ 	}
+ }
+ 
++// 0196 (-rmbconhold, with -rmbdalapt, -rmbdalfb, -rmbgopflip and -rmbdalpres): no black boot. What the boot of 20/12 showed
++// (0194, bootdiag, and IOGraphicsFamily's doSetup / findConsole read in the SystemKC): at +14.4 s WindowServer's open of fb 0
++// makes IOFramebuffer::doSetup map fb 0's system aperture - Apple's screen at VRAM + 0x1000000 - and findConsole switches the
++// kernel console to it, while HUBP0 kept scanning the firmware's GOP console at VRAM + 0: the logo and the bar froze. At +17.9 s
++// the accelerator's first 'amtr' flips pointed HUBP0 at WindowServer's surfaces, which nothing had drawn, and they stayed black
++// until loginwindow's boot screen at +21.2 s, with WindowServer's arrow at the top left. With the switch:
++//   conSeed     once, from fb 0's first getApertureRange (appleAperture), before findConsole: the firmware console is copied
++//               into the aperture and HUBP0 pointed at it - the same picture from then on, the bar goes on being drawn in it;
++//   conKeep     gopfb's flips stay off the panel while the hold lasts; the cursor stays hidden (curW, daldry's conCurCtl);
++//   conFlip     Apple's presenter's live flips too, as long as their surface is blank (all black: conBlank looks at 32 by 24
++//               pixels through the carve-out, at most every 40 ms);
++//   conRelease  lets go at the presenter's first flip whose surface is not blank (loginwindow's boot screen here), or, never
++//               without an end, 15 s after the first flip held or 25 s after the seed.
++bool gConOn;
++volatile uint32_t gConKept, gConSurfaces, gConLooks;  // flips kept off the panel (both paths), surfaces among them, blank looks
++volatile uint64_t gConArmed, gConFirst, gConLookAt;
++uint64_t gConLast, gConMc, gConHi;
++volatile bool gConSeeded, gConLog;
++const char *gConWhy;
++void curReprogram(void *fb);
++extern bool gCurReady, gCurImage;
++extern volatile bool gCurApple;
++uint64_t conNs() {
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++// The firmware console into the aperture, HUBP0 at the aperture, before the kernel console moves there. Chunk by chunk through
++// the carve-out (0115's mapping; a copy through the BAR reads a byte at a time), each line flushed after the write, and each
++// chunk compared with what the BAR shows before HUBP0 is touched: a mapping that is not the same memory stops it.
++bool conSeed(IODeviceMemory *aperture) {
++	constexpr uint64_t Vram = 0x80000000ULL, Chunk = 0x100000;
++	uint32_t bytes = static_cast<uint32_t>(static_cast<uint64_t>(gMode.rowBytes) * gMode.h);
++	uint64_t off = gMode.hubpMc - gMode.fbBaseMc, basePhys = gMode.consolePhys - off;
++	uint64_t phys = aperture->getPhysicalAddress(), mc = gMode.fbBaseMc + phys - basePhys, dst = mc - gMode.fbBaseMc;
++	uint64_t base = carvePhysBase();
++	const char *why = !gGopFlipWrites ? "-rmbgopflip is off"
++	                  : !gMode.consolePhys || !gMode.fbBaseMc || gMode.hubpMc < gMode.fbBaseMc ? "no firmware console"
++	                  : phys < basePhys || bytes > aperture->getLength() || (mc & 0xff) || mc == gMode.hubpMc ? "the aperture is not a surface of its own"
++	                  : !base || base == 0xFFFFFFull << 24 || off + bytes > Vram || dst + bytes > Vram ? "no carve-out"
++                                                                                                       : nullptr;
++	if (why) {
++		LOG("conhold: NOT seeded: %s (console phys %llx at VRAM +%llx, aperture phys %llx, %x bytes)", why, gMode.consolePhys, off, phys, bytes);
++		return false;
++	}
++	uint64_t t0 = mach_absolute_time();
++	for (uint64_t at = 0; at < bytes; at += Chunk) {
++		uint32_t n = static_cast<uint32_t>(bytes - at < Chunk ? bytes - at : Chunk);
++		volatile uint8_t *src = nullptr, *d = nullptr;
++		IOMemoryMap *ms = carveMapRw(off + at, n, &src), *md = carveMapRw(dst + at, n, &d);
++		bool ok = ms && md;
++		for (uint32_t k = 0; ok && k < 4; k++) {  // both the same memory as through the BAR, before anything is written
++			uint64_t p = (static_cast<uint64_t>(k) + 1) * (n / 5) & ~7ULL;
++			ok = vramRead64(off + at + p) == *reinterpret_cast<volatile const uint64_t *>(src + p) &&
++			     vramRead64(dst + at + p) == *reinterpret_cast<volatile const uint64_t *>(d + p);
++		}
++		if (ok) {
++			memcpy(const_cast<uint8_t *>(d), const_cast<const uint8_t *>(src), n);
++			carveFlush(d, n);  // 0115: the lines go to memory and are dropped: HUBP0 and the kernel console (through the BAR) see them
++			for (uint32_t k = 0; ok && k < 4; k++) {  // and it arrived, through the BAR on both sides
++				uint64_t p = (static_cast<uint64_t>(k) + 1) * (n / 5) & ~7ULL;
++				ok = vramRead64(dst + at + p) == vramRead64(off + at + p);
++			}
++		}
++		if (ms)
++			ms->release();
++		if (md)
++			md->release();
++		if (!ok) {  // a part of the aperture may hold a copy by now: harmless, nothing scans it
++			LOG("conhold: NOT seeded: VRAM +%llx and the aperture are not the same memory through the carve-out and the BAR (chunk %llx)", off, at);
++			return false;
++		}
++	}
++	gConMc = mc, gConArmed = mach_absolute_time();
++	mmioWrite(0x3acb, static_cast<uint32_t>(mc >> 32) & 0xffff);
++	mmioWrite(0x3aca, static_cast<uint32_t>(mc));  // as every gopfb flip: high then low, latched at the next vupdate
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	LOG("conhold: seeded: the firmware console (%x bytes at VRAM +%llx) copied into Apple's screen at VRAM +%llx, HUBP0 pointed at "
++	    "it: %llu us; HUBP0 now %x_%08x",
++	    bytes, off, dst, ns / 1000, mmioRead(0x3acb), mmioRead(0x3aca));
++	return true;
++}
++// A flip of fb 0 that came to gopfb while the hold lasts: kept off the panel.
++bool conKeep(uint64_t a) {
++	if (!daldry::gConHold)
++		return false;
++	if (!gConKept)
++		gConFirst = conNs();
++	gConKept = gConKept + 1;
++	if (a != gConLast)
++		gConSurfaces = gConSurfaces + 1;
++	gConLast = gFlipLast = a;  // the tick thread's look at the flip pointer finds nothing new to program
++	return true;
++}
++// Is the picture on this surface all black? 32 columns by 24 rows of pixels (60 by 45 px apart on this panel: several of them in
++// a logo), two pixels a word, through the carve-out: a row mapped at a time (carveMapRw), each line flushed before it is read
++// (0115). Only reached with the console seeded, which showed the carve-out to be this memory. What cannot be looked at is not blank.
++bool conBlank(uint64_t mc) {
++	constexpr uint64_t Vram = 0x80000000ULL;
++	uint32_t w = gMode.w, h = gMode.h, rb = gMode.rowBytes;
++	uint64_t off = mc - gMode.fbBaseMc, base = carvePhysBase();
++	if (mc == gConMc || mc < gMode.fbBaseMc || (mc & 0xff) || !w || !h || off + static_cast<uint64_t>(rb) * h > Vram || !base || base == 0xFFFFFFull << 24)
++		return false;
++	bool blank = true;
++	for (uint32_t y = h / 48; y < h && blank; y += h / 24) {
++		volatile uint8_t *p = nullptr;
++		IOMemoryMap *m = carveMapRw(off + static_cast<uint64_t>(y) * rb, w * 4, &p);
++		if (!m)
++			return false;
++		for (uint32_t x = w / 64; x < w; x += w / 32) {
++			auto q = p + static_cast<size_t>(x) * 4;
++			carveFlush(q, 8);
++			if (*reinterpret_cast<volatile const uint64_t *>(q) & 0x00ffffff00ffffffULL) {
++				blank = false;
++				break;
++			}
++		}
++		m->release();
++	}
++	return blank;
++}
++// The address registers of a flip of Apple's presenter while the hold lasts (daldry's presWrite): true = through to the
++// hardware, false = kept in the shadow. The high half is held, and written again with the low one when the hold ends.
++bool conFlip(uint32_t hw, uint32_t val) {
++	if (hw == 0x3acb) {
++		gConHi = val & 0xffff;
++		return false;
++	}
++	if (!gConHi)
++		return false;  // no high half seen: never an address of its own
++	uint64_t mc = (gConHi << 32) | val;
++	if (!gConKept)
++		gConFirst = conNs();
++	gConKept = gConKept + 1, gConLast = mc;
++	uint64_t now = conNs();
++	if (gConLookAt && now - gConLookAt < 40000000ULL)
++		return false;  // the last one looked at was blank: this one is not looked at yet
++	gConLookAt = now;
++	if (conBlank(mc)) {
++		gConLooks = gConLooks + 1;
++		return false;
++	}
++	conRelease("Apple's presenter's first flip whose surface is not blank");
++	daldry::liveWrite(0x3acb, static_cast<uint32_t>(gConHi));
++	return true;
++}
++void conRelease(const char *why) {
++	if (!OSCompareAndSwap(1, 0, &daldry::gConHold))
++		return;
++	gConWhy = why, gConLog = true;  // written down by the tick thread: this may run under the accelerator's locks
++	if (gCurApple) {  // Apple's cursor: the two controls as it last wrote them
++		if (daldry::gConCur)
++			daldry::liveWrite(0x3b38, daldry::gConCur);
++		if (daldry::gConCur2)
++			daldry::liveWrite(0x41b1, daldry::gConCur2);
++	} else if (gCurReady && gCurImage && gFbPtr[0])
++		curReprogram(gFbPtr[0]);
++	flipTiling(true);  // ADDR_CONFIG / TILING_CONFIG for WindowServer's surfaces, as the first flip of gopfb would have
++}
+ void gopFlipProgram(uint64_t a) {
++	if (conKeep(a))
++		return;
+ 	if (gScOn) {  // 0148
+ 		gFlipLast = a;
+ 		flipTiling();
+@@ -5537,6 +5726,21 @@ void tickThread(void *, wait_result_t) {
+ 	for (;;) {
+ 		vblWait();
+ 		gTicks++;
++		if (gConLog) {  // 0196: the release itself may have run under the accelerator's locks
++			gConLog = false;
++			LOG("conhold: released (%s): %u flips kept off the panel, %u surfaces, %u blank looks; HUBP0 at %x_%08x, cursor CONTROL %x, CNVC %x",
++			    gConWhy, gConKept, gConSurfaces, gConLooks, mmioRead(0x3acb), mmioRead(0x3aca), mmioRead(0x3b38), mmioRead(0x41b1));
++		}
++		if (daldry::gConHold) {  // 0196: never without an end
++			uint64_t now = conNs();
++			bool late = gConKept && now - gConFirst > 15000000000ULL, old = now - gConArmed > 25000000000ULL;
++			if (late || old) {
++				bool again = gConKept != 0;
++				conRelease(late ? "15 s after the first flip held" : gConSeeded ? "25 s after the seed" : "25 s without Apple's screen");
++				if (again)
++					gopFlipProgram(gConLast);  // the newest frame held: what gopfb would have shown all along
++			}
++		}
+ 		if (gFlipOn && gFlipPtr && gMode.ok && !gTxniLive) {  // 0157: macOS reuses the flip once it is told
+ 			uint64_t a = *reinterpret_cast<const volatile uint64_t *>(gFlipPtr);
+ 			if (a && a != gFlipLast) {
+@@ -6331,6 +6535,11 @@ IODeviceMemory *appleAperture(void *fb) {
+ 	if (n++ < 4 || !m)
+ 		LOG("dalapt: -rmbdalapt: aperture = Apple's: VRAM +%llx length %llx (phys %llx)%s", *off, *len + 0x80, m ? m->getPhysicalAddress() : 0ULL,
+ 		    m ? "" : ": NOT made, gopfb's");
++	if (m && daldry::gConHold && !gConSeeded) {  // 0196: before findConsole moves the kernel console into this aperture
++		gConSeeded = true;
++		if (!conSeed(m))
++			daldry::gConHold = false;  // without the console on the panel the hold would only hide the cursor
++	}
+ 	vram->release();
+ 	return m;
+ }
+@@ -7914,6 +8123,8 @@ void curLock(bool on) {
+ void curW(uint32_t reg, uint32_t v) {
+ 	if (gCurApple)  // 0159
+ 		return;
++	if (daldry::gConHold && (reg == 0x34C0 + 0x678 || reg == 0x34C0 + 0xcf1))
++		v &= ~1u;  // 0196: the cursor stays off the panel while the boot console is held
+ 	mmioWrite(reg, v);
+ 	if (gHdmiMirror)
+ 		mmioWrite(reg + (reg >= 0x4185 ? 0x16b : 0xdc), v);
+@@ -11297,6 +11508,14 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
+ 	gDalApt = gRouted && checkKernelArgument("-rmbdalapt") && checkKernelArgument("-rmbdalfb");  // 0162
++	gConOn = gDalApt && checkKernelArgument("-rmbconhold");  // 0196
++	daldry::gConHold = gConOn && checkKernelArgument("-rmbdalpres");  // the hold ends with the presenter's flip: without it only the seed
++	gConArmed = mach_absolute_time();
++	LOG("conhold: %s",
++	    !gConOn ? "off"
++	            : daldry::gConHold ? "-rmbconhold: the firmware console goes into Apple's screen when the kernel console does, and stays on the "
++	                                "panel until Apple's presenter's first flip that is not blank"
++	                              : "-rmbconhold without -rmbdalpres: nothing to end a hold with, off");
+ 	hdmiout::gOn = checkKernelArgument("-rmbhdmiout");  // patch 0075
+ 	if (hdmiout::gOn) {  // the thread: HPD, EDID over DDC2 (0074), hotplug (0125)
+ 		gHdmiDdcWrites = true;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 5929945..e8365cd 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1312,7 +1312,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0195, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0196, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+
