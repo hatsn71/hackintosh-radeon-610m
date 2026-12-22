@@ -11,6 +11,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **C-states**: `MendocinoCStates` in ioreg shows that C2 (port `0x414`) enters CC6 on all 8 CPUs.
 - **`power-mendocino.sh enable`** disables AmdTscSync and CpuTscSync, and refuses a kext older than 0.4.3; `disable` turns AmdTscSync back on.
 
+### Kext `0244`: sleep with an HDMI monitor connected (2026-12-22)
+
+Patch `0244` onto `0243`. **Tested** on the V14 G4 AMN with two short sleeps: with an HDMI monitor connected the panel was on 1 s after the full wake and HDMI about 4 s after that, and without HDMI the wake was clean too. Not tested with this build: a long sleep. With `0243` the laptop did not wake from a sleep with the HDMI display lit: pipe 1 still counted as set up, so the wake's DMCUB load refused and the rebuild of the panel stopped there. Now the HDMI display goes off at the sleep entry, as on an unplug, and hotplug lights it again once the wake is done.
+
 ### Kext `0243`: the timer thread at 10 Hz on a still panel, power metrics (2026-12-22)
 
 Patch `0243` onto `0242`. **Tested** on the V14 G4 AMN: the slow-down is in the log, scrolling and video normal, `1600×900` and `1344×756` and back without an underflow, short sleeps (wake in 1.2 s), and an HDMI monitor plugged in after a wake (`1920×1080 @ 60 Hz`, lit about 3 s after the plug, no underflow). The effect on the battery is not measured. It brings `0203` to `0205`, which were only in the installed builds, into the series.

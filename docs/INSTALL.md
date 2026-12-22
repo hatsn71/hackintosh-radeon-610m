@@ -173,9 +173,9 @@ Real ACPI S3 sleep needs kext `0242` or newer and one ACPI table. Tested on the 
 
 1. Copy [`installer/acpi/SSDT-S3.aml`](../installer/acpi/SSDT-S3.aml) to `EFI/OC/ACPI` and add it to **ACPI → Add** in `config.plist` (`Enabled` = true). It gives macOS the `_S3` state that the BIOS hides; Windows and Linux do not see it.
 2. Add `-rmbs3` to the boot-args and restart.
-3. Save your work, then try a short sleep from the Apple menu. If the screen stays dark after a wake, press a key.
+3. Save your work, then try a short sleep from the Apple menu. The first key only wakes the laptop and macOS stays in a dark wake: press a key again after about 2 s to turn the screen on.
 
-The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks them needs a table of its own. An HDMI monitor plugged in after a wake works; one left connected during the sleep has not been tested. To turn sleep off again, disable the ACPI entry and remove `-rmbs3`.
+The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks them needs a table of its own. An HDMI monitor can stay connected during the sleep from kext `0244` on; `0243` does not wake with one connected. To turn sleep off again, disable the ACPI entry and remove `-rmbs3`.
 
 ## CPU power module (optional)
 
