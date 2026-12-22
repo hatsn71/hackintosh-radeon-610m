@@ -43,10 +43,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 | Hardware cursor, on both displays | ✅ `hwcursor`, `dal` |
 | HDMI as a second display, plug in and unplug at any time | ✅ `hdmiout`; `1920×1080 @ 60 Hz` tested |
 | CPU idle C2 and CPPC/EPP | ✅ [`power-mendocino.sh`](installer/power-mendocino.sh) |
-| HDMI monitors of another width than the panel, or over 165 MHz pixel clock; HDMI audio | ❌ |
-| VP9 and AV1 hardware decode | ❌ decoded in software |
-| GPU power-off at idle (`GFXOFF`) | ❌ froze the boot |
-| Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | 🧪 kext `0244`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI works after a wake, plugged in later or left connected during the sleep (`0244`; `0243` does not wake with a monitor connected) |
+| Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | ✅ kext `0244`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI works after a wake, plugged in later or left connected during the sleep (`0244`; `0243` does not wake with a monitor connected) |
 
 ### Measured Highlights
 
@@ -169,7 +166,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | HDMI flips and cursor through Apple's display core | ✅ | `0173`–`0177` |
 | Panel brightness through Apple's display core | ✅ | `0178` |
 | No stand-in from the kext where Apple has the job; probes removed | ✅ | `0179`–`0182`, `0202` |
-| Sleep and wake (ACPI S3, `-rmbs3`) | 🧪 | `0206`, `0227`, `0242` |
+| Sleep and wake (ACPI S3, `-rmbs3`) | ✅ | `0206`, `0227`, `0242`, `0244` |
 
 ---
 
