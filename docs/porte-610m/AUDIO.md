@@ -59,6 +59,9 @@ The microphone is quieter without the boost: raise the input volume in System Se
   fix was never read, so this shows the setting, not that it was the cause.
 - The speaker engine ran from 17:35:53 to 17:53:04 without an error. That alone proves nothing, the old dropouts had no
   error either. Not confirmed yet: sound to the ear for that long, sound after a sleep, microphone noise, the jack.
+- Reference while music plays on the speakers (18:38, engine running): power 0 on `0x01`, `0x02` and `0x14`, stream
+  `0x10`, volume `0x57`, speaker output `0x40`, amp `0x02`, not muted, coefficient `0x10` = `0x0020`. This is what a
+  reading taken in the silence has to be compared with.
 - Coefficient `0x36` is `0x7151`. Linux also clears its bit 13 on the ALC257, which this fix does not do. If the
   speakers still go silent, `0x36` = `0x5151` (verbs `02050036 02045151`) is the next thing to try.
 
