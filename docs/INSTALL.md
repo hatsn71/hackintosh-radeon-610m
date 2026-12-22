@@ -175,7 +175,7 @@ Real ACPI S3 sleep needs kext `0242` or newer and one ACPI table. Tested on the 
 2. Add `-rmbs3` to the boot-args and restart.
 3. Save your work, then try a short sleep from the Apple menu. If the screen stays dark after a wake, press a key.
 
-The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks them needs a table of its own. An HDMI monitor after a wake has not been tested. To turn sleep off again, disable the ACPI entry and remove `-rmbs3`.
+The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks them needs a table of its own. An HDMI monitor plugged in after a wake works; one left connected during the sleep has not been tested. To turn sleep off again, disable the ACPI entry and remove `-rmbs3`.
 
 ## CPU power module (optional)
 

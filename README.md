@@ -46,7 +46,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 | HDMI monitors of another width than the panel, or over 165 MHz pixel clock; HDMI audio | ❌ |
 | VP9 and AV1 hardware decode | ❌ decoded in software |
 | GPU power-off at idle (`GFXOFF`) | ❌ froze the boot |
-| Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | 🧪 kext `0243`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI after a wake not tested |
+| Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | 🧪 kext `0243`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI plugged in after a wake works; a monitor left connected during the sleep not tested |
 
 ### Measured Highlights
 
