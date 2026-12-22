@@ -74,6 +74,7 @@ if [ "$MODE" = codec ]; then
     rd "mic 0x12 boost (0 = 0 dB, 3 = max)" 0x12 0xb00 0x2000
     for c in 0x10 0x36 0x46; do coef $c; done
   } | tee "$OUT"
+  ! grep -q '"IOAudioEngineState"=0' "$OUT" || echo "   !!  nothing is playing on the speakers: these are the values of a sleeping codec. Play something and run it again."
   ok "saved in $OUT"
   exit 0
 fi

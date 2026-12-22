@@ -6,7 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Built-in audio: `installer/audio-alc257.sh` (2026-12-22)
 
-**Not tested on the hardware yet**; checked on a copy of the EFI's `config.plist` (install, install again, undo). Details in `docs/porte-610m/AUDIO.md`.
+Installed on the V14 G4 AMN on 2026-12-22: it boots and the "Headphones" entry is gone. **Not confirmed yet**: the speaker dropout and the microphone noise. Details in `docs/porte-610m/AUDIO.md`.
 
 - **Speakers go silent while macOS keeps playing**: the codec's output stage stops, not the stream. Most likely the ALC257's automatic EAPD (coefficient `0x10` bit 9, inferred from Linux). The script adds AppleALC 1.9.8 next to SimpleHDA and clears that bit at boot and on a wake.
 - **"Headphones" listed with nothing plugged in**: layout 100 gives the jack its own output. Layout 11 lists it only while something is plugged in.
