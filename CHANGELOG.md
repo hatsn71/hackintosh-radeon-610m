@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### `SSDT-S3` added (2026-12-22)
+
+[`installer/acpi/SSDT-S3.aml`](installer/acpi/SSDT-S3.aml) and its source, unchanged from [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal) (GPL-2.0). It gives macOS the `_S3` state the BIOS hides, which `-rmbs3` needs. Setup: [`docs/INSTALL.md`](docs/INSTALL.md#sleep-optional-experimental).
+
 ### Kext `0242`: the S3 probes and switches taken out, less log (2026-12-22)
 
 Patch `0242` onto `0227`. **Tested** on the V14 G4 AMN: boot, then two sleeps of about 10 s each; both wakes went through (1.9 s and 1.2 s), picture and video normal afterwards. Not tested with this build: a long sleep, HDMI after a wake.

@@ -48,6 +48,13 @@ SOFTWARE.
 - Origin: [HarveyYasuo/hp-14-em0021la-sequoia](https://github.com/HarveyYasuo/hp-14-em0021la-sequoia), commit `5a4cae73051277ff2276876cfad53ecb9428fe61` (2026-12-06), `src/MendocinoPowerManagement` (0.4.2) and `src/MendocinoTelemetry/Shared/MendocinoCpu.h`.
 - Imported unchanged into [`third_party/mendocino/`](third_party/mendocino/) via [RLuf/hackintosh-radeon-610m-sequoia](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) commit `9221a35`, with the origin's `LICENSE` and `LICENSE.SMCAMDProcessor`. Separate kext, optional ([`installer/power-mendocino.sh`](installer/power-mendocino.sh)); RembrandtGfx does not use its code.
 
+## 660m-Metal (GPL-2.0)
+
+- Origin: [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal), commit `d5937e5fc12ec15b5265592ad473ad7db6a9dd2d` (2026-11-23). Radeon 660M driver for the Lenovo 82TL.
+- [`installer/acpi/SSDT-S3.aml`](installer/acpi/SSDT-S3.aml) and [`SSDT-S3.dsl`](installer/acpi/SSDT-S3.dsl) are copied unchanged from its `dist/acpi/` (AML sha256 `3055844af2c5f9556f673dc190c6f652b98cf9bb5f9ec0e0f7932968edbff9a9`).
+- Ported into the kext (patch `0206`): the PSP teardown at the sleep, the POST at the wake and the GART part.
+- Same license as this project ([`LICENSE`](LICENSE)).
+
 ## Hardware Programming References (No Code Copied)
 
 - **Linux `amdgpu`** (v6.12; GPL-2.0 and MIT per file): register offsets and bitfields (`dcn_3_1_6_offset.h`, `dcn_3_1_6_sh_mask.h`), documented sequences (`hubp3_program_tiling`, OPTC, PSP, and GFX programming). Identical lines: 0.

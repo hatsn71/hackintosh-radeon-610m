@@ -46,7 +46,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 | HDMI monitors of another width than the panel, or over 165 MHz pixel clock; HDMI audio | ❌ |
 | VP9 and AV1 hardware decode | ❌ decoded in software |
 | GPU power-off at idle (`GFXOFF`) | ❌ froze the boot |
-| Sleep (ACPI S3), `-rmbs3`, with `SSDT-S3` from [660m-Metal](https://github.com/rthh21/660m-Metal) | 🧪 kext `0242`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI after a wake not tested |
+| Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | 🧪 kext `0242`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI after a wake not tested |
 
 ### Measured Highlights
 
@@ -263,6 +263,7 @@ OpenCore (EFI/OC)
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |
+| [`installer/acpi/`](installer/acpi/) | `SSDT-S3`, the ACPI table that lets macOS sleep, from [660m-Metal](https://github.com/rthh21/660m-Metal) |
 | [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode/encode check), `metal-textest.swift`, `displaylink-rate.swift` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
 | [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
@@ -276,6 +277,7 @@ OpenCore (EFI/OC)
 - **RembrandtGfx** (Radeon 680M base driver): [caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh) ([GPL-2.0](LICENSE)).
 - **Radeonized** (680M driver): [FranciumOS-org/Radeonized](https://github.com/FranciumOS-org/Radeonized) (MIT) — ported logic and findings used in the display stage (`OTG0` timings, `AGDC` responses, framebuffer readback, linear surface handling).
 - **MendocinoPowerManagement** (CPU idle for the Ryzen 5 7520U): [HarveyYasuo](https://github.com/HarveyYasuo/hp-14-em0021la-sequoia), GPL-2.0, source in [`third_party/mendocino/`](third_party/mendocino/), imported from [RLuf](https://github.com/RLuf/hackintosh-radeon-610m-sequoia).
+- **660m-Metal** (Radeon 660M driver): [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal), GPL-2.0 — [`SSDT-S3`](installer/acpi/) and parts of the S3 sleep code.
 - **Lilu** & **OpenCore**: [acidanthera/Lilu](https://github.com/acidanthera/Lilu) & [acidanthera/OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) (BSD-3-Clause).
 - **Linux `amdgpu` & Mesa**: Hardware programming reference for Mendocino (`GC 10.3.7`, `DCN 3.1.6`, `GE_PC_ALLOC`, `ADDR2_SURFACE_FLAGS`).
 - **610M Port Author**: **Roger Luft** ([about.rogerluft.com.br](https://about.rogerluft.com.br/?lang=en) · [@RLuf](https://github.com/RLuf) · [GitHub Sponsors](https://github.com/sponsors/RLuf)), with `opus-fable`. Full origins and license notices: [`CREDITS.md`](CREDITS.md).

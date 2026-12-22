@@ -167,6 +167,16 @@ bash tools/morning-check.sh                 # what the current boot shows
 
 `dal` was tested on one laptop only (V14 G4 AMN, `1920×1080` panel). Keep a rescue USB stick at hand for the first boot; `features.sh off dal` goes back to the display the firmware set up. Scaled resolutions appear in System Settings; `1600×900` also needs [`installer/display-override/install-override.sh`](../installer/display-override/install-override.sh), which fits that laptop's panel.
 
+## Sleep (optional, experimental)
+
+Real ACPI S3 sleep needs kext `0242` or newer and one ACPI table. Tested on the Lenovo V14 G4 AMN only.
+
+1. Copy [`installer/acpi/SSDT-S3.aml`](../installer/acpi/SSDT-S3.aml) to `EFI/OC/ACPI` and add it to **ACPI → Add** in `config.plist` (`Enabled` = true). It gives macOS the `_S3` state that the BIOS hides; Windows and Linux do not see it.
+2. Add `-rmbs3` to the boot-args and restart.
+3. Save your work, then try a short sleep from the Apple menu. If the screen stays dark after a wake, press a key.
+
+The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks them needs a table of its own. An HDMI monitor after a wake has not been tested. To turn sleep off again, disable the ACPI entry and remove `-rmbs3`.
+
 ## CPU power module (optional)
 
 `MendocinoPowerManagement.kext` (source in [`third_party/mendocino/`](../third_party/mendocino/), build it with `make` there) lets the processor rest in C1 (MWAIT), or C2 with `--mode c2`, when idle. It replaces AMDRyzenCPUPowerManagement and SMCAMDProcessor: both register the kernel's CPU power interface, and a second registration panics the kernel, so the script disables them. CPU temperature sensors, AMD Power Gadget and its boost control go away with them.
