@@ -1,0 +1,195 @@
+From ea66dceb94c01517103e1fc90470882c849e50f5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:30:59 +0700
+Subject: [PATCH] RembrandtGfx: 0244, S3 with an HDMI monitor connected
+
+A sleep with the HDMI display lit never came back. Pipe 1 stayed set up
+in the kext's books, so at the wake dmubLoad refused ("pipe 1 is set up")
+and the rebuild of the panel stopped at its second step. The hotplug
+thread also kept working on hardware that was off.
+
+Now the hotplug thread takes the HDMI display down at the sleep entry, as
+on an unplug, before the GPU goes, and waits until the wake is done. Then
+macOS hears of the unplug, and hotplug lights the display again, as for a
+monitor plugged in after a wake.
+
+Tested (2026-12-22), two short sleeps: with a 1080p monitor connected
+the panel was on 1 s after the full wake and HDMI about 4 s after that;
+without HDMI the wake was clean too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 50 ++++++++++++++++++++++++++++++---
+ src/RembrandtGfx/firmware.cpp   |  5 +++-
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/rmb.hpp        |  1 +
+ 4 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 328785d..78c6f69 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -7500,6 +7500,11 @@ static const uint16_t MirDpp[] = {
+ // MPCC1 = DPP1 -> OPP1, MPC_OUT1_MUX = MPCC1, and a DET segment allocation of its own). Pipe 0 is only read.
+ // gopfb's flip then writes the same surface into HUBP1 (gHdmiMirror). DPP0's colour path is bypassed on macOS
+ // (CM_CONTROL 1), so no LUT has to be copied; DPPCLK1's DTO already runs (DPPCLK_DTO_CTRL 0x1111).
++// 0244: S3 with the HDMI display lit. Pipe 1 stayed set up, so the wake's dmubLoad refused ("pipe 1 is set up") and the panel stayed
++// dark, and hotplug worked on dead hardware meanwhile. So the hotplug thread takes the display down at the sleep entry, before the GPU
++// goes, and does nothing more until the wake is done; then macOS hears of the unplug and hotplug lights the display again.
++volatile bool gSleep, gSleepAck;
++bool gSleepFb1;  // fb1 went offline for the sleep, macOS not told yet
+ void unmirror(const char *why) {
+ 	if (!gHdmiMirror && !gFb1Online)
+ 		return;
+@@ -7509,7 +7514,9 @@ void unmirror(const char *why) {
+ 	for (int i = 0; i < 500 && (gopfb::gH1In || gopfb::gCur1In); i++)  // 0176, 0177
+ 		IODelay(10);
+ 	gHdmiMirror = false;
+-	if (wasFb1)
++	if (wasFb1 && gSleep)
++		gSleepFb1 = true;
++	else if (wasFb1)
+ 		gopfb::fb1Connect();
+ 	gMirrorWrites = true;
+ 	upd(0x3b8f, 1, 1);           // HUBP1 blank
+@@ -7744,7 +7751,7 @@ void extend() {
+ }
+ 
+ void disable() {
+-	unmirror("unplugged");
++	unmirror(gSleep ? "sleep" : "unplugged");
+ 	Ring rg;
+ 	bool ring = ringMap(rg, false);
+ 	gHdmiOutWrites = true;
+@@ -7851,6 +7858,24 @@ void autoStep() {
+ 	if (!gFb1Online)
+ 		LOG("hdmiout: auto: HDMI not up as a display (%s)", gLit ? "extend refused" : "pipe 1 not lit");
+ }
++void sleepHold() {
++	while (gSleep) {
++		if (!gSleepAck) {
++			if (gLit || gTouched)
++				disable();
++			gAutoHi = gAutoLo = gAutoTries = 0;
++			OSSynchronizeIO();
++			gSleepAck = true;
++		}
++		IOSleep(100);
++	}
++	if (gSleepFb1) {
++		gSleepFb1 = false;
++		LOG("hdmiout: awake: the HDMI display may come back");
++		gopfb::fb1Connect();
++		IOSleep(1000);  // Hd1Watch takes fb 1 out of the DAL first, as after an unplug
++	}
++}
+ void poll() {
+ 	if (!gOn)
+ 		return;
+@@ -7869,6 +7894,7 @@ void hdmiDiag(void *, wait_result_t) {
+ 	auto r = [](uint32_t a) { return mmioRead(a); };
+ 	uint32_t last = ~0u, lastY = ~0u, logged = 0;
+ 	for (uint32_t t = 0;; t++) {
++		hdmiout::sleepHold();  // 0244
+ 		uint32_t sense = 0;
+ 		for (uint32_t i = 0; i < 5; i++)
+ 			sense |= ((r(0x53d4 + 8 * i) >> 1) & 1) << i;  // DC_HPD_SENSE of HPD0..4
+@@ -7884,7 +7910,8 @@ void hdmiDiag(void *, wait_result_t) {
+ 		}
+ 		last = sense, lastY = y;
+ 		hdmiout::poll();  // patch 0075
+-		IOSleep(500);
++		for (uint32_t i = 0; i < 5 && !hdmiout::gSleep; i++)
++			IOSleep(100);
+ 	}
+ }
+ 
+@@ -10946,7 +10973,7 @@ void hd1Boot() {
+ 			do {
+ 				IOSleep(100);
+ 				gC1W.step();  // 0177
+-			} while (gH1W.step());
++			} while (hdmiout::gSleep || gH1W.step());  // 0244
+ 			cur1Off("gopfb has the flips");
+ 		}, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+@@ -11717,6 +11744,21 @@ void displayS3Link() {
+ 		LOG("s3 edp: sink link not read at sleep entry (%d)", n);
+ }
+ 
++// 0244: the HDMI display off for a sleep (returns once it is), or allowed again
++void displayS3Hdmi(bool sleeping) {
++	if (!sleeping) {
++		hdmiout::gSleep = false;
++		return;
++	}
++	hdmiout::gSleepAck = false;
++	OSSynchronizeIO();
++	hdmiout::gSleep = true;
++	for (uint32_t ms = 0; hdmiout::gArmed && !hdmiout::gSleepAck && ms < 5000; ms += 10)
++		IOSleep(10);
++	if (hdmiout::gArmed && !hdmiout::gSleepAck)
++		LOG("s3: HDMI NOT taken down in 5 s, the panel may stay dark at the wake");
++}
++
+ hdmiout::Ring *gLevelRing;
+ uint32_t gLevelBw;
+ void displayS3Save() {
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 7bcd52b..c3ee17d 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -119,6 +119,7 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 			gS3WsN = 0;
+ 			LOG("s3: sleep entry #%u (%s)", gS3Cycles, type == kIOMessageSystemWillSleep ? "WillSleep" : "from dark wake");
+ 			displayS3Link();  // 0228
++			displayS3Hdmi(true);  // 0244: before pipe 0's registers are saved
+ 		}
+ 		diskLogSleep(true);
+ 		gKiqSleepSkip = true;
+@@ -133,7 +134,7 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 			LOG("s3: full wake after sleep #%u (GPU %s)", gS3Cycles,
+ 			    gGpuDownForSleep ? "went down for it" : "not down for it or already back");
+ 			if (!gGpuDownForSleep)  // sleep aborted before the GPU went down: nothing to redo at the next power-up
+-				gS3WakePending = false, gWakePost = false;
++				gS3WakePending = false, gWakePost = false, displayS3Hdmi(false);
+ 			if (gGpuDownForSleep)
+ 				s3WakeFallback();  // 0208
+ 		}
+@@ -801,6 +802,8 @@ void s3WakeFallback() {
+ 		        if (orgDeliver && gS3WsN)
+ 			        didWakeReplay();
+ 		        fbPagingOn();  // 0233: WindowServer may go on, with a picture or without
++		        if (!gS3WakePending)  // not asleep again already
++			        displayS3Hdmi(false);  // 0244
+ 		        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		        LOG("s3: wake #%u done, %llu ms after the full wake", gS3Cycles, ns / 1000000);
+ 	        },
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index aabbecb..b8f0ab1 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1133,7 +1133,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0243, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0244, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 2c67786..cfe1c78 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -220,6 +220,7 @@ extern volatile bool gS3EdpWrites;  // 0227
+ void displayS3Save();
+ void displayS3Link();
+ void displayS3Wake();
++void displayS3Hdmi(bool sleeping);  // 0244
+ 
+ // SMU 13.0.1 shim: replaces HWLibs' SMU SWIP entry points (sw_init/hw_init/hw_exit/sw_exit).
+ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+-- 
+2.50.1 (Apple Git-155)
+
