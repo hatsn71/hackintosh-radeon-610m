@@ -46,7 +46,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 | HDMI monitors of another width than the panel, or over 165 MHz pixel clock; HDMI audio | ❌ |
 | VP9 and AV1 hardware decode | ❌ decoded in software |
 | GPU power-off at idle (`GFXOFF`) | ❌ froze the boot |
-| Sleep and wake with Apple's display core | not tested |
+| Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | 🧪 kext `0242`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). HDMI after a wake not tested |
 
 ### Measured Highlights
 
@@ -141,7 +141,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** There are **201 patch files** (`0001`–`0202`, no `0052`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number. See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** There are **204 patch files** (`0001`–`0202` without `0052`, `0206`, `0227`, `0242`; `0203`–`0205` were never in the series, `0207`–`0226` are part of `0206` and `0228`–`0241` of `0227`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number, except `0206` (logs `0226`) and `0227` (logs `0241`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -169,6 +169,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | HDMI flips and cursor through Apple's display core | ✅ | `0173`–`0177` |
 | Panel brightness through Apple's display core | ✅ | `0178` |
 | No stand-in from the kext where Apple has the job; probes removed | ✅ | `0179`–`0182`, `0202` |
+| Sleep and wake (ACPI S3, `-rmbs3`) | 🧪 | `0206`, `0227`, `0242` |
 
 ---
 
@@ -238,7 +239,7 @@ OpenCore (EFI/OC)
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
  │   ├─ hardware video: on by default since 0072 (-rmbnovcn = off)
  │   └─ optional: -rmbhwcursor, -rmbhdmiout and the -rmbdal* set (features.sh on hwcursor hdmiout dal)
- └─ Lilu + RembrandtGfx (200 patches over upstream 87a01b5)
+ └─ Lilu + RembrandtGfx (204 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
@@ -258,10 +259,11 @@ OpenCore (EFI/OC)
 | Path | Contents |
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`) |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 200 patches in the series, applicable via `git am` onto upstream `87a01b5` |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 204 patches in the series, applicable via `git am` onto upstream `87a01b5` |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |
+| [`installer/acpi/`](installer/acpi/) | `SSDT-S3`, the ACPI table that lets macOS sleep, from [660m-Metal](https://github.com/rthh21/660m-Metal) |
 | [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode/encode check), `metal-textest.swift`, `displaylink-rate.swift` |
 | [`docs/porte-610m/setup/build-mac.sh`](docs/porte-610m/setup/build-mac.sh) | Builds the kext natively on macOS (used by CI) |
 | [`docs/porte-610m/`](docs/porte-610m/) | Original development archive (patch history, lab scripts, research tools), kept as written, mostly in Portuguese |
@@ -275,6 +277,7 @@ OpenCore (EFI/OC)
 - **RembrandtGfx** (Radeon 680M base driver): [caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh) ([GPL-2.0](LICENSE)).
 - **Radeonized** (680M driver): [FranciumOS-org/Radeonized](https://github.com/FranciumOS-org/Radeonized) (MIT) — ported logic and findings used in the display stage (`OTG0` timings, `AGDC` responses, framebuffer readback, linear surface handling).
 - **MendocinoPowerManagement** (CPU idle for the Ryzen 5 7520U): [HarveyYasuo](https://github.com/HarveyYasuo/hp-14-em0021la-sequoia), GPL-2.0, source in [`third_party/mendocino/`](third_party/mendocino/), imported from [RLuf](https://github.com/RLuf/hackintosh-radeon-610m-sequoia).
+- **660m-Metal** (Radeon 660M driver): [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal), GPL-2.0 — [`SSDT-S3`](installer/acpi/) and parts of the S3 sleep code.
 - **Lilu** & **OpenCore**: [acidanthera/Lilu](https://github.com/acidanthera/Lilu) & [acidanthera/OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) (BSD-3-Clause).
 - **Linux `amdgpu` & Mesa**: Hardware programming reference for Mendocino (`GC 10.3.7`, `DCN 3.1.6`, `GE_PC_ALLOC`, `ADDR2_SURFACE_FLAGS`).
 - **610M Port Author**: **Roger Luft** ([about.rogerluft.com.br](https://about.rogerluft.com.br/?lang=en) · [@RLuf](https://github.com/RLuf) · [GitHub Sponsors](https://github.com/sponsors/RLuf)), with `opus-fable`. Full origins and license notices: [`CREDITS.md`](CREDITS.md).
