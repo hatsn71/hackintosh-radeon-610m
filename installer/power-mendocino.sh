@@ -8,7 +8,9 @@
 #   bash power-mendocino.sh enable [--mode c1|c2|hlt] [--kext DIR]
 #                                                   install MendocinoPowerManagement.kext, load it after Lilu,
 #                                                   disable AMDRyzenCPUPowerManagement and SMCAMDProcessor, and
-#                                                   set the idle boot-arg (-rmbpmidle-c1 by default)
+#                                                   set the idle boot-arg (-rmbpmidle-c1 by default); from 0.4.3 it
+#                                                   syncs the TSCs once at boot and after a wake, so AmdTscSync and
+#                                                   CpuTscSync are disabled too (disable turns AmdTscSync back on)
 #   bash power-mendocino.sh disable                 back to AMDRyzenCPUPowerManagement + SMCAMDProcessor
 #   bash power-mendocino.sh restore                 put back the config.plist from the newest backup of this script
 #   bash power-mendocino.sh cppc-on [--profile P | --epp N | --ac N --batt M]
@@ -50,7 +52,7 @@ while [ $# -gt 0 ]; do
     --efi) EFIDISK=$2; shift ;;
     --config) CONFIG=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
@@ -211,6 +213,9 @@ if [ "$MODE" = enable ]; then
   fi
   [ -n "$PMKEXT" ] && [ -f "$PMKEXT/Contents/MacOS/MendocinoPowerManagement" ] ||
     stop "no MendocinoPowerManagement.kext. Build it (third_party/mendocino/MendocinoPowerManagement: make) and pass --kext."
+  # Without its TSC sync (0.4.3) and with AmdTscSync disabled below, the cores' TSCs would stay apart.
+  grep -q MendocinoTscSyncBoot "$PMKEXT/Contents/MacOS/MendocinoPowerManagement" ||
+    stop "$PMKEXT is older than 0.4.3 and does not sync the TSCs. Build the one in third_party/mendocino."
 fi
 
 # ---------------------------------------------------------------- where the config is
@@ -250,6 +255,7 @@ idle = sys.argv[4] if len(sys.argv) > 4 else 'c1'
 BOOT = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
 IDLE = ['-rmbpmidle-c1', '-rmbpmidle-c2', '-rmbpmidle-hlt']
 AMD = ('AMDRyzenCPUPowerManagement.kext', 'SMCAMDProcessor.kext')
+TSC = ('AmdTscSync.kext', 'CpuTscSync.kext')  # MendocinoPowerManagement 0.4.3 syncs the TSCs itself
 c = plistlib.load(open(src, 'rb'))
 ka = c['Kernel']['Add']
 nv = c.setdefault('NVRAM', {}).setdefault('Add', {}).setdefault(BOOT, {})
@@ -257,7 +263,7 @@ args = nv.get('boot-args', '').split()
 def show():
     for e in ka:
         b = e.get('BundlePath', '')
-        if b in AMD + ('MendocinoPowerManagement.kext', 'Lilu.kext'):
+        if b in AMD + TSC + ('MendocinoPowerManagement.kext', 'Lilu.kext'):
             print('   %-36s %s%s' % (b, 'enabled' if e.get('Enabled') else 'disabled',
                   (' (kernel %s..%s)' % (e.get('MinKernel') or '-', e.get('MaxKernel') or '-')) if b.startswith('Mendocino') else ''))
     print('   idle boot-arg: %s' % (' '.join(a for a in args if a in IDLE) or 'none'))
@@ -268,16 +274,16 @@ if action == 'enable':
     at = next((i + 1 for i, e in enumerate(ka) if e.get('BundlePath') == 'Lilu.kext'), None)
     if at is None: sys.exit('   no Lilu.kext in Kernel > Add')
     ka.insert(at, {'Arch': 'x86_64', 'BundlePath': 'MendocinoPowerManagement.kext',
-                   'Comment': 'MendocinoPowerManagement 0.4.2 (CPU idle C1/C2), instead of AMDRyzenCPUPowerManagement',
+                   'Comment': 'MendocinoPowerManagement 0.4.5 (CPU idle C1/C2, TSC sync), instead of AMDRyzenCPUPowerManagement and AmdTscSync',
                    'Enabled': True, 'ExecutablePath': 'Contents/MacOS/MendocinoPowerManagement', 'MaxKernel': '',
                    'MinKernel': '24.6.0', 'PlistPath': 'Contents/Info.plist'})
     for e in ka:
-        if e.get('BundlePath') in AMD: e['Enabled'] = False
+        if e.get('BundlePath') in AMD + TSC: e['Enabled'] = False
     args = [a for a in args if a not in IDLE] + ['-rmbpmidle-' + idle]
 elif action == 'disable':
     for e in ka:
         if e.get('BundlePath') == 'MendocinoPowerManagement.kext': e['Enabled'] = False
-        if e.get('BundlePath') in AMD: e['Enabled'] = True
+        if e.get('BundlePath') in AMD + ('AmdTscSync.kext',): e['Enabled'] = True  # the TSCs need syncing without it
     args = [a for a in args if a not in IDLE]
 nv['boot-args'] = ' '.join(args)
 plistlib.dump(c, open(out, 'wb'))

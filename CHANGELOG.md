@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### MendocinoPowerManagement `0.4.5`: its own TSC sync (2026-12-22)
+
+- **TSC sync** once at boot and once after a wake, in place of AmdTscSync, which stopped every CPU with interrupts off every 5 s. Two boots with it panicked about 7 s in, with a CPU that did not answer a TLB shootdown (2026-12-19 and 2026-12-20). `-rmbnotscsync` turns the new one off.
+- **Measured** on the V14 G4 AMN: 2.5 billion cycles apart before, 280 after the boot sync and 224 after the sync of an S3 wake.
+- **C-states**: `MendocinoCStates` in ioreg shows that C2 (port `0x414`) enters CC6 on all 8 CPUs.
+- **`power-mendocino.sh enable`** disables AmdTscSync and CpuTscSync, and refuses a kext older than 0.4.3; `disable` turns AmdTscSync back on.
+
 ### Kext `0243`: the timer thread at 10 Hz on a still panel, power metrics (2026-12-22)
 
 Patch `0243` onto `0242`. **Tested** on the V14 G4 AMN: the slow-down is in the log, scrolling and video normal, `1600×900` and `1344×756` and back without an underflow, one short sleep (wake in 1.2 s). The effect on the battery is not measured. It brings `0203` to `0205`, which were only in the installed builds, into the series.
