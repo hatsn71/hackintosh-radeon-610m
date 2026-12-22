@@ -11,6 +11,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **C-states**: `MendocinoCStates` in ioreg shows that C2 (port `0x414`) enters CC6 on all 8 CPUs.
 - **`power-mendocino.sh enable`** disables AmdTscSync and CpuTscSync, and refuses a kext older than 0.4.3; `disable` turns AmdTscSync back on.
 
+### Kext `0245`: a hang after a sleep with dark wakes in it (2026-12-23)
+
+Patch `0245` onto `0244`. **Not tested on the hardware yet.** With `0239` to `0244`, a laptop that woke in the background and slept again could hang at the next full wake: the panel came on, but WindowServer waited in `IOGraphicsAccelerator2::acceleratorWaitEnabled` until the watchdog reported it. Each sleep sends the framebuffers' `WillSleep` again and the accelerator counts them, but the kext answered a repeated one with a single `DidWake`. Now each `WillSleep` gets its `DidWake`, however many dark wakes there were. The recording and replay code passes a simulation with 1, 2, 3 and 9 sleeps in a row; the old code gets stuck in it from 2 on.
+
 ### Kext `0244`: sleep with an HDMI monitor connected (2026-12-22)
 
 Patch `0244` onto `0243`. **Tested** on the V14 G4 AMN with two short sleeps: with an HDMI monitor connected the panel was on 1 s after the full wake and HDMI about 4 s after that, and without HDMI the wake was clean too. Not tested with this build: a long sleep. With `0243` the laptop did not wake from a sleep with the HDMI display lit: pipe 1 still counted as set up, so the wake's DMCUB load refused and the rebuild of the panel stopped there. Now the HDMI display goes off at the sleep entry, as on an unplug, and hotplug lights it again once the wake is done.
