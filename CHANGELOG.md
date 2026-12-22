@@ -13,7 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Kext `0243`: the timer thread at 10 Hz on a still panel, power metrics (2026-12-22)
 
-Patch `0243` onto `0242`. **Tested** on the V14 G4 AMN: the slow-down is in the log, scrolling and video normal, `1600×900` and `1344×756` and back without an underflow, one short sleep (wake in 1.2 s). The effect on the battery is not measured. It brings `0203` to `0205`, which were only in the installed builds, into the series.
+Patch `0243` onto `0242`. **Tested** on the V14 G4 AMN: the slow-down is in the log, scrolling and video normal, `1600×900` and `1344×756` and back without an underflow, short sleeps (wake in 1.2 s), and an HDMI monitor plugged in after a wake (`1920×1080 @ 60 Hz`, lit about 3 s after the plug, no underflow). The effect on the battery is not measured. It brings `0203` to `0205`, which were only in the installed builds, into the series.
 
 - **Still panel**: gopfb's timer thread wakes 10 times a second instead of 60 while nothing changes (`features.sh off tickidle`, `-rmbnotickidle` = always 60).
 - **Fixed**: that never happened before. With `-rmbdalscale` the check took the feature for a scaled mode in use, and the framebuffers without a display counted too. The first slow-down now writes `still panel: tick at 10 Hz`.
