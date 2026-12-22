@@ -2,7 +2,8 @@
 
 Status 2026-12-22: cause of the three problems below found; the fix is prepared in
 [`installer/audio-alc257.sh`](../../installer/audio-alc257.sh) and installed. Of the three only the "Headphones" entry is
-confirmed so far. The first version did not cure the dropout; the second (`AFGLowPowerState` 0) is **not tested yet**.
+confirmed so far. The first version did not cure the dropout; the second (`AFGLowPowerState` 0) is
+installed and plays, but the case that failed (a wake, then the microphone used while music plays) is **not tested yet**.
 
 ## Hardware and drivers
 
@@ -40,14 +41,14 @@ Read on 2026-12-22 at 19:25, music running, no sound, after two sleeps (awake ag
 |---|---|---|
 | codec (AFG `0x01`) power | `0x000`, D0 | `0x233`, **D3** |
 | DAC `0x02`, speaker `0x14` power | `0x00` | `0x30`: D0 asked for, D3 actual |
-| DAC volume | `0x57` | `0x57`, though macOS had set `0x46` |
-| stream, pin, amplifier, mute, coefficients | | the same |
+| stream, volume, pin, amplifier, mute, coefficients | | the same |
 
-- macOS' side was up: engine running, `IOAudioPowerState` 2 (active). Setting the volume did not reach the sleeping codec.
+- macOS' side was up: engine running, `IOAudioPowerState` 2 (active).
 - `AppleHDAFunctionGroup::setPowerState` counts users, and at zero sends the codec to `AFGLowPowerState`, 3 in
   AppleALC's layouts. An engine's path is powered down 30 s after the engine stops (`0x7530` ms in `AppleHDADriver`).
-- The microphone stopped at 19:23:21.3 with the music still running. 30 s later is 19:23:51.3, and the first volume change
-  that never arrived is from 19:23:51.8. The earlier dropouts fit too: each choice of Headphones and back stopped an engine.
+- The microphone stopped at 19:23:21.3 with the music still running. 30 s later is 19:23:51.3; the user
+  reported the silence as following a volume change, and the first one is from 19:23:51.8. The moment the codec went to
+  D3 was not logged, only that it was there at 19:25:11. The earlier dropouts fit too: each choice of Headphones and back stopped an engine.
 - It does not recover by pausing: the driver is still "active", so nothing powers the codec up again. After the driver went
   idle (a few minutes without sound) a new stream was fine.
 - Checked with a silent file: writing D3 to the codec gives exactly the values of the silence, writing D0 the good ones.
@@ -87,7 +88,14 @@ The microphone is quieter without the boost: raise the input volume in System Se
 - Reference while music plays on the speakers (18:38, engine running): power 0 on `0x01`, `0x02` and `0x14`, stream
   `0x10`, volume `0x57`, speaker output `0x40`, amp `0x02`, not muted, coefficient `0x10` = `0x0020`. This is what a
   reading taken in the silence has to be compared with.
+- The DAC's volume always reads `0x57`, whatever the slider says (63 % and 58 % tried while it played): macOS sets the
+  volume before the codec. It says nothing about a dropout.
 - Coefficient `0x36` is `0x7151`. Linux also clears its bit 13 on the ALC257; nothing here points at it, so it is left alone.
+
+## Second version (2026-12-22, booted 19:34:29)
+
+`AFGLowPowerState` 0 is in the registry, music plays and the codec is in D0 (19:36). No sleep and no use of the microphone
+in this boot yet, so this does not show that the dropout is cured.
 
 ## If the speakers still go silent
 
