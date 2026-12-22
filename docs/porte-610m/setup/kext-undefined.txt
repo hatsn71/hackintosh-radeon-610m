@@ -379,6 +379,7 @@ _nanoseconds_to_absolutetime
 _panic
 _printf
 _registerPrioritySleepWakeInterest
+_registerSleepWakeInterest
 _snprintf
 _strchr
 _strcmp

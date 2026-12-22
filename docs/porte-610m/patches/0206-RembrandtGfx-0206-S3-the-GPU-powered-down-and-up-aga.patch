@@ -1,0 +1,1305 @@
+From ffba3d8f75e28e7cd87380499b6353e4fa2877b9 Mon Sep 17 00:00:00 2001
+From: hatsn71 <mhats721@gmail.com>
+Date: Tue, 22 Dec 2026 19:15:41 +0700
+Subject: [PATCH 206/208] RembrandtGfx: 0206, S3: the GPU powered down and up
+ again (-rmbs3)
+
+First half of ACPI S3 at stage 3, one patch for what were 0206 to 0226; the
+tree is the one of 0226, and the kext logs that number. The PSP teardown, the
+wake POST and the GART part are ported from rthh21/660m-Metal (GPL-2.0,
+d5937e5).
+
+At the sleep: Apple never powers the TTL down here, so the kext does it
+after AMDHardware::powerOff; PSP TAs, TMR and rings torn down, IH and MM hub
+registers saved, Apple's interrupts put to sleep.
+
+At the wake: powerUpHW called by the kext; the GART table kept across
+Apple's clean; IH and MM hub written back; interrupts and message 0x1b; the
+framebuffers' DidWake delivered.
+
+mmioWrite's and vramWrite32's stage 3 filters drop writes silently, which
+looked like dead hardware from 0213 to 0220.
+
+Run on the V14 G4 AMN as 0226: interrupts work after the wake and the system
+stays alive, the panel stays dark. 0227 lights it. The probes in vmwatch.cpp
+leave with 0227.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    |   8 +
+ src/RembrandtGfx/firmware.cpp   | 497 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/kern_start.cpp | 118 +++++++-
+ src/RembrandtGfx/mmio.cpp       |  17 ++
+ src/RembrandtGfx/probe.cpp      |   5 +
+ src/RembrandtGfx/rmb.hpp        |  22 ++
+ src/RembrandtGfx/smu.cpp        |  43 ++-
+ src/RembrandtGfx/vcn.cpp        |   3 +
+ src/RembrandtGfx/vmwatch.cpp    | 205 ++++++++++++-
+ 9 files changed, 884 insertions(+), 34 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 8ffdb65..1d237b7 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -11639,6 +11639,14 @@ bool dmubInjectCmd(const uint32_t *cmd, uint32_t *reply) { return dmubInject(cmd
+ uint32_t extLink() { return gExtLink; }
+ void pwrseqDiagBoot() { psDiagBoot(); }
+ void pwrseqWakeArm() { psWakeArm(); }
++
++// Patch 0206: what is left of the display around an S3 (the firmware's DMCUB, pipe 0's OTG, the panel's power sequencer,
++// pipe 0/1 power gates), one line at sleep entry and one at the full wake. Reads only.
++void s3DisplayLog(const char *when) {
++	LOG("s3: display at %s: DMCUB_CNTL %x SCRATCH0 %x, OTG0_CONTROL %x, PWRSEQ0 CNTL %x STATE %x, DOMAIN0/1_PG_STATUS %x %x, "
++	    "BL_PWM_PERIOD %x", when, mmioRead(DmcubCntl), mmioRead(DmcubScratch0), mmioRead(Otg0Control), mmioRead(Seg2 + 0x2f14),
++	    mmioRead(Seg2 + 0x2f15), mmioRead(Seg2 + 0x81), mmioRead(Seg2 + 0x83), mmioRead(BlPwmPeriod));
++}
+ void pwrseqWakeTick() { psWakeTick(); }
+ 
+ // Patch 0071: IOGraphicsFamily's IOFramebuffer::convertCursorImage (resolved by kern_start.cpp).
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 3cb9720..38689d0 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -12,6 +12,14 @@
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/pwr_mgt/RootDomain.h>
+ 
++// Patch 0206 (-rmbs3): ACPI S3 at stage 3, ported from 660m-Metal's bare-metal path (rthh21/660m-Metal d5937e5,
++// firmware.cpp / kern_start.cpp / probe.cpp). gS3On: -rmbs3 given, psp_power_down_event routed and the teardown resolved.
++bool gS3On;
++volatile bool gS3WakePending;    // sleep entry seen by our notifier -> first wake power-up
++volatile bool gGpuDownForSleep;  // psp_power_down_event ran for this sleep
++uint32_t gS3Cycles;
++volatile uint32_t gS3WsN;  // 0210: kIOFBNotifyWillSleep deliveries recorded this sleep
++
+ namespace {
+ 
+ struct Substitution {
+@@ -50,19 +58,19 @@ void pspTeardownSeq(uint64_t p, const char *tag) {
+ 	}
+ }
+ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t) {
+-	// Stage 3: headless and no sleep support. Only the shutdown / restart steps below run, without
+-	// the panel power-off; sleep and wake messages are ignored (disable sleep for the test).
++	// Stage 3: only the shutdown / restart steps below run, without the panel power-off. Sleep and wake
++	// messages are ignored unless -rmbs3 (patch 0206) armed the S3 path.
+ 	if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart || type == kIOMessageSystemWillSleep)
+-		smuWatchStop();  // patch 0036: no SMU queries from the watch thread past this point
++		smuWatchStop();  // patch 0036: no SMU queries from the watch thread past this point (0206: restarted at wake)
+ 	if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart || sleepEntering(type, arg))  // 0156
+ 		displayPresPause(true);
+ 	else if (type == kIOMessageSystemHasPoweredOn || type == kIOMessageSystemWillNotSleep || cpuCapChange(type, arg, true))
+ 		displayPresPause(false);
+ 	bool s3 = rmbStage() == 3;
+-	if (s3 && type != kIOMessageSystemWillPowerOff && type != kIOMessageSystemWillRestart) {
++	if (s3 && !gS3On && type != kIOMessageSystemWillPowerOff && type != kIOMessageSystemWillRestart) {
+ 		static bool logged;
+ 		if (sleepEntering(type, arg) && !logged)
+-			logged = true, LOG("stage 3: system sleep is not supported, nothing done for it");
++			logged = true, LOG("stage 3: system sleep is not supported without -rmbs3, nothing done for it");
+ 		return kIOReturnSuccess;
+ 	}
+ 	if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
+@@ -76,16 +84,34 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 	else if (sleepEntering(type, arg)) {
+ 		if (type != kIOMessageSystemWillSleep)
+ 			LOG("sleep: from dark wake (capability change drops CPU)");
++		if (s3 && !gS3WakePending) {  // 0207: WillSleep and the CPU capability change come for one sleep, count it once
++			gS3Cycles++;
++			gS3WakePending = true;
++			gS3WsN = 0;
++			LOG("s3: sleep entry #%u (%s)", gS3Cycles, type == kIOMessageSystemWillSleep ? "WillSleep" : "from dark wake");
++			s3DisplayLog("sleep entry");
++		}
+ 		vramCrcStep("sleep");
+ 		diskLogSleep(true);
+ 		gKiqSleepSkip = true;
+ 		edpAllowPowerOff("sleep");
+-		gWakeWatchArmed = true;
++		gWakeWatchArmed = !s3;  // its link 0 replay runs Apple's DAL outside the dry window: never at stage 3
+ 		gWakePost = true;
+ 		gEdpLinkPause = true;
+ 	}
+ 	else if (type == kIOMessageSystemHasPoweredOn) {
+ 		diskLogSleep(false);
++		if (s3) {
++			LOG("s3: full wake after sleep #%u (GPU %s)", gS3Cycles,
++			    gGpuDownForSleep ? "went down for it" : "not down for it or already back");
++			if (!gGpuDownForSleep)  // sleep aborted before the GPU went down: nothing to redo at the next power-up
++				gS3WakePending = false, gWakePost = false;
++			// shortcut: the panel is the firmware's (GOP) and nothing re-lights it after S3 yet (no DMCUB, PHY or
++			// pipe bring-up of our own); this line is what the next patch starts from.
++			s3DisplayLog("full wake");
++			if (gGpuDownForSleep)
++				s3WakeFallback();  // 0208
++		}
+ 		gKiqSleepSkip = false;
+ 		edpAllowPowerOff(nullptr);  // aborted or finished sleep: wake training OFFs must stay NULLed
+ 		panelWakeWatch();
+@@ -184,28 +210,44 @@ uint64_t wrapPspTmrInit(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64
+ // 0x80000029/0x80000007 (s3wake4). Do the full branch's teardown too (-rmbnos3psp: don't).
+ mach_vm_address_t orgPspPowerDown;
+ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	// 0206, as 660m: at stage 3 only inside a system sleep our notifier saw; anything else stays Apple's.
++	if (rmbStage() == 3 && (!gS3WakePending || !psp || !flags)) {
++		LOG("psp-sleep: power_down_event outside a system sleep (pending %d), Apple's only", gS3WakePending);
++		return reinterpret_cast<Fn6>(orgPspPowerDown)(psp, flags, c, d, e, f);
++	}
+ 	bool light = !(*reinterpret_cast<uint64_t *>(psp + 0x28) & 0x20) && (*reinterpret_cast<uint8_t *>(flags) & 1);
+ 	gartCensus("sleep entry");
+ 	auto r = reinterpret_cast<Fn6>(orgPspPowerDown)(psp, flags, c, d, e, f);
+-	LOG("psp-sleep: power_down_event (%s branch), C2PMSG_64 %08x", light ? "light" : "full/none", mmioRead(0x16080));
++	LOG("psp-sleep: power_down_event (%s branch) = %llx, C2PMSG_64 %08x", light ? "light" : "full/none", r & 0xFFFFFFFF,
++	    mmioRead(0x16080));
++	diskLogSync(1000);  // a hang in the teardown below must leave this line on disk
+ 	edpPanelPowerLost();
+-	if (light && gPspRingStop && !checkKernelArgument("-rmbnos3psp")) {
++	bool teardown = light && gPspRingStop && !checkKernelArgument("-rmbnos3psp");
++	if (teardown) {
+ 		pspTeardownSeq(psp, "psp-sleep");
+ 		// Save before MODE2: it resets the GCVM context regs, so a later save sees no table (s3wake13).
+ 		gartCensus("after psp-sleep");
+ 		gartSave();
+ 		// Guest S3 keeps the APU powered: the MEC that hung on Apple's sleep-entry UNMAP_QUEUES
+ 		// (s3wake11: KIQ rptr 86/a0, MEC2 IP 4a1) is still hung on wake and never fetches the KIQ
+-		// ring again. Reset GFX like at shutdown (-rmbnos3mode2: don't).
++		// ring again. Reset GFX like at shutdown (-rmbnos3mode2: don't). Stage 3 halts only: it never
++		// sends MODE2 (sendMsg refuses it), and a real S3 takes the GFX power anyway.
+ 		if (!checkKernelArgument("-rmbnos3mode2")) {
+ 			haltGfxEngines("at sleep");
+-			smuExitReset("psp-sleep");
++			if (rmbStage() != 3)
++				smuExitReset("psp-sleep");
+ 		}
+ 	} else {
+ 		gartCensus("after psp-sleep");
+ 		gartSave();
+ 	}
++	gartPteLog("after gartSave");  // 0212
+ 	vramCrcStep("psp-sleep");
++	if (rmbStage() == 3) {
++		gGpuDownForSleep = true;
++		LOG("s3: GPU down for sleep #%u (PSP teardown %s)", gS3Cycles, teardown ? "done" : "skipped");
++		diskLogSync(1000);
++	}
+ 	return r;
+ }
+ 
+@@ -429,8 +471,8 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+ 		if (!gPspTeardown[i])
+ 			LOG("fw: %s not found", pspTeardown[i]);
+ 	}
+-	// Stage 3 takes the first three only: no DMUB image is queued (headless) and Apple's
+-	// psp_power_down_event stays as it is (no sleep support at this stage).
++	// Stage 3 takes the first three only: no DMUB image is queued (headless), and Apple's
++	// psp_power_down_event is routed below only with -rmbs3 (patch 0206).
+ 	size_t nreqs = rmbStage() == 3 ? 3 : arrsize(reqs);
+ 	gFwHooksOk = patcher.routeMultiple(index, reqs, nreqs, address, size);
+ 	if (!gFwHooksOk)
+@@ -444,6 +486,18 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+ 		bool tmrOk = patcher.routeMultiple(index, tmrReq, 1, address, size);
+ 		LOG("fw: SETUP_TMR hook (_psp_cmd_km_buf_prep) %s", tmrOk ? "installed" : "NOT installed");
+ 		patcher.clearError();
++		// Patch 0206: the S3 path in its own route, so a failure leaves sleep as before and touches nothing above.
++		if (checkKernelArgument("-rmbs3")) {
++			size_t found = 0;
++			for (auto a : gPspTeardown)
++				found += a != 0;
++			bool ok = gPspRingStop && found == arrsize(pspTeardown) &&
++			          patcher.routeMultiple(index, &reqs[arrsize(reqs) - 1], 1, address, size) && orgPspPowerDown;
++			patcher.clearError();
++			gS3On = ok;
++			LOG("s3: %s (-rmbs3): psp_power_down_event %s, %zu of %zu unloads, ring_stop %s", ok ? "armed" : "NOT armed",
++			    orgPspPowerDown ? "routed" : "NOT routed", found, arrsize(pspTeardown), gPspRingStop ? "found" : "missing");
++		}
+ 	}
+ 
+ 	for (auto &s : subs) {
+@@ -473,3 +527,422 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+ 	patcher.clearError();
+ 	LOG("fw: %u GC images%s replaced", static_cast<unsigned>(gFwSubsDone), gSdmaSubDone ? " and the SDMA one" : "");
+ }
++
++// Patch 0207 (-rmbs3). The 0206 test (2026-12-21 06:57) showed that Apple never powers the TTL down at an S3 here: KIQ
++// submits came from AMDHardware::powerOff (skipped, 0206), but no psp_power_down_event followed, and the RTC wake was a
++// dark wake with no power-up at all. Apple's chain (25G342): AMDHardware::powerOff/powerUp (AMDRadeonX6000) ->
++// AmdTtlServices::powerDown/powerUp (HWLibs vtable 0x50/0x48: TTL event 1/0 through [this+0x5f8], plus the GART
++// save/restore ranges) -> psp_event_notification -> psp_power_down_event / psp_power_up_event (PSP state psp+0x3928:
++// power-up only from "down"). So: log all four, and when Apple's powerOff did not reach AmdTtlServices::powerDown during a
++// system sleep, call it ourselves right after; at the next AMDHardware::powerUp after a GPU that went down for sleep, call
++// AmdTtlServices::powerUp before Apple's engines start (a second call by Apple inside its powerUp is then answered 0).
++namespace {
++void ihSave();  // 0220
++void ihWatch(uint32_t ms);  // 0222
++void blockSave();  // 0223
++void blockDiff(const char *when);  // 0223
++void mmHubRestore();  // 0224
++mach_vm_address_t orgTtlInit, orgTtlPowerDown, orgTtlPowerUp, orgHwPowerOff, orgHwPowerUp, orgNavi23PowerUp;
++uint64_t gTtl;
++volatile bool gInHwPowerOff, gTtlDownInOff, gTtlUpByUs, gTtlUpTried;
++
++uint64_t wrapTtlInit(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gTtl = self;
++	return reinterpret_cast<Fn6>(orgTtlInit)(self, b, c, d, e, f);
++}
++uint64_t wrapTtlPowerDown(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gTtl = self;
++	if (gInHwPowerOff)
++		gTtlDownInOff = true;
++	LOG("s3: AmdTtlServices::powerDown (%s), C2PMSG_64 %08x", gInHwPowerOff ? "inside Apple's powerOff" : "called by the kext",
++	    mmioRead(0x16080));
++	diskLogSync(1000);
++	auto r = reinterpret_cast<Fn6>(orgTtlPowerDown)(self, b, c, d, e, f);
++	LOG("s3: AmdTtlServices::powerDown = %llx", r & 0xFFFFFFFF);
++	return r;
++}
++uint64_t wrapTtlPowerUp(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gTtl = self;
++	if (gTtlUpByUs) {
++		gTtlUpByUs = false;
++		LOG("s3: Apple's AmdTtlServices::powerUp answered 0: the kext powered the TTL up for this wake");
++		return 0;
++	}
++	LOG("s3: AmdTtlServices::powerUp (Apple's), C2PMSG_64 %08x", mmioRead(0x16080));
++	diskLogSync(1000);
++	auto r = reinterpret_cast<Fn6>(orgTtlPowerUp)(self, b, c, d, e, f);
++	LOG("s3: AmdTtlServices::powerUp = %llx", r & 0xFFFFFFFF);
++	return r;
++}
++uint64_t wrapHwPowerOff(uint64_t hw, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	LOG("s3: AMDHardware::powerOff (system sleep pending %d)", gS3WakePending);
++	if (gS3WakePending) {
++		s3SdmaDump("before sleep");
++		ihSave();  // 0220
++		blockSave();  // 0223
++		rmbS3IrqSleep();  // 0226
++	}
++	gInHwPowerOff = true, gTtlDownInOff = false;
++	auto r = reinterpret_cast<Fn6>(orgHwPowerOff)(hw, b, c, d, e, f);
++	gInHwPowerOff = false;
++	LOG("s3: AMDHardware::powerOff = %llx, AmdTtlServices::powerDown %s", r, gTtlDownInOff ? "called by Apple" : "NOT called by Apple");
++	if (gS3WakePending && !gTtlDownInOff && !gGpuDownForSleep && gTtl && !checkKernelArgument("-rmbnos3ttl"))
++		wrapTtlPowerDown(gTtl, 0, 0, 0, 0, 0);
++	return r;
++}
++// Before Apple's engines start: the TTL (PSP, firmware, GFX) must be up again first.
++void ttlUpBeforeEngines(const char *who) {
++	gTtlUpTried = true;
++	LOG("s3: %s::powerUp (GPU down for sleep %d)", who, gGpuDownForSleep);
++	if (!gGpuDownForSleep || !gTtl || checkKernelArgument("-rmbnos3ttl"))
++		return;
++	LOG("s3: calling AmdTtlServices::powerUp before Apple's engines, C2PMSG_64 %08x", mmioRead(0x16080));
++	diskLogSync(1000);
++	auto t = reinterpret_cast<Fn6>(orgTtlPowerUp)(gTtl, 0, 0, 0, 0, 0);
++	gTtlUpByUs = !(t & 0xFFFFFFFF);
++	LOG("s3: AmdTtlServices::powerUp (by the kext) = %llx", t & 0xFFFFFFFF);
++	diskLogSync(1000);
++}
++// 0208: the 0207 run reached a full wake with the TTL down, and Apple never called AMDHardware::powerUp. Log the
++// accelerator's own sleep/wake entries, and if no power-up came 5 s after a full wake, queue Apple's powerUpHW.
++mach_vm_address_t orgAccWillSleep, orgAccDidWake, orgAccIntDidWake, orgAccPowerUpHW;
++uint64_t gAccel;
++uint64_t wrapAccWillSleep(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gAccel = a;
++	LOG("s3: AMDGraphicsAccelerator::systemWillSleep");
++	auto r = reinterpret_cast<Fn6>(orgAccWillSleep)(a, b, c, d, e, f);
++	LOG("s3: AMDGraphicsAccelerator::systemWillSleep = %llx", r);
++	return r;
++}
++uint64_t wrapAccDidWake(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gAccel = a;
++	LOG("s3: AMDGraphicsAccelerator::systemDidWake (GPU down for sleep %d)", gGpuDownForSleep);
++	auto r = reinterpret_cast<Fn6>(orgAccDidWake)(a, b, c, d, e, f);
++	LOG("s3: AMDGraphicsAccelerator::systemDidWake = %llx", r);
++	return r;
++}
++uint64_t wrapAccIntDidWake(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	LOG("s3: AMDGraphicsAccelerator::internalDidWake (GPU down for sleep %d)", gGpuDownForSleep);
++	auto r = reinterpret_cast<Fn6>(orgAccIntDidWake)(a, b, c, d, e, f);
++	LOG("s3: AMDGraphicsAccelerator::internalDidWake = %llx", r);
++	return r;
++}
++uint64_t wrapAccPowerUpHW(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gAccel = a;
++	LOG("s3: AMDGraphicsAccelerator::powerUpHW (GPU down for sleep %d)", gGpuDownForSleep);
++	return reinterpret_cast<Fn6>(orgAccPowerUpHW)(a, b, c, d, e, f);
++}
++// 0220: the 0219 run: the GART held across the wake, no GCVM fault, and the engines ran, but every job only completed
++// when Apple's 5-6 s progress check polled it ("not hung, keep running", stamps advancing), and no interrupt came after
++// the wake. The IH (OSSSYS 5.x, base 0x10A0) is set up once at boot, when the kext calls
++// AmdInterruptManager::startInterrupts, and nothing sets it up again after S3. Its configuration is saved before the
++// sleep and written back after the wake's AMDHardware::powerUp. Each ring goes back to its saved read/write pointer,
++// where Apple's software read pointer still is, and the ring controls (enable) go last (-rmbnos3ih: don't).
++static constexpr uint16_t IhCfg[] {0x81, 0x82, 0x85, 0x86, 0x87, 0x8d, 0x8e, 0x93, 0x99, 0x9a, 0x9f, 0xc0, 0xc1, 0xcd, 0xd5,
++                                   0xda, 0xdb, 0xe9, 0x184, 0x18c, 0x18d, 0x18e};
++static constexpr uint16_t IhPtr[] {0x83, 0x84, 0x8f, 0x90, 0x9b, 0x9c};  // rptr / wptr of rings 0, 1, 2
++static constexpr uint16_t IhCntl[] {0x80, 0x8c, 0x98};                   // IH_RB_CNTL of rings 0, 1, 2
++static uint32_t gIhCfg[arrsize(IhCfg)], gIhPtr[arrsize(IhPtr)], gIhCntl[arrsize(IhCntl)];
++static bool gIhSaved;
++
++// 0223: the 0222 run: after the IH came back its write pointer never moved (rptr = wptr = 1eae0 for 3 s, INT_FLAGS 0):
++// no interrupt entry is written at all. The IH writes its ring through the MM hub, whose setup (from the VBIOS and HWLibs
++// at boot) may not survive S3 either. Diff whole blocks between before sleep and after the wake's powerUp: OSSSYS
++// (0x10A0-0x125F) and the MM hub (0x1A000-0x1AFFF). Log only.
++struct RegBlock { const char *name; uint32_t base, n; };
++static constexpr RegBlock DiffBlocks[] {{"osssys", 0x10A0, 0x1C0}, {"mmhub", 0x1A000, 0x1000}};
++static uint32_t *gDiffSave[arrsize(DiffBlocks)];
++
++void blockSave() {
++	for (size_t b = 0; b < arrsize(DiffBlocks); b++) {
++		if (!gDiffSave[b])
++			gDiffSave[b] = static_cast<uint32_t *>(IOMalloc(DiffBlocks[b].n * 4));
++		if (gDiffSave[b])
++			for (uint32_t i = 0; i < DiffBlocks[b].n; i++)
++				gDiffSave[b][i] = mmioRead(DiffBlocks[b].base + i);
++	}
++}
++
++void blockDiff(const char *when) {
++	for (size_t b = 0; b < arrsize(DiffBlocks); b++) {
++		if (!gDiffSave[b])
++			continue;
++		uint32_t diffs = 0;
++		char line[220];
++		int k = 0;
++		for (uint32_t i = 0; i < DiffBlocks[b].n; i++) {
++			uint32_t now = mmioRead(DiffBlocks[b].base + i);
++			if (now == gDiffSave[b][i])
++				continue;
++			if (diffs++ < 120) {
++				k += snprintf(line + k, sizeof(line) - static_cast<size_t>(k), " %x:%x>%x", DiffBlocks[b].base + i, gDiffSave[b][i], now);
++				if (k > 160) {
++					LOG("s3 diff %s %s:%s", DiffBlocks[b].name, when, line);
++					k = 0;
++				}
++			}
++		}
++		if (k)
++			LOG("s3 diff %s %s:%s", DiffBlocks[b].name, when, line);
++		LOG("s3 diff %s %s: %u of %u registers differ from before sleep", DiffBlocks[b].name, when, diffs, DiffBlocks[b].n);
++	}
++}
++
++// 0224: the 0223 run: after the wake 10 MM hub registers are back at their power-on values (L2_CNTL c0603>c0601,
++// L2_CNTL3, PF_CNTL/2, the AGP aperture 43f/3c0/3c0 > 0/ffffff/0, SYSTEM_APERTURE_LOW f000>3d0000, MX_L1_TLB_CNTL
++// 1d59>1d19, a2b), and the IH's write pointer never moves: the IH reaches its ring through this hub. Write every MM
++// hub register that differs back, then invalidate the L1 TLBs, the L2 and vmid 0, before the IH restore. -rmbnos3mm
++void mmHubRestore() {
++	constexpr size_t B = 1;  // DiffBlocks[1], the MM hub
++	constexpr uint32_t M = 0x1A000;
++	if (!gDiffSave[B] || checkKernelArgument("-rmbnos3mm"))
++		return;
++	uint32_t n = 0, bad = 0;
++	gS3IhWrites = true;
++	for (uint32_t i = 0; i < DiffBlocks[B].n; i++) {
++		if (mmioRead(M + i) == gDiffSave[B][i])
++			continue;
++		mmioWrite(M + i, gDiffSave[B][i]);
++		n++;
++		bad += mmioRead(M + i) != gDiffSave[B][i];
++	}
++	mmioWrite(M + 0x701, mmioRead(M + 0x701) | 3u);  // L2_CNTL2: INVALIDATE_ALL_L1_TLBS | INVALIDATE_L2_CACHE
++	bool sem, ack = mmHubInvalidateVmid0(sem);
++	gS3IhWrites = false;
++	LOG("s3 mmhub: %u registers written back, %u read back other than saved; L1/L2 invalidated, vmid0 invalidate sem %s ack %s", n, bad,
++	    sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
++}
++
++void ihSave() {
++	constexpr uint32_t O = 0x10A0;
++	for (size_t i = 0; i < arrsize(IhCfg); i++)
++		gIhCfg[i] = mmioRead(O + IhCfg[i]);
++	for (size_t i = 0; i < arrsize(IhPtr); i++)
++		gIhPtr[i] = mmioRead(O + IhPtr[i]);
++	for (size_t i = 0; i < arrsize(IhCntl); i++)
++		gIhCntl[i] = mmioRead(O + IhCntl[i]);
++	gIhSaved = true;
++	char irq[160];
++	gpuIrqState(irq, sizeof(irq));
++	LOG("s3 ih: pci before sleep: %s", irq);  // 0222
++	LOG("s3 ih: saved before sleep: ring0 cntl %x base %x_%x rptr %x wptr %x wpaddr %x_%x; IH_CNTL %x CNTL2 %x; ring1 cntl %x ring2 cntl %x",
++	    gIhCntl[0], gIhCfg[1], gIhCfg[0], gIhPtr[0], gIhPtr[1], gIhCfg[2], gIhCfg[3], gIhCfg[11], gIhCfg[12], gIhCntl[1], gIhCntl[2]);
++}
++
++// 0222: the 0221 run: the IH came back as it was before sleep (ring0 cntl 1033011f base 1ca2e0, pointers 15d40), and
++// still every job completed only on Apple's progress poll. Watch the IH after the DidWake replay: does the GPU write
++// entries (wptr moves), does a handler take them (rptr follows), and how the PCI side (command, MSI) looks.
++void ihWatch(uint32_t ms) {
++	constexpr uint32_t O = 0x10A0;
++	char irq[160];
++	for (uint32_t t = 0; t <= ms; t += 500) {
++		gpuIrqState(irq, sizeof(irq));
++		LOG("s3 ih watch +%u ms: ring0 cntl %x rptr %x wptr %x; IH_STATUS %x INT_FLAGS %x LAST_INT_INFO %x %x %x; pci %s", t, mmioRead(O + 0x80),
++		    mmioRead(O + 0x83), mmioRead(O + 0x84), mmioRead(O + 0xc2), mmioRead(O + 0xdc), mmioRead(O + 0xdd), mmioRead(O + 0xde),
++		    mmioRead(O + 0xdf), irq);
++		if (t < ms)
++			IOSleep(500);
++	}
++}
++
++static void ihRestore() {
++	constexpr uint32_t O = 0x10A0;
++	if (!gIhSaved || checkKernelArgument("-rmbnos3ih"))
++		return;
++	uint32_t differ = 0;
++	for (size_t i = 0; i < arrsize(IhCfg); i++)
++		differ += mmioRead(O + IhCfg[i]) != gIhCfg[i];
++	LOG("s3 ih: at wake: ring0 cntl %x base %x_%x rptr %x wptr %x wpaddr %x_%x; IH_CNTL %x; %u of %u config registers differ from before sleep",
++	    mmioRead(O + 0x80), mmioRead(O + 0x82), mmioRead(O + 0x81), mmioRead(O + 0x83), mmioRead(O + 0x84), mmioRead(O + 0x85),
++	    mmioRead(O + 0x86), mmioRead(O + 0xc0), differ, static_cast<uint32_t>(arrsize(IhCfg)));
++	// 0221: the 0220 run: every one of these writes was dropped by mmioWrite's stage 3 filter (OSSSYS is not in its list).
++	gS3IhWrites = true;
++	for (size_t i = 0; i < arrsize(IhCntl); i++)
++		mmioWrite(O + IhCntl[i], gIhCntl[i] & ~1u);  // rings off while they are set up
++	for (size_t i = 0; i < arrsize(IhCfg); i++)
++		mmioWrite(O + IhCfg[i], gIhCfg[i]);
++	for (size_t i = 0; i < arrsize(IhPtr); i++)
++		mmioWrite(O + IhPtr[i], gIhPtr[i]);
++	for (size_t i = 0; i < arrsize(IhCntl); i++)
++		mmioWrite(O + IhCntl[i], gIhCntl[i]);
++	gS3IhWrites = false;
++	LOG("s3 ih: restored: ring0 cntl %x base %x_%x rptr %x wptr %x wpaddr %x_%x; IH_CNTL %x", mmioRead(O + 0x80), mmioRead(O + 0x82),
++	    mmioRead(O + 0x81), mmioRead(O + 0x83), mmioRead(O + 0x84), mmioRead(O + 0x85), mmioRead(O + 0x86), mmioRead(O + 0xc0));
++}
++
++uint64_t wrapNavi23PowerUp(uint64_t hw, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	gTtlUpTried = false;
++	ttlUpBeforeEngines("AMDNavi23Hardware");
++	auto r = reinterpret_cast<Fn6>(orgNavi23PowerUp)(hw, b, c, d, e, f);
++	gTtlUpByUs = false;
++	LOG("s3: AMDNavi23Hardware::powerUp = %llx", r);
++	return r;
++}
++uint64_t wrapHwPowerUp(uint64_t hw, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (!gTtlUpTried)  // reached without the Navi 23 override
++		ttlUpBeforeEngines("AMDHardware");
++	gTtlUpTried = false;
++	auto r = reinterpret_cast<Fn6>(orgHwPowerUp)(hw, b, c, d, e, f);
++	LOG("s3: AMDHardware::powerUp = %llx", r);
++	static uint32_t ups;
++	if (!ups)
++		gartWriteMapNow("after boot powerUp");  // 0218
++	else
++	{
++		blockDiff("after wake powerUp");  // 0223, before the IH restore
++		mmHubRestore();  // 0224
++		ihRestore();  // 0220
++	}
++	s3SdmaDump(ups++ ? "after wake powerUp" : "after boot powerUp");
++	return r;
++}
++// 0209: the 0208 run ended in a WindowServer watchdog panic: its submit thread waited in IOGraphicsAccelerator2::
++// acceleratorWaitEnabled, which only a framebuffer's kIOFBNotifyDidWake (event 4) releases. The framebuffers sent
++// WillSleep (3) at sleep, and no DidWake came. Log where the framebuffer side of the wake stops.
++mach_vm_address_t orgCtlSleep, orgCtlWake, orgCtlPowerUp, orgFbDoSleep, orgFbDoWake, orgFbSysPower;
++#define S3LOGWRAP(fn, org, what)                                                                     \
++	uint64_t fn(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {          \
++		LOG("s3: %s(%llx) %p", what, b, reinterpret_cast<void *>(a));                                \
++		auto r = reinterpret_cast<Fn6>(org)(a, b, c, d, e, f);                                       \
++		LOG("s3: %s = %llx", what, r);                                                               \
++		return r;                                                                                    \
++	}
++S3LOGWRAP(wrapCtlSleep, orgCtlSleep, "AmdRadeonController::sleep")
++S3LOGWRAP(wrapCtlWake, orgCtlWake, "AmdRadeonController::wake")
++S3LOGWRAP(wrapCtlPowerUp, orgCtlPowerUp, "AmdRadeonController::powerUp")
++S3LOGWRAP(wrapFbDoSleep, orgFbDoSleep, "AmdRadeonFramebuffer::doSleep")
++S3LOGWRAP(wrapFbDoWake, orgFbDoWake, "AmdRadeonFramebuffer::doWake")
++S3LOGWRAP(wrapFbSysPower, orgFbSysPower, "AmdRadeonFramebuffer::setSystemPowerState")
++// 0210: at stage 3 Apple's framebuffers have no power states of their own (IOPowerManagement CurrentPowerState 0, no
++// MaxPowerState, at every boot): IOFramebuffer::systemPowerChange delivers WillSleep (3) at a system sleep, but DidWake (4)
++// comes only from IOFBController::checkPowerWork when a framebuffer powers up, which never happens. IOAccelDisplayPipe::
++// display_change_handler then never calls system_did_wake: the accelerator stays "asleep" and WindowServer's submits wait
++// in acceleratorWaitEnabled until the watchdog panics (0208, 0209). So record each WillSleep (framebuffer, info) during a
++// system sleep and, once the GPU is up again after the full wake, deliver DidWake with the same info, newest first.
++mach_vm_address_t orgDeliver;
++struct { uint64_t fb, info; } gWs[12];
++uint64_t wrapDeliver(uint64_t fb, uint64_t event, uint64_t info, uint64_t d, uint64_t e, uint64_t f) {
++	auto ev = static_cast<int32_t>(event);
++	if ((ev == 3 || ev == 4) && gS3On) {
++		LOG("s3: IOFramebuffer %p notification %d info %llx", reinterpret_cast<void *>(fb), ev, info);
++		if (ev == 3 && gS3WakePending && gS3WsN < arrsize(gWs))
++			gWs[gS3WsN].fb = fb, gWs[gS3WsN].info = info, gS3WsN++;
++	}
++	return reinterpret_cast<Fn6>(orgDeliver)(fb, event, info, d, e, f);
++}
++void didWakeReplay() {
++	uint32_t n = gS3WsN;
++	gS3WsN = 0;
++	LOG("s3: delivering DidWake for %u WillSleep notifications (GPU down for sleep %d)", n, gGpuDownForSleep);
++	diskLogSync(1000);
++	for (uint32_t i = n; i-- > 0;) {
++		auto r = reinterpret_cast<Fn6>(orgDeliver)(gWs[i].fb, 4, gWs[i].info, 0, 0, 0);
++		LOG("s3: DidWake to IOFramebuffer %p info %llx = %llx", reinterpret_cast<void *>(gWs[i].fb), gWs[i].info, r & 0xFFFFFFFF);
++	}
++}
++void fbPowerLog(const char *when) {
++	auto it = IOService::getMatchingServices(IOService::serviceMatching("IOFramebuffer"));
++	if (!it)
++		return;
++	while (auto o = OSDynamicCast(IOService, it->getNextObject()))
++		LOG("s3: %s: %s %p power state %lu", when, o->getMetaClass()->getClassName(), o, o->getPowerState());
++	it->release();
++}
++}  // namespace
++
++void s3RouteIOGraphics(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	KernelPatcher::RouteRequest req {"__ZN13IOFramebuffer30deliverFramebufferNotificationEiPv", wrapDeliver, orgDeliver};
++	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
++	patcher.clearError();
++	LOG("s3: IOFramebuffer::deliverFramebufferNotification %s", ok ? "routed" : "NOT routed");
++}
++
++void s3RouteFb(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	KernelPatcher::RouteRequest reqs[] {
++		{"__ZN34AMDRadeonX6000_AmdRadeonController5sleepEv", wrapCtlSleep, orgCtlSleep},
++		{"__ZN34AMDRadeonX6000_AmdRadeonController4wakeEv", wrapCtlWake, orgCtlWake},
++		{"__ZN34AMDRadeonX6000_AmdRadeonController7powerUpEv", wrapCtlPowerUp, orgCtlPowerUp},
++		{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer7doSleepEv", wrapFbDoSleep, orgFbDoSleep},
++		{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer6doWakeEv", wrapFbDoWake, orgFbDoWake},
++		{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer19setSystemPowerStateENS_15AmdFbPowerStateE", wrapFbSysPower, orgFbSysPower},
++	};
++	bool ok = patcher.routeMultiple(index, reqs, arrsize(reqs), address, size);
++	patcher.clearError();
++	LOG("s3: AmdRadeonController sleep/wake/powerUp, AmdRadeonFramebuffer doSleep/doWake/setSystemPowerState %s", ok ? "routed" : "NOT routed");
++}
++
++void s3WakeFallback() {
++	thread_t t;
++	if (kernel_thread_start(
++	        [](void *, wait_result_t) {
++		        IOSleep(5000);
++		        LOG("s3: 5 s after the full wake: GPU down for sleep %d, accelerator %s", gGpuDownForSleep, gAccel ? "known" : "unknown");
++		        if (gGpuDownForSleep && gAccel && !checkKernelArgument("-rmbnos3ttl")) {
++			        LOG("s3: Apple did not power the GPU up: queuing AMDGraphicsAccelerator::powerUpHW");
++			        diskLogSync(1000);
++			        reinterpret_cast<Fn6>(orgAccPowerUpHW)(gAccel, 0, 0, 0, 0, 0);
++		        }
++		        for (uint32_t ms = 0; gGpuDownForSleep && ms < 5000; ms += 100)
++			        IOSleep(100);
++		        if (!gGpuDownForSleep)
++			        rmbS3IrqWake();  // 0226: IH manager, then message 0x1b (0225), before the DidWake replay
++		        if (orgDeliver && gS3WsN && !gGpuDownForSleep && !checkKernelArgument("-rmbnos3didwake")) {
++			        didWakeReplay();
++			        ihWatch(3000);  // 0222
++			        gartWatchIb(8000);  // 0213
++		        }
++		        fbPowerLog("full wake +5 s");
++		        IOSleep(10000);
++		        fbPowerLog("full wake +15 s");
++	        },
++	        nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++}
++
++// 0211: the 0210 run's hang after the wake was the VMPT channel on SDMA0_PAGE (event timeout, WPTR 0x80) while SDMA0's
++// gfx queue completed its work, then a GCVM context 0 mapping fault in the GART. Raw SDMA0 registers (GC seg 0, the
++// block from 0 up to the RLC queues: status, F32, gfx and page queues) and the GC hub's context 0 / fault state, for
++// comparing boot (after AMDHardware::powerUp), the running GPU before sleep, the wake and the first reset after it.
++void s3SdmaDump(const char *tag) {
++	constexpr uint32_t GC0 = 0x1260, G = 0x1260;
++	for (uint32_t base = 0; base < 0x140; base += 16) {
++		uint32_t v[16];
++		bool any = false;
++		for (uint32_t i = 0; i < 16; i++)
++			any |= (v[i] = mmioRead(GC0 + base + i)) != 0;
++		if (any)
++			LOG("s3 sdma %s: +%03x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", tag, base, v[0], v[1], v[2], v[3], v[4], v[5], v[6],
++			    v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
++	}
++	LOG("s3 sdma %s: GCVM ctx0 cntl %x pt %x_%08x start %x_%08x end %x_%08x; fault status %x addr %x_%08x; L2_CNTL %x L1_TLB %x", tag,
++	    mmioRead(G + 0x15fc), mmioRead(G + 0x1668), mmioRead(G + 0x1667), mmioRead(G + 0x1688), mmioRead(G + 0x1687), mmioRead(G + 0x16a8),
++	    mmioRead(G + 0x16a7), mmioRead(G + 0x15c8), mmioRead(G + 0x15ca), mmioRead(G + 0x15c9), mmioRead(G + 0x15bc), mmioRead(G + 0x1703));
++	LOG("s3 sdma %s: BIF_FB_EN %x", tag, mmioRead(0xE20));  // 0217
++	gartPteLog(tag);  // 0212
++}
++
++void s3RouteHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	KernelPatcher::RouteRequest reqs[] {
++		{"__ZN14AmdTtlServices10initializeEP30_TtlLibraryInitializationInput", wrapTtlInit, orgTtlInit},
++		{"__ZN14AmdTtlServices9powerDownEv", wrapTtlPowerDown, orgTtlPowerDown},
++		{"__ZN14AmdTtlServices7powerUpEv", wrapTtlPowerUp, orgTtlPowerUp},
++	};
++	bool ok = patcher.routeMultiple(index, reqs, arrsize(reqs), address, size);
++	patcher.clearError();
++	LOG("s3: AmdTtlServices initialize/powerDown/powerUp %s", ok ? "routed" : "NOT routed");
++}
++
++void s3RouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	KernelPatcher::RouteRequest reqs[] {
++		{"__ZN26AMDRadeonX6000_AMDHardware8powerOffEv", wrapHwPowerOff, orgHwPowerOff},
++		{"__ZN26AMDRadeonX6000_AMDHardware7powerUpEv", wrapHwPowerUp, orgHwPowerUp},
++		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware7powerUpEv", wrapNavi23PowerUp, orgNavi23PowerUp},
++		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator15systemWillSleepEv", wrapAccWillSleep, orgAccWillSleep},
++		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator13systemDidWakeEv", wrapAccDidWake, orgAccDidWake},
++		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator15internalDidWakeEv", wrapAccIntDidWake, orgAccIntDidWake},
++		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator9powerUpHWEv", wrapAccPowerUpHW, orgAccPowerUpHW},
++	};
++	bool ok = patcher.routeMultiple(index, reqs, arrsize(reqs), address, size);
++	patcher.clearError();
++	LOG("s3: AMDHardware powerOff/powerUp, AMDNavi23Hardware::powerUp, accelerator sleep/wake/powerUpHW %s", ok ? "routed" : "NOT routed");
++}
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 5af507d..309e250 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -72,8 +72,20 @@ static uint64_t wrap_vbs_hw_init(uint64_t vbs, uint64_t b, uint64_t c, uint64_t
+ 	return reinterpret_cast<Fn6>(org_vbs_hw_init)(vbs, b, c, d, e, f);
+ }
+ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	bool wake = gWakePost, s3 = rmbStage() == 3;
+ 	if (gWakePost) {
+ 		gWakePost = false;
++		if (s3) {
++			// 0206: right after an S3 resume every GPU read is ffffffff until IOPCIFamily puts the VGA function's config
++			// back (2026-12-21: 0.4 s after our threads ran again). Apple's power-up comes after that; check anyway.
++			uint32_t ms = 0;
++			while (mmioRead(0x16080) == 0xFFFFFFFF && ms < 2000)
++				IOSleep(10), ms += 10;
++			LOG("s3: GPU power-up after sleep #%u (PSP teardown at sleep: %s); MMIO %s after %u ms, C2PMSG_64 %08x",
++			    gS3Cycles, gGpuDownForSleep ? "yes" : "NO", mmioRead(0x16080) == 0xFFFFFFFF ? "STILL ffffffff" : "decodes",
++			    ms, mmioRead(0x16080));
++			diskLogSync(1000);
++		}
+ 		vramCrcStep("wake start");
+ 		uint32_t before = mmioRead(0x63db);
+ 		if (checkKernelArgument("-rmbnowakepost") || !gVbs || !org_vbs_post) {
+@@ -89,9 +101,21 @@ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, ui
+ 			vramCrcStep("after vbs_post");
+ 			diskLogSync(1000);
+ 		}
+-		pwrseqWakeArm();
++		if (s3)
++			smuS3Wake();  // what smu_hw_init did at boot: GFXOFF disallowed, VCN powered, golden settings, SMU threads
++		else
++			pwrseqWakeArm();  // 680M PWRSEQ0 diagnostics: they revive a panel stage 3 does not drive at wake
++	}
++	auto r = reinterpret_cast<Fn6>(org_psp_power_up_event)(psp, b, c, d, e, f);
++	if (wake && s3) {
++		gGpuDownForSleep = false;
++		gS3WakePending = false;
++		applyGcGolden();  // power-up reprograms GC: put Rembrandt's values back once more
++		LOG("s3: %s psp_power_up_event = %llx, C2PMSG_64 %08x, GRBM_STATUS %x", r & 0xFFFFFFFF ? "WAKE FAILED" : "wake OK",
++		    r & 0xFFFFFFFF, mmioRead(0x16080), mmioRead(0x1260 + 0x0da4));
++		diskLogSync(1000);
+ 	}
+-	return reinterpret_cast<Fn6>(org_psp_power_up_event)(psp, b, c, d, e, f);
++	return r;
+ }
+ 
+ // --- Framebuffer ---
+@@ -374,6 +398,48 @@ static void sendMsg1b(uint64_t ctrl, const char *how) {
+ 	auto r = wrapMessageAccelerator(reinterpret_cast<void *>(ctrl), 0x1b, 0, 0, 0, 0);
+ 	LOG("4a: msg1b sent (%s), messageAccelerator(0x1b) = %llx (lo32 %llx; e00002c7 is the normal return)", how, r, r & 0xFFFFFFFF);
+ }
++// 0226: Apple's controller pairs these around an S3 (AMDRadeonX6000Framebuffer, 25G342):
++//   AmdRadeonController::sleep (bfa200a): only if "controller enabled" (flags 0x5f18 bit 1): ... [ctrl+0x7978]->vt 0x160
++//     AmdInterruptManager::sleepInterrupts (each event's enable state saved, manager bit 0 cleared, IRQ library
++//     enable(0)), then messageAccelerator(0x11) (internalDidSleep)
++//   AmdRadeonController::wake (bfa20ae): messageAccelerator(7) (AMDHardware::willWake), [ctrl+0x7978]->vt 0x168
++//     AmdInterruptManager::wakeInterrupts (returns at once if manager bit 0 is still set; else IRQ library enable(1),
++//     the saved events enabled again), messageAccelerator(6) (powerUpHW); message 0x1b follows from the framebuffers.
++// 4a refuses enableController, so bit 1 is never set: Apple's sleep() returns at once and neither half runs. Meanwhile
++// AMDHardware::powerOff (from systemWillSleep) calls disableInterrupts, and only message 0x1b (accelerator
++// callPlatformFunction case 0x1b, "Controller is enabled, finish initialization") calls enableInterrupts again
++// (it returns at once while AMDHardware+0x319 is set). The 0221-0224 runs: IH ring as before sleep, no entry written.
++// So: sleepInterrupts at the sleep (from AMDHardware::powerOff, before Apple's), and at the wake wakeInterrupts, then
++// message 0x1b, both from the wake thread, before the DidWake replay. -rmbnos3irqmgr leaves the manager alone.
++void rmbS3IrqSleep() {
++	if (!gIrqMgr || checkKernelArgument("-rmbnos3irqmgr"))
++		return;
++	auto im = gIrqMgr;
++	uint8_t before = *reinterpret_cast<uint8_t *>(im + 0x78);
++	reinterpret_cast<void (*)(uint64_t)>((*reinterpret_cast<uint64_t **>(im))[0x160 / 8])(im);
++	LOG("s3: AmdInterruptManager::sleepInterrupts done, manager flags %x -> %x", before, *reinterpret_cast<uint8_t *>(im + 0x78));
++}
++void rmbS3IrqWake() {
++	if (gIrqMgr && !checkKernelArgument("-rmbnos3irqmgr")) {
++		auto im = gIrqMgr;
++		uint8_t before = *reinterpret_cast<uint8_t *>(im + 0x78);
++		reinterpret_cast<void (*)(uint64_t)>((*reinterpret_cast<uint64_t **>(im))[0x168 / 8])(im);
++		LOG("s3: AmdInterruptManager::wakeInterrupts done, manager flags %x -> %x (bit 0 set before = Apple skipped it)", before,
++		    *reinterpret_cast<uint8_t *>(im + 0x78));
++	}
++	rmbS3Msg1b();
++}
++// 0225: the 0224 run: IH and MM hub as before sleep, yet the IH's write pointer never moves: no engine raises an
++// interrupt. Message 0x1b (AMDHardware::enableInterrupts, the engines' interrupt sources) was sent at boot by us, since 4a
++// refuses enableController; after an S3 wake nobody sends it. Send it again, once per wake, after the DidWake replay.
++void rmbS3Msg1b() {
++	if (!gCtrl4a || !gMsg1bDone || checkKernelArgument("-rmbnos3msg1b")) {
++		LOG("s3: msg1b at wake skipped (controller %s, sent at boot %d)", gCtrl4a ? "known" : "unknown", gMsg1bDone);
++		return;
++	}
++	LOG("s3: msg1b at wake: irq write mode %u, watchdog %s", gIrqWriteMode, gIrqLive ? "live" : "done");
++	sendMsg1b(gCtrl4a, "S3 wake");
++}
+ static void irqWatchThread(void *, wait_result_t) {  // the interrupt ring's watchdog, from the start of the interrupts on
+ 	while (!gIrqDone)
+ 		IOSleep(100);
+@@ -728,6 +794,8 @@ static void processFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_add
+ 	};
+ 	if (!s2)
+ 		displayRoute(patcher, index, address, size);
++	if (rmbStage() == 3 && checkKernelArgument("-rmbs3"))
++		s3RouteFb(patcher, index, address, size);  // 0209
+ 	auto routeOne = [&](KernelPatcher::RouteRequest &r) {
+ 		if (!patcher.routeMultiple(index, &r, 1, address, size))
+ 			LOG("failed to route %s (err %d)", r.symbol, patcher.getError());
+@@ -1037,11 +1105,11 @@ static uint64_t block_psp_hw_init(uint64_t, uint64_t, uint64_t, uint64_t, uint64
+ }
+ 
+ // Hooks that only matter once hardware init runs; stage 2 does not install them. Stage 3 leaves out
+-// only the last two (the wake-time VBIOS POST: no sleep support at that stage).
++// only the last two (the wake-time VBIOS POST), and from patch 0206 installs them too with -rmbs3.
+ static bool stage2Skips(const char *symbol, bool s3) {
+ 	static const char *const skip[] {"_execute_register_golden_settings", "_gc_10_3_initialize_registers",
+ 		"_psp_ring_create", "_psp_power_up_event", "_vbs_hw_init"};
+-	for (size_t i = s3 ? 3 : 0; i < arrsize(skip); i++)
++	for (size_t i = s3 ? (checkKernelArgument("-rmbs3") ? arrsize(skip) : 3) : 0; i < arrsize(skip); i++)
+ 		if (!strcmp(symbol, skip[i]))
+ 			return true;
+ 	return false;
+@@ -1087,7 +1155,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0202, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0226, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+@@ -1186,7 +1254,38 @@ static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64
+ 	uint32_t ctx0 = mmioAvailable() ? mmioRead(0x1260 + 0x15fc) : 1;
+ 	if (!gvm || gcHwVersion() != 0xa0307 || (ctx0 & 1)) {
+ 		LOG("s3 clean_pt: Apple's DMA fill left alone (ctx0 cntl %x)", ctx0);
+-		return reinterpret_cast<Fn6>(org_vm_clean_primary_page_table)(vm, b, c, d, e, f);
++		// 0219: the S3 wake runs this clean again on the live GART table (fdfc000, 2 MB). It wipes the kernel mappings that
++		// Apple never makes again (SDMA0_PAGE's IB page, 900 PTEs), and the kext cannot write them back through the BAR
++		// or MM_INDEX (0218: the host path takes no write to the table, at boot too). HWLibs' own CPU pointer to the
++		// table does take writes (the boot clean runs through it). Keep the table across the clean through it, as it was
++		// at the wake (-rmbnos3ptkeep: don't).
++		uint64_t cpu = vm ? *reinterpret_cast<const uint64_t *>(vm + 0x178) : 0;
++		uint64_t size = vm ? *reinterpret_cast<const uint32_t *>(vm + 0x148) + (*reinterpret_cast<const uint64_t *>(vm + 0x190) & 0xFFFFFFFFu) : 0;
++		if (!gGpuDownForSleep || !cpu || !size || size > 0x1000000 || size & 7 || checkKernelArgument("-rmbnos3ptkeep"))
++			return reinterpret_cast<Fn6>(org_vm_clean_primary_page_table)(vm, b, c, d, e, f);
++		auto keep = static_cast<uint64_t *>(IOMalloc(size));
++		if (!keep) {
++			LOG("s3 clean_pt: wake: no memory to keep the table (%#llx bytes)", size);
++			return reinterpret_cast<Fn6>(org_vm_clean_primary_page_table)(vm, b, c, d, e, f);
++		}
++		auto table = reinterpret_cast<volatile uint64_t *>(cpu);
++		uint32_t before = 0, cleaned = 0, after = 0;
++		for (uint64_t i = 0; i < size / 8; i++)
++			before += (keep[i] = table[i]) != 0;
++		auto r = reinterpret_cast<Fn6>(org_vm_clean_primary_page_table)(vm, b, c, d, e, f);
++		for (uint64_t i = 0; i < size / 8; i++) {
++			cleaned += table[i] != 0;
++			table[i] = keep[i];
++		}
++		for (uint64_t p = cpu & ~63ull; p < cpu + size; p += 64)
++			asm volatile("clflush (%0)" : : "r"(p) : "memory");
++		asm volatile("mfence" : : : "memory");
++		for (uint64_t i = 0; i < size / 8; i++)
++			after += table[i] != 0;
++		IOFree(keep, size);
++		LOG("s3 clean_pt: wake: table kept across Apple's clean (%#llx bytes): non-zero qwords %u before, %u after the clean, %u after the copy back; clean = %llx",
++		    size, before, cleaned, after, r);
++		return r;
+ 	}
+ 	auto e70 = reinterpret_cast<uint32_t *>(gvm + 0xe70);
+ 	uint32_t old = *e70;
+@@ -1320,7 +1419,10 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 		for (auto &r : fixes)
+ 			routed += routeOne(r);
+ 		LOG("stage 3: %u of %zu fixes installed (asd load, asd unload, cam, golden, gart clean, utcl2 harvest)", routed, arrsize(fixes));
+-		LOG("stage 3: ttl_hw_init runs only if the preflight passes; wake POST hooks not installed");
++		if (checkKernelArgument("-rmbs3"))
++			s3RouteHWLibs(patcher, index, address, size);  // patch 0207
++		LOG("stage 3: ttl_hw_init runs only if the preflight passes; wake POST hooks %s", checkKernelArgument("-rmbs3") ?
++		    "installed (-rmbs3)" : "not installed (no -rmbs3)");
+ 	}
+ 	if (checkKernelArgument("-rmbdaldry")) {  // patch 0095
+ 		KernelPatcher::RouteRequest iri {"_PP_IRI_Call", wrapPpIriCall, orgPpIriCall};
+@@ -1476,6 +1578,8 @@ static void scanKmods() {
+ 			displaySetConvertCursor(gPatcher->solveSymbol(iog.loadIndex,
+ 			    "__ZN13IOFramebuffer18convertCursorImageEPvP26IOHardwareCursorDescriptorP20IOHardwareCursorInfo", kmod->address, size));
+ 			gPatcher->clearError();
++			if (stage == 3 && checkKernelArgument("-rmbs3"))
++				s3RouteIOGraphics(*gPatcher, iog.loadIndex, kmod->address, size);  // 0210 (needs -rmbhwcursor's IOGraphics hook)
+ 		}
+ 		auto &pci = kexts[PciIdx];
+ 		if (!hooked[PciIdx] && !strncmp(kmod->name, pci.id, KMOD_MAX_NAME) && kinfoReady(PciIdx)) {
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index bc96ecd..3259d9b 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -68,9 +68,11 @@ static bool stage2MayWrite(uint32_t reg, uint32_t value) {
+ // PMFW mailbox (smu.cpp decides which messages). The bases are the ones the preflight checked against
+ // the discovery table. Nothing in the display engine (DCN, DMCUB, PHY, IH, display SMU mailbox
+ // 0x16283/93/9b) and not MM_INDEX.
++volatile bool gS3IhWrites;  // 0221: set only while firmware.cpp's ihRestore writes the IH (OSSSYS) back after an S3 wake
+ static bool stage3MayWrite(uint32_t reg) {
+ 	return rmbStage() == 3 && rmbStage3Armed() &&
+ 	       ((reg >= 0x1260 && reg < 0x34C0) || (reg >= 0xA000 && reg < 0x10000) || reg == 0x16080 ||
++	        (gS3IhWrites && ((reg >= 0x10A0 && reg < 0x1260) || (reg >= 0x1A000 && reg < 0x1B000))) ||  // 0224: + MM hub
+ 	        reg == 0x16000 + 0x282 || reg == 0x16000 + 0x292 || reg == 0x16000 + 0x29a);
+ }
+ 
+@@ -290,6 +292,21 @@ bool vramWrite32(uint64_t off, uint32_t value) {
+ 	return p != nullptr;
+ }
+ 
++// 0214: VRAM write through MM_INDEX/MM_DATA (the 0213 run: BAR writes to the GART table after an S3 wake read back 0).
++bool vramWriteIndirect32(uint64_t off, uint32_t value) {
++	if (rmbProbe() || !findVram())
++		return false;
++	auto l = vramLock();
++	if (!l)
++		return false;
++	IOLockLock(l);
++	mmioWrite(0x0, static_cast<uint32_t>(off) | 0x80000000u);
++	mmioWrite(0x6, static_cast<uint32_t>(off >> 31));
++	mmioWrite(0x1, value);
++	IOLockUnlock(l);
++	return true;
++}
++
+ // OSSSYS (IH) rings 0-2: {cntl, rptr, wptr} offsets from OSSSYS seg0 base 0x10A0 (osssys 5.0 layout).
+ // A VM run leaves IH ring 0 enabled with unacknowledged entries: the 680M then holds INTx asserted
+ // (PCI STATUS bit 3, even with no VM running) and keeps DMA-writing ring entries / the wptr
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 45a3c7d..0444235 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -62,6 +62,9 @@ uint64_t wrapSdmaReset(uint64_t self, uint64_t ring, uint64_t c, uint64_t d, uin
+ 
+ uint64_t wrapResetHardware(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	LOG("hw-reset: resetHardware(%llx)", b);
++	static uint32_t dumps;
++	if (gS3Cycles && dumps++ < 2)
++		s3SdmaDump("at resetHardware");  // 0211
+ 	auto r = reinterpret_cast<Fn6>(orgResetHardware)(self, b, c, d, e, f);
+ 	vcnGuardNoteReset(b);  // patch 0070
+ 	syncSdmaAddrConfig("after resetHardware");
+@@ -359,6 +362,8 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 		{"__ZN26AMDRadeonX6000_AMDHardware13resetHardwareEjPj", wrapResetHardware, orgResetHardware},
+ 	};
+ 	route(patcher, index, address, size, reqs, arrsize(reqs));
++	if (rmbStage() == 3 && checkKernelArgument("-rmbs3"))
++		s3RouteAccel(patcher, index, address, size);  // patch 0207
+ 	if (checkKernelArgument("-rmbgoplinear")) {  // patch 0041
+ 		KernelPatcher::RouteRequest lr {"__ZN33AMDRadeonX6000_AMDHWAlignManager224getPreferredSwizzleMode2EP33_ADDR2_COMPUTE_SURFACE_INFO_INPUT",
+ 			wrapPrefSwizzle, orgPrefSwizzle};
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 8e0ebfc..7439b65 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -122,6 +122,19 @@ void edpPowerOffNow(const char *why);
+ // Post-S3: re-trigger a panel connect if WindowServer leaves the display on with no OTG running.
+ extern bool gWakeWatchArmed;
+ extern bool gWakePost;  // kern_start.cpp: force VBIOS POST at the next power_up_event
++// Patch 0206 (-rmbs3, firmware.cpp): ACPI S3 at stage 3. gS3On: armed at boot.
++extern bool gS3On;
++extern volatile bool gS3WakePending, gGpuDownForSleep;
++extern uint32_t gS3Cycles;
++void smuS3Wake();                  // smu.cpp: smu_hw_init's steps again at the wake power-up
++void s3DisplayLog(const char *when);  // display.cpp: DMCUB / OTG0 / PWRSEQ0 / power-gate state, one line
++// Patch 0207 (firmware.cpp): Apple's power-off/power-up chain, logged, and the TTL powered down/up by the kext when Apple skips it.
++void s3RouteHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++void s3RouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++void s3RouteFb(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);  // 0209
++void s3RouteIOGraphics(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);  // 0210
++void s3SdmaDump(const char *tag);  // 0211
++void s3WakeFallback();  // 0208: powerUpHW queued if Apple did not power the GPU up 5 s after a full wake
+ void panelWakeWatch();
+ void panelRetrain();
+ // PWRSEQ0 long-S3 death diagnostics (display.cpp): boot snapshot, arm after wake vbs_post, poll from dmub poller.
+@@ -207,6 +220,8 @@ IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr);
+ void carveFlush(volatile const void *p, uint32_t len);  // 0115: CLFLUSH each 64-byte line (write back + drop)
+ // 32-bit write to CPU-visible VRAM (BAR0 window only).
+ bool vramWrite32(uint64_t off, uint32_t value);
++bool vramWriteIndirect32(uint64_t off, uint32_t value);  // 0214
++extern volatile bool gS3IhWrites;  // 0221
+ 
+ // SMU 13.0.1 shim: replaces HWLibs' SMU SWIP entry points (sw_init/hw_init/hw_exit/sw_exit).
+ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+@@ -243,6 +258,9 @@ void smuWatchStop();  // patch 0036: stop the -rmbsmuclkwatch thread; 0053: take
+ void gartCensus(const char *when);
+ // Save the GART at S3 entry; on wake put back PTEs that were valid then and are zero now.
+ void gartSave();
++void gartPteLog(const char *tag);  // 0212
++void gartWatchIb(uint32_t ms);  // 0213
++void gartWriteMapNow(const char *when);  // 0218
+ // Carve-out hashes across S3 (vramcrc.cpp): tags sleep, psp-sleep, wake start, after vbs_post, dark wake,
+ // full wake; vramCrcTrack keeps pipe 0 cursor/scanout addresses while the panel is on.
+ void vramCrcStep(const char *tag);
+@@ -250,3 +268,7 @@ void vramCrcTrack();
+ void gartRestore(const char *when);
+ 
+ void umdRoute(KernelPatcher &patcher);
++bool mmHubInvalidateVmid0(bool &sem);  // vcn.cpp, 0224
++void rmbS3Msg1b();  // kern_start.cpp, 0225
++void rmbS3IrqSleep();  // kern_start.cpp, 0226
++void rmbS3IrqWake();  // kern_start.cpp, 0226
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index ce38b4c..c8875cd 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -37,6 +37,8 @@ enum : uint32_t {
+ bool gVcnPower, gVcnPowered;  // patch 0055 (-rmbvcnfw): send PowerUpVcn/Jpeg; PowerUpVcn accepted
+ uint32_t gGfxCap;             // rmbgfxcapbatt=MHz: GFXCLK DPM maximum on battery, 0 = off
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
++volatile uint32_t gSmuGen;    // 0206: bumped with every stop, so a thread frozen in IOSleep across S3 quits after the wake
++bool smuStopped(uint32_t gen) { return gSmuWatchStop || gen != gSmuGen; }
+ IOLock *gSmuLock;  // patch 0036: callers on different threads share the MP1 mailbox
+ 
+ bool waitResp(uint32_t &resp, int ms = 1000) {
+@@ -148,25 +150,20 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
+ 	return 0;
+ }
+ 
+-uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t) {
+-	if (!handle || !in || !out)
+-		return 1;
+-	if (rmbStage() == 2 || (rmbStage() == 3 && !rmbStage3Armed())) {
+-		LOG("stage %u: smu_hw_init BLOCKED, returning 1, nothing sent", rmbStage());
+-		return 1;
+-	}
++// smu_hw_init's steps; patch 0206 runs them again at the S3 wake power-up (smuS3Wake).
++void hwInitSteps(const char *tag) {
+ 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
+ 	uint32_t arg = 0;
+-	LOG("smu_hw_init: DisallowGfxOff resp %u", sendMsg(PPSMC_MSG_DisallowGfxOff, arg));
++	LOG("%s: DisallowGfxOff resp %u", tag, sendMsg(PPSMC_MSG_DisallowGfxOff, arg));
+ 	// Patch 0055: power the media engines up as Linux smu_hw_init does on APUs, before HWLibs' VCN init.
+ 	// No power-down is sent at shutdown or restart (Linux smu_hw_fini does; the platform reset clears it
+-	// anyway, and the shutdown path stays as it was). Sleep is not supported in stage 3.
++	// anyway, and the shutdown path stays as it was). Patch 0206: sent again at an S3 wake.
+ 	if (gVcnPower) {
+ 		vcnStatusLog("before PowerUpVcn");
+ 		uint32_t v = 0, j = 0;
+ 		uint32_t rv = sendMsg(PPSMC_MSG_PowerUpVcn, v), rj = sendMsg(PPSMC_MSG_PowerUpJpeg, j);
+ 		gVcnPowered = rv == 1;
+-		LOG("smu_hw_init: PowerUpVcn resp %u, PowerUpJpeg resp %u (-rmbvcnfw)", rv, rj);
++		LOG("%s: PowerUpVcn resp %u, PowerUpJpeg resp %u (-rmbvcnfw)", tag, rv, rj);
+ 		vcnStatusLog("after PowerUpVcn");
+ 	}
+ 	if (gGfxCap) {  // rmbgfxcapbatt=MHz: cap the GFXCLK DPM maximum on battery (patch 0083)
+@@ -177,6 +174,16 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
+ 	}
+ 	applyGcGolden();
+ 	startGoldenGuard();
++}
++
++uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t) {
++	if (!handle || !in || !out)
++		return 1;
++	if (rmbStage() == 2 || (rmbStage() == 3 && !rmbStage3Armed())) {
++		LOG("stage %u: smu_hw_init BLOCKED, returning 1, nothing sent", rmbStage());
++		return 1;
++	}
++	hwInitSteps("smu_hw_init");
+ 	if (rmbStage() == 3)  // headless: the DMCUB the firmware started keeps running, nobody touches it
+ 		LOG("smu_hw_init: stage 3, DMUB poller not started");
+ 	else
+@@ -202,7 +209,7 @@ uint64_t smuSwExit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+ // 0x1B, argument in MHz), back to the published 1900 MHz when the charger returns. A 30 s loop
+ // follows AppleSmartBattery's "ExternalConnected"; on battery the cap is re-sent every tick so it
+ // survives a PMFW-side reset, on AC only the change is sent (the firmware maximum is 1900 anyway).
+-// Nothing is sent past a power event (gSmuWatchStop) and sleep is not supported in stage 3.
++// Nothing is sent past a power event (gSmuWatchStop) until an S3 wake starts the thread again (patch 0206).
+ bool gfxOnBattery() {
+ 	static IOService *batt;
+ 	if (!batt) {
+@@ -221,13 +228,14 @@ bool gfxOnBattery() {
+ }
+ 
+ void gfxCapWatch(void *, wait_result_t) {
++	uint32_t gen = gSmuGen;
+ 	IOSleep(90 * 1000);  // init, WindowServer's first frames and the desktop are done by then
+-	if (gSmuWatchStop)
++	if (smuStopped(gen))
+ 		return;
+ 	bool wasBattery = gfxOnBattery();
+ 	for (;;) {
+ 		IOSleep(30 * 1000);
+-		if (gSmuWatchStop)
++		if (smuStopped(gen))
+ 			return;
+ 		bool b = gfxOnBattery();
+ 		bool steady = b == wasBattery && !b, same = b == wasBattery;  // AC and it was AC: nothing to do
+@@ -275,7 +283,14 @@ bool smuLiveClocks(uint32_t &gfx, uint32_t &fclk) {
+ 	return true;
+ }
+ 
+-void smuWatchStop() { gSmuWatchStop = true; }
++void smuWatchStop() { gSmuWatchStop = true, gSmuGen++; }
++
++// Patch 0206: the PMFW restarted at the S3 resume with its defaults. At the wake power-up (before Apple's psp_power_up_event)
++// send what smu_hw_init sent at boot and start the battery cap and metrics threads again.
++void smuS3Wake() {
++	gSmuWatchStop = false;
++	hwInitSteps("s3 wake");
++}
+ 
+ void smuClockInit() {
+ 	gVcnPower = vcnArg("-rmbvcnfw");                         // patch 0055; 0072: on by default
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index bf7524e..8d9f076 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -591,3 +591,6 @@ void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	}
+ 	LOG("mmhub23: on (-rmbmmhub23)");
+ }
++
++// 0224: for firmware.cpp's S3 MM hub restore (mmInvalidateVmid0 is local to this file).
++bool mmHubInvalidateVmid0(bool &sem) { return mmInvalidateVmid0(sem); }
+diff --git a/src/RembrandtGfx/vmwatch.cpp b/src/RembrandtGfx/vmwatch.cpp
+index b8df23c..7f5a773 100644
+--- a/src/RembrandtGfx/vmwatch.cpp
++++ b/src/RembrandtGfx/vmwatch.cpp
+@@ -351,6 +351,10 @@ void gartCensus(const char *when) {
+ // so put back every PTE that was valid at sleep and is zero now (-rmbnogartrst: don't).
+ static uint64_t *gGartSaved;
+ static uint64_t gGartPt, gGartN;
++static uint64_t gIbIdx = ~0ULL;  // 0213: SDMA0_PAGE's IB page at gartSave
++static uint32_t gartLost(uint64_t pt, uint64_t n);
++static void vramCensus(bool atSleep, const char *when);  // 0216
++static void gartWriteMap(uint64_t pt, uint64_t n, const char *when);  // 0218
+ 
+ static bool gartGeometry(uint64_t &pt, uint64_t &n) {
+ 	uint64_t fbPhys = (uint64_t)(gc(FbOffset) & 0xFFFFFF) << 24;
+@@ -379,7 +383,178 @@ void gartSave() {
+ 		valid += gGartSaved[i] && gGartSaved[i] != ~0ULL;
+ 	}
+ 	gGartPt = pt, gGartN = n;
++	uint64_t ib = ((uint64_t)gc(0xe6) << 32 | gc(0xe5)) >> 12, start = reg64(ptStartLo(0));
++	gIbIdx = ib >= start && ib - start < n ? ib - start : ~0ULL;  // 0213
+ 	LOG("gart: saved %u valid PTEs (pt vram+%llx, %llu entries)", valid, pt, n);
++	vramCensus(true, "at gartSave");  // 0216
++	gartWriteMap(pt, n, "at gartSave");  // 0218: does the host write the table at all, before the sleep?
++}
++
++// 0212: the 0211 run's wake hang was SDMA0_PAGE fetching its IB from GART page idx c03, whose PTE was 0 (the page IB
++// sat in that page before sleep too). Log the PTE now and the one gartSave kept for the pages SDMA0_PAGE uses (ring,
++// IB) and for the last GCVM fault, to tell "lost by S3" from "unmapped by Apple at powerOff and never mapped again".
++void gartPteLog(const char *tag) {
++	uint64_t pt, n;
++	if (!mmioAvailable() || !gartGeometry(pt, n))
++		return;
++	if (gGartSaved)
++		LOG("gart pte %s: PTEs valid at sleep that are 0 now: %u", tag, gartLost(pt, n));  // 0213
++	uint64_t start = reg64(ptStartLo(0));
++	struct { const char *name; uint64_t page; } pages[] {
++		{"page ring", ((uint64_t)gc(0xda) << 32 | gc(0xd9)) << 8 >> 12},
++		{"page IB", ((uint64_t)gc(0xe6) << 32 | gc(0xe5)) >> 12},
++		{"fault", (uint64_t)gc(0x15ca) << 32 | gc(0x15c9)},
++	};
++	for (auto &e : pages) {
++		uint64_t idx = e.page - start;
++		if (e.page < start || idx >= n) {
++			LOG("gart pte %s: %s page %llx outside the GART", tag, e.name, e.page);
++			continue;
++		}
++		if (gGartSaved)
++			LOG("gart pte %s: %s idx %llx: now %llx, saved at sleep %llx", tag, e.name, idx, vramRead64(pt + idx * 8), gGartSaved[idx]);
++		else
++			LOG("gart pte %s: %s idx %llx: now %llx, nothing saved yet", tag, e.name, idx, vramRead64(pt + idx * 8));
++	}
++}
++
++// 0213: the 0212 run: SDMA0_PAGE's IB page (idx f62) was valid at gartSave and 0 at the first resetHardware after the
++// wake, though gartRestore put 900 PTEs back. Count the PTEs valid at sleep that are 0 now, and watch the IB page after
++// the DidWake replay, to find when (and how many with it) the PTEs go back to 0.
++static uint32_t gartLost(uint64_t pt, uint64_t n) {
++	uint32_t lost = 0;
++	for (uint64_t i = 0; i < n; i++)
++		lost += gGartSaved[i] && gGartSaved[i] != ~0ULL && !vramRead64(pt + i * 8);
++	return lost;
++}
++
++void gartWatchIb(uint32_t ms) {
++	uint64_t pt, n;
++	if (!gGartSaved || gIbIdx == ~0ULL || !mmioAvailable() || !gartGeometry(pt, n) || gIbIdx >= n)
++		return;
++	uint64_t last = vramRead64(pt + gIbIdx * 8);
++	LOG("gart watch: page IB idx %llx: %llx at the start; PTEs valid at sleep that are 0 now: %u", gIbIdx, last, gartLost(pt, n));
++	for (uint32_t t = 0; t < ms; t += 20) {
++		IOSleep(20);
++		uint64_t v = vramRead64(pt + gIbIdx * 8);
++		if (v == last)
++			continue;
++		LOG("gart watch: +%u ms: page IB idx %llx %llx -> %llx; PTEs valid at sleep that are 0 now: %u; page RB rptr %x wptr %x cntl %x",
++		    t + 20, gIbIdx, last, v, gartLost(pt, n), gc(0xdb), gc(0xdd), gc(0xd8));
++		last = v;
++	}
++	LOG("gart watch: done after %u ms: page IB idx %llx %llx; PTEs valid at sleep that are 0 now: %u", ms, gIbIdx, last, gartLost(pt, n));
++}
++
++// 0215: the 0214 run: all 900 lost PTEs stayed 0 through the BAR and through MM_INDEX, while the 838 that survived
++// read right. Map the loss per 4 KB page of the table, and try a write on each lost page (one slot, value put back):
++// a page that takes no write at all is not plain RAM to the host any more.
++static bool vramTakesWrite(uint64_t off) {
++	uint64_t old = vramRead64(off);
++	vramWrite32(off, 0x5a5a1234);
++	bool ok = (vramRead64(off) & 0xFFFFFFFF) == 0x5a5a1234;
++	vramWrite32(off, old & 0xFFFFFFFF);
++	return ok;
++}
++
++// 0216: the 0215 run: table pages 3-11 (vram fdff000-fe07fff) are all 0 after the wake and take no write; pages 0-2
++// are fine. Find the dead region's extent: a read-only census of vram fc00000-fffffff (which 4 KB pages hold anything)
++// at gartSave and again at the wake, logged as runs of pages that went from non-zero to all zero.
++static constexpr uint64_t CensusBase = 0xfc00000, CensusPages = 1024;
++static uint8_t gCensusSleep[CensusPages];
++static bool gCensusSaved;
++
++static bool vramPageNonzero(uint64_t off) {
++	for (uint64_t q = 0; q < 0x1000; q += 8)
++		if (vramRead64(off + q))
++			return true;
++	return false;
++}
++
++static void vramCensus(bool atSleep, const char *when) {
++	if (atSleep) {
++		uint32_t nz = 0;
++		for (uint64_t p = 0; p < CensusPages; p++)
++			nz += gCensusSleep[p] = vramPageNonzero(CensusBase + p * 0x1000);
++		gCensusSaved = true;
++		LOG("vram census %s: %u of %llu pages in vram %llx-%llx non-zero", when, nz, CensusPages, CensusBase, CensusBase + CensusPages * 0x1000 - 1);
++		return;
++	}
++	if (!gCensusSaved)
++		return;
++	uint32_t wentZero = 0, nz = 0, runs = 0;
++	uint64_t runStart = ~0ULL;
++	for (uint64_t p = 0; p <= CensusPages; p++) {
++		bool now = p < CensusPages && vramPageNonzero(CensusBase + p * 0x1000);
++		bool gone = p < CensusPages && gCensusSleep[p] && !now;
++		nz += now, wentZero += gone;
++		if (gone && runStart == ~0ULL)
++			runStart = p;
++		if (!gone && runStart != ~0ULL) {
++			if (runs++ < 20)
++				LOG("vram census %s: vram %llx-%llx went all zero (%llu pages)", when, CensusBase + runStart * 0x1000, CensusBase + p * 0x1000 - 1, p - runStart);
++			runStart = ~0ULL;
++		}
++	}
++	LOG("vram census %s: %u pages non-zero now, %u went all zero in %u runs", when, nz, wentZero, runs);
++}
++
++// 0216: a write test on every page of the table (one empty or lost slot each): W takes the write, - does not, ? no such slot.
++static void gartWriteMap(uint64_t pt, uint64_t n, const char *when) {
++	char map[129] = {};
++	uint64_t pages = (n + 511) / 512;
++	if (pages > 128)
++		pages = 128;
++	for (uint64_t p = 0; p < pages; p++) {
++		uint64_t slot = ~0ULL;
++		for (uint64_t i = p * 512; i < n && i < (p + 1) * 512 && slot == ~0ULL; i++)
++			if (!vramRead64(pt + i * 8))
++				slot = i;
++		map[p] = slot == ~0ULL ? '?' : vramTakesWrite(pt + slot * 8) ? 'W' : '-';
++	}
++	LOG("gart write map %s: pages 0-63   %.64s", when, map);
++	if (pages > 64)
++		LOG("gart write map %s: pages 64-127 %.64s", when, map + 64);
++}
++
++static void gartPageMap(uint64_t pt, uint64_t n, const char *when) {
++	uint32_t pages = 0, lines = 0;
++	bool goodTried = false;
++	for (uint64_t p = 0; p * 512 < n; p++) {
++		uint32_t saved = 0, lost = 0, nonzero = 0;
++		uint64_t slot = ~0ULL;
++		for (uint64_t i = p * 512; i < n && i < (p + 1) * 512; i++) {
++			bool v = gGartSaved[i] && gGartSaved[i] != ~0ULL;
++			uint64_t e = vramRead64(pt + i * 8);
++			saved += v, nonzero += e != 0;
++			if (v && !e) {
++				lost++;
++				if (slot == ~0ULL)
++					slot = i;
++			}
++		}
++		if (!lost && (goodTried || !saved))
++			continue;
++		if (!lost) {
++			goodTried = true;
++			for (uint64_t i = p * 512; i < (p + 1) * 512 && slot == ~0ULL; i++)
++				if (!gGartSaved[i] && !vramRead64(pt + i * 8))
++					slot = i;
++		}
++		pages += lost != 0;
++		if (slot != ~0ULL && lines++ < 40) {
++			// the test slot holds no live translation: a lost PTE, or an empty one on the intact page
++			LOG("gart page %s: table page %llu (vram %llx): valid at sleep %u, lost %u, nonzero now %u; write test at idx %llx: %s", when, p,
++			    pt + p * 4096, saved, lost, nonzero, slot, vramTakesWrite(pt + slot * 8) ? "sticks" : "LOST");
++		}
++	}
++	LOG("gart page %s: %u table pages with lost PTEs", when, pages);
++}
++
++void gartWriteMapNow(const char *when) {  // 0218
++	uint64_t pt, n;
++	if (mmioAvailable() && gartGeometry(pt, n))
++		gartWriteMap(pt, n, when);
+ }
+ 
+ void gartRestore(const char *when) {
+@@ -391,7 +566,19 @@ void gartRestore(const char *when) {
+ 		gGartN = 0;
+ 		return;
+ 	}
+-	uint32_t restored = 0, differ = 0, runs = 0;
++	vramCensus(false, when);  // 0216
++	// 0217: the 0216 run: after the wake no page of the table takes a write (intact ones too) while reads work: host
++	// writes to VRAM are off. BIF_FB_EN (NBIO 7.7 BIF_BX0, 0xD20 + 0x100): bit 0 FB_READ_EN, bit 1 FB_WRITE_EN, both set
++	// by the VBIOS at boot and by Linux at init. Turn writing back on before the restore (-rmbnofben: don't).
++	uint32_t fbEn = mmioRead(0xE20);
++	if ((fbEn & 3) != 3 && !checkKernelArgument("-rmbnofben")) {
++		mmioWrite(0xE20, fbEn | 3);
++		LOG("gart: %s: BIF_FB_EN %x -> %x", when, fbEn, mmioRead(0xE20));
++	} else {
++		LOG("gart: %s: BIF_FB_EN %x", when, fbEn);
++	}
++	uint64_t ibBefore = gIbIdx < n ? vramRead64(pt + gIbIdx * 8) : 0;  // 0213
++	uint32_t restored = 0, differ = 0, runs = 0, viaIndex = 0, stuck = 0;
+ 	uint64_t runStart = ~0ULL;
+ 	for (uint64_t i = 0; i <= n; i++) {
+ 		bool fix = false;
+@@ -400,8 +587,17 @@ void gartRestore(const char *when) {
+ 			if (s && s != ~0ULL) {
+ 				uint64_t e = vramRead64(pt + i * 8);
+ 				if (!e) {
++					// 0214: read each PTE back; a BAR write that did not land is done again through MM_INDEX.
+ 					vramWrite32(pt + i * 8, s & 0xFFFFFFFF);
+ 					vramWrite32(pt + i * 8 + 4, s >> 32);
++					if (vramRead64(pt + i * 8) != s) {
++						vramWriteIndirect32(pt + i * 8, s & 0xFFFFFFFF);
++						vramWriteIndirect32(pt + i * 8 + 4, s >> 32);
++						if (vramRead64(pt + i * 8) == s)
++							viaIndex++;
++						else
++							stuck++;
++					}
+ 					restored++;
+ 					fix = true;
+ 				} else if (e != s) {
+@@ -425,4 +621,11 @@ void gartRestore(const char *when) {
+ 	for (int i = 0; i < 1000 && !((ack = gc(0x1642)) & 1); i++)
+ 		IODelay(10);
+ 	LOG("gart: %s: restored %u PTEs in %u runs (%u present but different, kept); invalidate ack %x", when, restored, runs, differ, ack);
++	LOG("gart: %s: of those, %u did not land through the BAR and did through MM_INDEX, %u landed neither way; 0 now: %u", when, viaIndex, stuck, gartLost(pt, n));  // 0214
++	if (stuck) {
++		gartPageMap(pt, n, when);  // 0215
++		gartWriteMap(pt, n, when);  // 0216
++	}
++	if (gIbIdx < n)
++		LOG("gart: %s: page IB idx %llx: %llx before, %llx after, saved %llx", when, gIbIdx, ibBefore, vramRead64(pt + gIbIdx * 8), gGartSaved[gIbIdx]);
+ }
+-- 
+2.50.1 (Apple Git-155)
+

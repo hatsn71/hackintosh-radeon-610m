@@ -4,6 +4,45 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### `SSDT-S3` added (2026-12-22)
+
+[`installer/acpi/SSDT-S3.aml`](installer/acpi/SSDT-S3.aml) and its source, unchanged from [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal) (GPL-2.0). It gives macOS the `_S3` state the BIOS hides, which `-rmbs3` needs. Setup: [`docs/INSTALL.md`](docs/INSTALL.md#sleep-optional-experimental).
+
+### Kext `0242`: the S3 probes and switches taken out, less log (2026-12-22)
+
+Patch `0242` onto `0227`. **Tested** on the V14 G4 AMN: boot, then two sleeps of about 10 s each; both wakes went through (1.9 s and 1.2 s), picture and video normal afterwards. Not tested with this build: a long sleep, HDMI after a wake.
+
+- **Removed**: the S3 diagnostics (GC register snapshot, `s3 look`, reset reason, GART censuses), 16 switches (`-rmbnos3*`, `-rmbs3nocg`) and two 680M diagnostics (`-rmbvramcrc`, `-rmbpsdiag`), net about 830 lines. `-rmbs3` alone turns sleep on.
+- **Unchanged**: the register writes, messages and waits of a wake, in the same order as in `0241`.
+- **Sleep entry** about 170 ms shorter: that was the time of the two GART censuses.
+- **Log**: a sleep and wake writes 12 or 13 `s3` lines instead of about 80. With `-rmbquiet` the periodic counters, successful DMUB commands, DMCUB window dumps, the HDMI census, the WMI listing and the discovery table replay are not logged. Failures still are.
+- **Kept**: the DAL's dry window. Scaled modes, flips, cursor and brightness use its results.
+
+### Kext `0227`: ACPI S3, the panel lit again after the wake (2026-12-22)
+
+One patch for the 15 steps `0227` to `0241`, onto `0206`; the source tree is the one of `0241`, and a kext built from it logs that number. Research on the panel: [`S3-DISPLAY.md`](docs/porte-610m/S3-DISPLAY.md).
+
+**Tested** on the V14 G4 AMN (as `0238` to `0241`): sleeps of 3, 53 and 77 minutes in one boot, about 2 s to the desktop, about 1 % battery per hour asleep, 17 s from `sleepnow` to S3, H.264 on the hardware after a wake. Not tested: HDMI after a wake, a sleep cancelled in its first seconds.
+
+- **At the sleep** pipe 0 is saved and WindowServer is told at once that the displays sleep.
+- **At the wake** the eDP is rebuilt as Linux does for a cold DCN, then `DidWake` is delivered and WindowServer released.
+- **What went wrong on the way**, for the next port:
+  - The PSP's load of the DMCUB image after S3 stops the GFX firmware. The image now runs from plain VRAM.
+  - The panel stayed silent until its pads were back in AUX mode (`0x5d90`), and showed noise until the sink's scrambler mode (DPCD `0x10A`) was set again.
+  - The PHY has to be on before the DIG registers are written.
+  - Reading an `INVALIDATE_ENGn_SEM` register takes the semaphore.
+- **Build**: `_registerSleepWakeInterest` added to `setup/kext-undefined.txt`, without it `build-mac.sh` refuses the kext.
+
+### Kext `0206`: ACPI S3, the GPU powered down and up again, `-rmbs3` (2026-12-22)
+
+One patch for the 21 steps `0206` to `0226`; the source tree is the one of `0226`, and a kext built from it logs that number. The PSP teardown, the wake POST and the GART part are ported from [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal) (GPL-2.0, commit `d5937e5`).
+
+**Run** on the V14 G4 AMN as `0226`: the system stays alive after a wake and interrupts work, the panel stays dark. `0227` lights it.
+
+- **At the sleep** the kext powers the GPU's TTL down itself (Apple skips it here) and saves the IH and the MM hub.
+- **At the wake** it calls Apple's `powerUpHW`, keeps the GART table across Apple's clean, and restores IH, MM hub and interrupts.
+- **For the next port**: the kext's own stage 3 write filters dropped writes without a word, which looked like dead hardware (`0213` to `0220`).
+
 ### Kext `0202`: probes and traces taken out, a short log (2026-12-20)
 
 Kext tree `0202` (local commit `4d6a484`, patch `0202`), about 2000 lines less. Installed on the V14 G4 AMN (Tahoe 26.7.3).
