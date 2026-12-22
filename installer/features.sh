@@ -64,6 +64,10 @@
 #                                   this switch is present; rmblenkeys=<down>,<up> names the two WMI key values
 #   conhold    -rmbconhold    0201  with dalapt, dalfb, dalpres and gopflip: no black gap in the boot, the firmware's picture stays
 #                                   on the panel until WindowServer has one (in the kext since 0196, right since 0201)
+#   tickidle   -rmbnotickidle 0243 gopfb's timer thread at 10 Hz instead of 60 while the panel is still and Apple has 'vbl ' and
+#                                   'txni' (fewer wakeups at idle); on unless this switch is present
+#   smumetrics -rmbsmumetrics 0243 the PMFW's metrics table (socket / core / SOC power, clocks, temperatures) every 2 s, on the
+#                                   accelerator as RMBSmuMetrics (ioreg -rc IOAccelerator); read-only, for measuring power
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
 # Hardware video decode has its own steps: installer/vcn-test.sh. CPU idle: installer/power-mendocino.sh.
 # Options: --kext DIR (RembrandtGfx.kext to install when the installed one is older; default the newest
@@ -113,6 +117,8 @@ feature_arg() {
     efiboot) echo "-rmbefiboot 195" ;;
     lenkeys) echo "-rmbnolenkeys 194 1" ;;  # third field 1: the arg turns the feature off
     conhold) echo "-rmbconhold 201" ;;
+    tickidle) echo "-rmbnotickidle 243 1" ;;
+    smumetrics) echo "-rmbsmumetrics 243" ;;
     agdctrace) echo "-rmbagdctrace 0" ;;
     *) return 1 ;;
   esac
@@ -177,7 +183,7 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor wifilog gopflip cppc hdmiout $DAL gfxcap quiet efiboot lenkeys conhold agdctrace; do
+for f in hwcursor wifilog gopflip cppc hdmiout $DAL gfxcap quiet efiboot lenkeys conhold tickidle smumetrics agdctrace; do
   read -r a n inv <<<"$(feature_arg $f)"
   printf '   %-10s %-18s %s\n' "$f" "$a" "$(state "${inv:-0}" "$a" "$n")"
 done
