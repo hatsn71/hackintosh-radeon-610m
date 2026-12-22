@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kext `0242`: the S3 probes and switches taken out, less log (2026-12-22)
+
+Patch `0242` onto `0227`. **Tested** on the V14 G4 AMN: boot, then two sleeps of about 10 s each; both wakes went through (1.9 s and 1.2 s), picture and video normal afterwards. Not tested with this build: a long sleep, HDMI after a wake.
+
+- **Removed**: the S3 diagnostics (GC register snapshot, `s3 look`, reset reason, GART censuses), 16 switches (`-rmbnos3*`, `-rmbs3nocg`) and two 680M diagnostics (`-rmbvramcrc`, `-rmbpsdiag`), net about 830 lines. `-rmbs3` alone turns sleep on.
+- **Unchanged**: the register writes, messages and waits of a wake, in the same order as in `0241`.
+- **Sleep entry** about 170 ms shorter: that was the time of the two GART censuses.
+- **Log**: a sleep and wake writes 12 or 13 `s3` lines instead of about 80. With `-rmbquiet` the periodic counters, successful DMUB commands, DMCUB window dumps, the HDMI census, the WMI listing and the discovery table replay are not logged. Failures still are.
+- **Kept**: the DAL's dry window. Scaled modes, flips, cursor and brightness use its results.
+
 ### Kext `0227`: ACPI S3, the panel lit again after the wake (2026-12-22)
 
 One patch for the 15 steps `0227` to `0241`, onto `0206`; the source tree is the one of `0241`, and a kext built from it logs that number. Research on the panel: [`S3-DISPLAY.md`](docs/porte-610m/S3-DISPLAY.md).
