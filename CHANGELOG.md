@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### MendocinoPowerManagement `0.4.7`: no lock-timeout panic in the first half second after an S3 wake (2026-12-23)
+
+- **Cause**: the firmware hands CPU 0 back from S3 with a TSC just below 2^64 (-0.41 to -0.52 s in 22 of 22 panic reports). XNU compares lock deadlines with the TSC as unsigned numbers, so in the last 0.12 s before the wrap a lock that CPU 0 has to wait for times out at once. 4 panics fit: `RWLock` timeouts 0.35 to 0.37 s after a wake (2026-12-21 16:29 and 22:04, 2026-12-22 00:50) and a ticket spinlock timeout at 0.33 s (2026-12-23 06:22).
+- **Fix**: CPU 0's TSC is set to 0 in `rtc_nanotime_init`, at the wake, before XNU takes it as its time base and before the other CPUs start. `MendocinoTscSyncWake` in ioreg shows the value the firmware left. `-rmbnotscsync` turns it off with the rest of the TSC sync. **Not tested on the hardware yet.**
+
 ### MendocinoPowerManagement `0.4.5`: its own TSC sync (2026-12-22)
 
 - **TSC sync** once at boot and once after a wake, in place of AmdTscSync, which stopped every CPU with interrupts off every 5 s. Two boots with it panicked about 7 s in, with a CPU that did not answer a TLB shootdown (2026-12-19 and 2026-12-20). `-rmbnotscsync` turns the new one off.

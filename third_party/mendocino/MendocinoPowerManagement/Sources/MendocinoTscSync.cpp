@@ -11,6 +11,13 @@
 // enters, and publishes them as MendocinoCStates. On Zen 2 an I/O read of CStateBaseAddr + n (MSR C001_0073) runs C-state
 // action n, which enters CC6 when CStateCfg (MSR C001_0296) has CCRn_CC6EN (bits 6, 14, 22); PmgtMisc (MSR C001_0292)
 // bit 32 lets the package go to PC6 (the bits ZenStates reads). Read with mp_cpus_call, as the CPPC client does.
+//
+// 0.4.7: after S3 the firmware hands CPU 0 back with a TSC just below 2^64 (-0.41 to -0.52 s in 22 of 22 panic reports)
+// and the other CPUs ~0.87 s ahead. XNU's locks compare start + timeout with the TSC as unsigned numbers: in the last
+// 0.12 s before the wrap a lock CPU 0 has to wait for times out at once and panics ("RWLock"/"Ticket spinlock timeout
+// after ~50000 ticks", 0.33 to 0.37 s after 4 wakes). HasPoweredOn is too late for that, so CPU 0's TSC is set to 0 in
+// rtc_nanotime_init: XNU calls it only in acpi_sleep_kernel, at the wake, with interrupts off, the other CPUs still
+// down, and just before it takes the TSC as its new time base.
 
 #include "MendocinoPowerManagement.hpp"
 
@@ -40,7 +47,10 @@ static MpmSysctlByName gSysctl;
 static MpmSleepWakeInterest gSleepWakeInterest;
 static IONotifier *gTscNotifier;
 static IOService *gTscService;  // the kext's own service, for the ioreg property (the boot's msgbuf lines are lost)
-static char gTscBoot[160], gTscWake[160];
+static char gTscBoot[160], gTscWake[200];
+static mach_vm_address_t gRtcNanotimeInit;  // XNU's own
+static int64_t gTscWakeRaw;                 // CPU 0's TSC as the firmware left it at the last wake
+static int gTscWakeError = -1;              // -1 not needed, 0 set to 0, else the write failed
 static MpmMsrRead gMsrRead;
 static MpmCpusCall gCpusCall;
 static char gCStates[256];
@@ -124,6 +134,13 @@ static void tscAction(void *arg) {
 		__atomic_fetch_add(&r->failed, 1U, __ATOMIC_RELAXED);
 }
 
+static void wrapRtcNanotimeInit(uint64_t base) {
+	const int64_t t = static_cast<int64_t>(tscNow());
+	gTscWakeRaw = t;
+	gTscWakeError = t < 0 ? gMsrWrite(kTscMsr, 0) : -1;
+	FunctionCast(wrapRtcNanotimeInit, gRtcNanotimeInit)(base);
+}
+
 static int sysctlInt(const char *name) {
 	int v = 0;
 	size_t len = sizeof(v);
@@ -143,13 +160,18 @@ static void tscSync(const char *why) {
 	v.cpus = r.cpus, v.min = ~0ULL;
 	if (r.written || r.failed)
 		gRendezvous(tscAction, &v);
-	char *out = why[0] == 'b' ? gTscBoot : gTscWake;
-	snprintf(out, sizeof(gTscBoot), "%d CPUs %llu cycles apart -> %s (%u written, %u failed, %u gave up)%s%llu", cpus, r.max - r.min,
+	const bool boot = why[0] == 'b';
+	char *out = boot ? gTscBoot : gTscWake;
+	const size_t size = boot ? sizeof(gTscBoot) : sizeof(gTscWake);
+	const int n = snprintf(out, size, "%d CPUs %llu cycles apart -> %s (%u written, %u failed, %u gave up)%s%llu", cpus, r.max - r.min,
 	    r.written || r.failed ? "synced" : "left alone", r.written, r.failed, r.gaveUp,
 	    r.written || r.failed ? "; now cycles apart " : "", r.written || r.failed ? v.max - v.min : 0ULL);
+	if (!boot && gRtcNanotimeInit && n > 0 && static_cast<size_t>(n) < size)
+		snprintf(out + n, size - n, "; CPU 0 woke at %lld%s", gTscWakeRaw,
+		    gTscWakeError < 0 ? "" : gTscWakeError ? ", NOT set to 0" : ", set to 0");
 	MPM_TRACE("tsc: %s: %s", why, out);
 	if (gTscService)
-		gTscService->setProperty(why[0] == 'b' ? "MendocinoTscSyncBoot" : "MendocinoTscSyncWake", out);
+		gTscService->setProperty(boot ? "MendocinoTscSyncBoot" : "MendocinoTscSyncWake", out);
 }
 
 static IOReturn tscPower(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
@@ -207,6 +229,10 @@ void mpmTscInitialize(KernelPatcher &patcher) {
 		    !!gSysctl, !!gSleepWakeInterest);
 		return;
 	}
+	KernelPatcher::RouteRequest wake("_rtc_nanotime_init", wrapRtcNanotimeInit, gRtcNanotimeInit);
+	if (!patcher.routeMultipleShort(KernelPatcher::KernelID, &wake, 1))
+		MPM_TRACE("tsc: rtc_nanotime_init not routed: CPU 0's TSC stays negative for ~0.4 s after a wake");
+	patcher.clearError();
 	thread_t thread = nullptr;
 	if (kernel_thread_start(tscThread, nullptr, &thread) == KERN_SUCCESS)
 		thread_deallocate(thread);
