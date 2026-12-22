@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kext `0206`: ACPI S3, the GPU powered down and up again, `-rmbs3` (2026-12-22)
+
+One patch for the 21 steps `0206` to `0226`; the source tree is the one of `0226`, and a kext built from it logs that number. The PSP teardown, the wake POST and the GART part are ported from [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal) (GPL-2.0, commit `d5937e5`).
+
+**Run** on the V14 G4 AMN as `0226`: the system stays alive after a wake and interrupts work, the panel stays dark. `0227` lights it.
+
+- **At the sleep** the kext powers the GPU's TTL down itself (Apple skips it here) and saves the IH and the MM hub.
+- **At the wake** it calls Apple's `powerUpHW`, keeps the GART table across Apple's clean, and restores IH, MM hub and interrupts.
+- **For the next port**: the kext's own stage 3 write filters dropped writes without a word, which looked like dead hardware (`0213` to `0220`).
+
 ### Kext `0202`: probes and traces taken out, a short log (2026-12-20)
 
 Kext tree `0202` (local commit `4d6a484`, patch `0202`), about 2000 lines less. Installed on the V14 G4 AMN (Tahoe 26.7.3).
