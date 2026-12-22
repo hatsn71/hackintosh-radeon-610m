@@ -1,0 +1,266 @@
+From 02cedfc31a2173974081515c1ab0c2166c981b62 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:44:05 +0700
+Subject: [PATCH] RembrandtGfx: 0243, the timer thread at 10 Hz on a still
+ panel, the PMFW's power metrics
+
+What the installed builds carried as 0203 to 0205, now in the series:
+
+- 0203: once 'vbl ' and 'txni' come from the GPU's interrupt, gopfb's timer
+  thread wakes 10 times a second instead of 60 while nothing changes on the
+  panel. -rmbnotickidle switches it off.
+- 0204, 0205 (-rmbsmumetrics): the PMFW's metrics table every 2 s, on the
+  accelerator as RMBSmuMetrics (ioreg -rc IOAccelerator). Read-only.
+
+New: 0203 never slowed down ("still panel 0 times" in every log). gScOn is
+on from the boot on with -rmbdalscale, whatever the size in use, and fb1 and
+fb2 register 'vbl ' with gopfb without a display. Now only a scaled mode in
+use and fb 0's registrations count. The first slow-down is logged.
+
+Tested on the V14 G4 AMN: slow-down logged, scaled modes, one short sleep.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    |  40 +++++++++++-
+ src/RembrandtGfx/kern_start.cpp |   2 +-
+ src/RembrandtGfx/smu.cpp        | 106 +++++++++++++++++++++++++++++++-
+ 3 files changed, 143 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 0ddd6bf..328785d 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5536,11 +5536,37 @@ uint32_t gTicksFwd() { return gTicks; }
+ extern bool gNoGop;  // 0181
+ extern volatile bool gH1On;
+ void txniTick(uint32_t tick);  // 0157
++// Patch 0203: once 'vbl ' and 'txni' come from the GPU's interrupt (0152, 0157), a still panel gives this thread nothing to do in
++// every frame: only the stall watchdog. It wakes 10 times a second then instead of 60, and is back on the vblank at the first
++// transaction, scaled mode, HDMI, hold, stall or gopfb registration of fb 0. `-rmbnotickidle` = every frame, as before.
++// 0243: it never slowed down before: gScOn is on from the boot on with -rmbdalscale (the size in use counts, not the feature), and
++// the framebuffers without a display (fb1, fb2) register 'vbl ' here too.
++bool tickCalm() {
++	if (!gVblLive || !gTxniLive || gVblStalled || daldry::gConHold || daldry::gConCurHold || gFb1Online)
++		return false;
++	if (gScOn && (gScCur || gScTgt || gScWatch || gScForce || gScSwitches != gScLogged))
++		return false;
++	for (auto p : gTxnPending)
++		if (p)
++			return false;
++	for (auto &q : gIrq)
++		if (q.used && q.on && q.fb == gFbPtr[0] && (q.type == 'vbl ' || q.type == 'fstr'))
++			return false;
++	return true;
++}
+ void tickThread(void *, wait_result_t) {
+ 	gVblLock = IOLockAlloc();
+ 	LOG("gopfb: vbl tick %s", gVblLock ? "locked to OTG0's vblank start (0058)" : "on the old IOSleep timer (no lock)");
++	bool idleOk = !checkKernelArgument("-rmbnotickidle"), idle = false;
++	uint32_t still = 0, idleIn = 0, idleMs = 0;
++	SInt32 seen = 0;
+ 	for (;;) {
+-		vblWait();
++		if (idle) {
++			IOSleep(100);
++			gVblWinStart = 0, gVblNext = 0, gVblLast = 0;  // the scan check must not count these 100 ms ticks as late frames
++			idleMs += 100;
++		} else
++			vblWait();
+ 		gTicks++;
+ 		if (gConLog) {  // 0196
+ 			gConLog = false;
+@@ -5590,8 +5616,16 @@ void tickThread(void *, wait_result_t) {
+ 			LOG("gopfb: tick %u, amtr transactions seen %u; flips written %d rejected %d (%d by polling), last surface %llx -> mc %llx", gTicks,
+ 			    gTxnSeen, gFlipOk, gFlipBad, gFlipPolled, gFlipLast, gFlipLastMc);
+ 		if (!quiet() && (gTicks == 600 || gTicks % 36000 == 0))
+-			LOG("gopfb: vbl %u.%03u Hz: %u on the scan (%u over 1/8 frame late), %u missed and fired late, %u on the timer; %u sleeps",
+-			    gMode.milliHz / 1000, gMode.milliHz % 1000, gVblLocked, gVblLate, gVblMissed, gVblTimed, gVblWakes);
++			LOG("gopfb: vbl %u.%03u Hz: %u on the scan (%u over 1/8 frame late), %u missed and fired late, %u on the timer; %u sleeps; "
++			    "still panel %u times, %u s on the 10 Hz tick",
++			    gMode.milliHz / 1000, gMode.milliHz % 1000, gVblLocked, gVblLate, gVblMissed, gVblTimed, gVblWakes, idleIn, idleMs / 1000);
++		SInt32 s = gTxnSeen;
++		still = idleOk && s == seen && tickCalm() ? still + 1 : 0;
++		seen = s;
++		bool was = idle;
++		idle = still >= (idle ? 1 : 60);  // a second of still frames before it slows down; any change ends it at once
++		if (idle && !was && !idleIn++)
++			LOG("gopfb: still panel: tick at 10 Hz until the next change (logged once)");
+ 	}
+ }
+ 
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index a1a9253..aabbecb 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1133,7 +1133,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0242, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0243, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 783ac35..0258885 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -9,6 +9,8 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSString.h>
+ 
+ namespace {
+ 
+@@ -33,7 +35,18 @@ enum : uint32_t {
+ 	// rmbgfxcapbatt=MHz (patch 0083): SetSoftMaxGfxClk caps the GFXCLK DPM maximum, argument in MHz
+ 	// (smu_v13_0_1_ppsmc.h; Linux sends it from yellow_carp_ppt.c:947-990 with the same ID).
+ 	PPSMC_MSG_SetSoftMaxGfxClk = 0x1B,
++	// -rmbsmumetrics (patch 0204): the driver table, smu_v13_0_1_ppsmc.h; Linux smu_v13_0_set_driver_table_location
++	// and smu_cmn_update_table (TABLE_SMU_METRICS = 7, smu13_driver_if_yellow_carp.h). Read-only for the PMFW.
++	PPSMC_MSG_SetDriverDramAddrHigh = 0x0D,
++	PPSMC_MSG_SetDriverDramAddrLow = 0x0E,
++	PPSMC_MSG_TransferTableSmu2Dram = 0x0F,
+ };
++constexpr uint32_t TableSmuMetrics = 7;
++// 0204: a page of the 16 MB console reservation ('fbrs') nobody uses: the console takes 0..0x7e9000, the HDMI test
++// (rmb-hdmi=L) 0xC00000..0xC60000, the hardware cursor 0xF00000..0xF40000.
++constexpr uint64_t MetricsVram = 0xE00000;
++constexpr uint32_t MetricsBytes = 0x1000;
++bool gMetrics;
+ bool gVcnPower, gVcnPowered;  // patch 0055 (-rmbvcnfw): send PowerUpVcn/Jpeg; PowerUpVcn accepted
+ uint32_t gGfxCap;             // rmbgfxcapbatt=MHz: GFXCLK DPM maximum on battery, 0 = off
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
+@@ -61,7 +74,9 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	bool allowed = msg == PPSMC_MSG_GetSmuVersion || (armed && msg == PPSMC_MSG_DisallowGfxOff) ||
+ 	               (armed && (msg == PPSMC_MSG_GetGfxclkFrequency || msg == PPSMC_MSG_GetFclkFrequency)) ||
+ 	               (armed && gVcnPower && (msg == PPSMC_MSG_PowerUpVcn || msg == PPSMC_MSG_PowerUpJpeg)) ||
+-	               (armed && gGfxCap && msg == PPSMC_MSG_SetSoftMaxGfxClk);
++	               (armed && gGfxCap && msg == PPSMC_MSG_SetSoftMaxGfxClk) ||
++	               (armed && gMetrics && (msg == PPSMC_MSG_SetDriverDramAddrHigh || msg == PPSMC_MSG_SetDriverDramAddrLow ||
++	                                      msg == PPSMC_MSG_TransferTableSmu2Dram));
+ 	if ((stage == 2 || stage == 3) && !allowed) {
+ 		LOG("smu: stage %u, msg %#x not sent", stage, msg);
+ 		return 0;
+@@ -92,6 +107,7 @@ uint32_t gPmfwResp, gPmfwVersion;  // what GetSmuVersion returned at this boot (
+ 
+ bool gfxOnBattery();
+ void gfxCapWatch(void *, wait_result_t);  // rmbgfxcapbatt=MHz (patch 0083), started by smuHwInit
++void metricsWatch(void *, wait_result_t);  // -rmbsmumetrics (patch 0204), started by smuHwInit
+ 
+ const char *const opNames[] {
+ 	"event_notify", "full_asic_reset", "per_engine_reset", "pp_table_control", "overdrive_control",
+@@ -172,6 +188,11 @@ void hwInitSteps(const char *tag) {
+ 			thread_deallocate(t);
+ 		LOG("gfxcap: battery cap thread started (rmbgfxcapbatt=%u MHz, first send up to 90 s + 30 s)", gGfxCap);
+ 	}
++	if (gMetrics) {
++		thread_t t;
++		if (kernel_thread_start(metricsWatch, nullptr, &t) == KERN_SUCCESS)
++			thread_deallocate(t);
++	}
+ 	applyGcGolden();
+ 	startGoldenGuard();
+ }
+@@ -249,6 +270,88 @@ void gfxCapWatch(void *, wait_result_t) {
+ 	}
+ }
+ 
++// -rmbsmumetrics (patch 0204): the PMFW's SmuMetrics_t every 2 s into the page at VRAM + MetricsVram (MC = FB base + it),
++// read through the carve-out (flushed first: the PMFW's writes are not snooped) and published on the accelerator (0205: the
++// PCI nub pointer is only set at stage 0), `ioreg -rc IOAccelerator`:
++// RMBSmuMetrics, the fields of smu13_driver_if_yellow_carp.h decoded with averages over about 30 s, and RMBSmuMetricsRaw,
++// the first 128 bytes, to check the layout against this PMFW. Never on the GPU's or the display's own paths.
++void metricsWatch(void *, wait_result_t) {
++	uint32_t gen = gSmuGen;
++	IOSleep(60 * 1000);
++	volatile uint8_t *p = nullptr;
++	IOMemoryMap *map = carveMapRw(MetricsVram, MetricsBytes, &p);
++	uint64_t fbBase = static_cast<uint64_t>(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24, mc = fbBase + MetricsVram;
++	if (!map || !fbBase || smuStopped(gen)) {
++		LOG("smumetrics: not started (map %d, FB base %llx)", !!map, fbBase);
++		if (map)
++			map->release();
++		return;
++	}
++	for (uint32_t i = 0; i < MetricsBytes; i += 4)
++		*reinterpret_cast<volatile uint32_t *>(p + i) = 0;
++	carveFlush(p, MetricsBytes);
++	IOService *acc = nullptr;
++	if (auto m = IOService::serviceMatching("IOAccelerator")) {
++		acc = IOService::waitForMatchingService(m, 30ULL * 1000 * 1000 * 1000);
++		m->release();
++	}
++	uint32_t hi = static_cast<uint32_t>(mc >> 32), lo = static_cast<uint32_t>(mc);
++	uint32_t rh = sendMsg(PPSMC_MSG_SetDriverDramAddrHigh, hi), rl = sendMsg(PPSMC_MSG_SetDriverDramAddrLow, lo);
++	LOG("smumetrics: driver table at MC %llx (VRAM +%llx): SetDriverDramAddrHigh resp %u, Low resp %u; accelerator %s", mc, MetricsVram, rh,
++	    rl, acc ? "found" : "NOT found (log only)");
++	if (rh != 1 || rl != 1) {
++		if (acc)
++			acc->release();
++		map->release();
++		return;
++	}
++	// Exponential averages, 1/16 per 2 s sample (~30 s): socket, VDD (cores), SOC, cores 0-3; in mW * 16.
++	uint32_t avg[7] {};
++	bool first = true;
++	uint32_t fails = 0;
++	for (uint32_t n = 0; !smuStopped(gen); n++) {
++		uint32_t t = TableSmuMetrics, r = sendMsg(PPSMC_MSG_TransferTableSmu2Dram, t);
++		if (r != 1) {
++			if (fails++ < 5)
++				LOG("smumetrics: TransferTableSmu2Dram resp %u", r);
++			IOSleep(2000);
++			continue;
++		}
++		carveFlush(p, 256);
++		uint16_t w[64];
++		for (int i = 0; i < 64; i++)
++			w[i] = *reinterpret_cast<volatile uint16_t *>(p + 2 * i);
++		const uint32_t cur[7] = {w[43], w[12], w[13], w[22], w[23], w[24], w[25]};
++		for (int i = 0; i < 7; i++)
++			avg[i] = first ? cur[i] * 16 : avg[i] - avg[i] / 16 + cur[i];
++		first = false;
++		char s[640];
++		snprintf(s, sizeof(s),
++		    "socket %u mW (avg %u); VDD %u mW %u mV %u mA (avg %u); SOC %u mW %u mV %u mA (avg %u); cores mW %u %u %u %u (avg %u %u %u %u); "
++		    "core MHz %u %u %u %u; core C %u.%02u %u.%02u %u.%02u %u.%02u; GFX %u MHz %u.%02u%% busy %u.%02u C; SOC %u MHz %u.%02u C; "
++		    "MEM %u MHz; L3 %u MHz; VCN %u/%u MHz %u.%02u%%; throttle %x; STAPM %u/%u W; APU %u mW; sample %u",
++		    w[43], avg[0] / 16, w[12], w[8], w[10], avg[1] / 16, w[13], w[9], w[11], avg[2] / 16, w[22], w[23], w[24], w[25], avg[3] / 16,
++		    avg[4] / 16, avg[5] / 16, avg[6] / 16, w[14], w[15], w[16], w[17], w[30] / 100, w[30] % 100, w[31] / 100, w[31] % 100,
++		    w[32] / 100, w[32] % 100, w[33] / 100, w[33] % 100, w[0], w[6] / 100, w[6] % 100, w[40] / 100, w[40] % 100, w[1],
++		    w[41] / 100, w[41] % 100, w[4], w[38], w[2], w[3], w[7] / 100, w[7] % 100, w[42], w[45], w[44],
++		    static_cast<uint32_t>(w[46]) | static_cast<uint32_t>(w[47]) << 16, n);
++		if (auto str = acc ? OSString::withCString(s) : nullptr) {
++			acc->setProperty("RMBSmuMetrics", str);
++			str->release();
++		}
++		if (auto raw = acc ? OSData::withBytes(w, 128) : nullptr) {
++			acc->setProperty("RMBSmuMetricsRaw", raw);
++			raw->release();
++		}
++		if (n == 0 || n % 300 == 0)  // the first and then every 10 min
++			LOG("smumetrics: %s", s);
++		IOSleep(2000);
++	}
++	if (acc)
++		acc->release();
++	map->release();
++}
++
+ }  // namespace
+ 
+ // Patch 0036, called by powerHandler at shutdown, restart and sleep entry. Patch 0053: GFX must be
+@@ -307,6 +410,7 @@ void smuClockInit() {
+ 		gGfxCap = cap;
+ 		LOG("gfxcap: GFXCLK capped to %u MHz on battery (rmbgfxcapbatt)", gGfxCap);
+ 	}
++	gMetrics = checkKernelArgument("-rmbsmumetrics");  // patch 0204
+ 	if (!gSmuLock) {
+ 		gSmuLock = IOLockAlloc();
+ 		if (!gSmuLock)
+-- 
+2.50.1 (Apple Git-155)
+
