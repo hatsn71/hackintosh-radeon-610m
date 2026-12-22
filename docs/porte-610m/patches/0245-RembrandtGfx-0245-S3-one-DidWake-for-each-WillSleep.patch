@@ -1,0 +1,87 @@
+From cf9531b6e833bdd6064fdab7537c474535813222 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:12:27 +0700
+Subject: [PATCH] RembrandtGfx: 0245, S3: one DidWake for each WillSleep
+
+A sleep with dark wakes in it left WindowServer waiting for ever after
+the full wake. When a dark wake sleeps again, IOGraphics sends every
+WillSleep once more. The accelerator counts them (display_mode_will_change
+adds one, display_mode_did_change takes one off) and takes work again only
+at 0, but since 0239 a repeated WillSleep was answered by a single
+DidWake. Before 0239 the list held 12, enough for one dark wake.
+
+Now each WillSleep is counted and gets its DidWake, however many dark
+wakes there were.
+
+Not tested yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/firmware.cpp   | 23 ++++++++++++++++-------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index c3ee17d..f6f0e17 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -721,27 +721,36 @@ uint64_t wrapHwPowerUp(uint64_t hw, uint64_t b, uint64_t c, uint64_t d, uint64_t
+ // display_change_handler then never calls system_did_wake: the accelerator stays "asleep" and WindowServer's submits wait
+ // in acceleratorWaitEnabled until the watchdog panics (0208, 0209). So record each WillSleep (framebuffer, info) during a
+ // system sleep and, once the GPU is up again after the full wake, deliver DidWake with the same info, newest first.
++// 0245: a dark wake that sleeps again sends them all once more, and the accelerator counts: each WillSleep without info adds one in
++// IOAccelDisplayMachine::display_mode_will_change, each such DidWake takes one off, and only at 0 is it enabled again. 0239 answered
++// a repeated WillSleep once, and WindowServer waited for ever. So count them, however many dark wakes there were.
+ mach_vm_address_t orgDeliver;
+-struct { uint64_t fb, info; } gWs[12];
++struct { uint64_t fb, info; uint32_t n; } gWs[12];
+ uint64_t wrapDeliver(uint64_t fb, uint64_t event, uint64_t info, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto ev = static_cast<int32_t>(event);
+ 	if ((ev == 3 || ev == 4) && gS3On) {
+ 		if (ev == 3 && gS3WakePending && !gS3WsN)
+ 			displayS3Save();  // 0227: pipe 0 while the panel is still lit
+-		bool have = false;  // 0239: a dark wake that sleeps again sends them all a second time
+-		for (uint32_t i = 0; i < gS3WsN; i++)
+-			have |= gWs[i].fb == fb && gWs[i].info == info;
+-		if (ev == 3 && gS3WakePending && !have && gS3WsN < arrsize(gWs))
+-			gWs[gS3WsN].fb = fb, gWs[gS3WsN].info = info, gS3WsN++;
++		uint32_t i = 0;
++		while (i < gS3WsN && (gWs[i].fb != fb || gWs[i].info != info))
++			i++;
++		if (ev == 3 && gS3WakePending && i < arrsize(gWs)) {
++			if (i == gS3WsN)
++				gWs[i] = {fb, info, 0}, gS3WsN++;
++			gWs[i].n++;
++		}
+ 	}
+ 	return reinterpret_cast<Fn6>(orgDeliver)(fb, event, info, d, e, f);
+ }
+ uint32_t gReplayedN;
+ void didWakeReplay() {
+ 	uint32_t n = gReplayedN = gS3WsN;
++	uint32_t sent = 0;
+ 	gS3WsN = 0;
+ 	for (uint32_t i = n; i-- > 0;)
+-		reinterpret_cast<Fn6>(orgDeliver)(gWs[i].fb, 4, gWs[i].info, 0, 0, 0);
++		for (uint32_t k = gWs[i].n; k-- > 0; sent++)
++			reinterpret_cast<Fn6>(orgDeliver)(gWs[i].fb, 4, gWs[i].info, 0, 0, 0);
++	LOG("s3: %u DidWake sent, one for each WillSleep", sent);
+ }
+ // 0233: the replay reaches the accelerator only. IOFramebuffer::pagingState, cleared at the system sleep, is set again by handleEvent
+ // (DidWake) on the controller's power thread, which these framebuffers without power states never run: every user client call waited
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index b8f0ab1..465c942 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1133,7 +1133,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0244, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0245, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+
