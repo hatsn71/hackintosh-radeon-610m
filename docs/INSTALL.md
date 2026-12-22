@@ -179,15 +179,15 @@ The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks the
 
 ## CPU power module (optional)
 
-`MendocinoPowerManagement.kext` (source in [`third_party/mendocino/`](../third_party/mendocino/), build it with `make` there) lets the processor rest in C1 (MWAIT), or C2 with `--mode c2`, when idle. It replaces AMDRyzenCPUPowerManagement and SMCAMDProcessor: both register the kernel's CPU power interface, and a second registration panics the kernel, so the script disables them. CPU temperature sensors, AMD Power Gadget and its boost control go away with them.
+`MendocinoPowerManagement.kext` (source in [`third_party/mendocino/`](../third_party/mendocino/), build it with `make` there) lets the processor rest in C1 (MWAIT), or C2 with `--mode c2`, when idle. It replaces AMDRyzenCPUPowerManagement and SMCAMDProcessor: both register the kernel's CPU power interface, and a second registration panics the kernel, so the script disables them. CPU temperature sensors, AMD Power Gadget and its boost control go away with them. The kext also syncs the cores' time stamp counters at boot and after a wake, so the script disables AmdTscSync and CpuTscSync too; `disable` turns AmdTscSync back on.
 
 ```bash
 bash installer/power-mendocino.sh enable --kext third_party/mendocino/MendocinoPowerManagement/MendocinoPowerManagement.kext
-bash installer/power-mendocino.sh disable    # back to AMDRyzenCPUPowerManagement + SMCAMDProcessor
+bash installer/power-mendocino.sh disable    # back to AMDRyzenCPUPowerManagement + SMCAMDProcessor + AmdTscSync
 bash installer/power-mendocino.sh restore    # config.plist from before the last change
 ```
 
-It only runs on the Ryzen 5 7520U (family 23, model 160). Its kernel interface (`PM_DISPATCH_VERSION 102`) is the same on Sequoia and Tahoe, but it was validated on Sequoia; Tahoe is being tested.
+It only runs on the Ryzen 5 7520U (family 23, model 160). Its kernel interface (`PM_DISPATCH_VERSION 102`) is the same on Sequoia and Tahoe, and `0.4.5` was tested on Tahoe. Check it with `ioreg -rc MendocinoPowerManagement -d1`: `MendocinoTscSyncBoot` says `synced` and how many cycles are left (a few hundred), or `left alone` when there was nothing to do.
 
 ## Uninstall
 
