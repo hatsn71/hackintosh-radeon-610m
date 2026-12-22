@@ -43,7 +43,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 | Hardware cursor, on both displays | ✅ `hwcursor`, `dal` |
 | HDMI as a second display, plug in and unplug at any time | ✅ `hdmiout`; `1920×1080 @ 60 Hz` tested |
 | CPU idle C2 and CPPC/EPP | ✅ [`power-mendocino.sh`](installer/power-mendocino.sh) |
-| Built-in speakers, jack and microphone (ALC257, SimpleHDA) | ⚠️ sound drops out, noisy microphone; [`audio-alc257.sh`](installer/audio-alc257.sh) is the fix, not tested yet, see [AUDIO.md](docs/porte-610m/AUDIO.md) |
+| Built-in speakers, jack and microphone (ALC257, SimpleHDA) | ⚠️ sound drops out, noisy microphone; [`audio-alc257.sh`](installer/audio-alc257.sh) is the fix, only partly tested, see [AUDIO.md](docs/porte-610m/AUDIO.md) |
 | HDMI monitors of another width than the panel, or over 165 MHz pixel clock; HDMI audio | ❌ |
 | VP9 and AV1 hardware decode | ❌ decoded in software |
 | GPU power-off at idle (`GFXOFF`) | ❌ froze the boot |

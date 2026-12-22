@@ -1,7 +1,8 @@
 # Built-in audio (Realtek ALC257): layout, speaker dropout, microphone noise
 
 Status 2026-12-22: cause of the three problems below found; the fix is prepared in
-[`installer/audio-alc257.sh`](../../installer/audio-alc257.sh) and **not yet tested on the hardware**.
+[`installer/audio-alc257.sh`](../../installer/audio-alc257.sh) and installed. Of the three only the "Headphones" entry is
+confirmed so far, see [First boot with the fix](#first-boot-with-the-fix-2026-12-22-1732).
 
 ## Hardware and drivers
 
@@ -50,9 +51,21 @@ The microphone is quieter without the boost: raise the input volume in System Se
 `bash audio-alc257.sh undo` takes AppleALC out again and puts the earlier audio boot-args back; the rest of
 `config.plist` stays as it is then.
 
+## First boot with the fix (2026-12-22, 17:32)
+
+- AppleALC 1.9.8 and SimpleHDA 1.0.3 load together, no boot problem.
+- **"Headphones" is gone**: one Built-in Output, source Internal Speakers, and it is the default output.
+- Read while nothing played: coefficient `0x10` is `0x0020` (bit 9 clear), microphone boost 0. The value from before the
+  fix was never read, so this shows the setting, not that it was the cause.
+- The speaker engine ran from 17:35:53 to 17:53:04 without an error. That alone proves nothing, the old dropouts had no
+  error either. Not confirmed yet: sound to the ear for that long, sound after a sleep, microphone noise, the jack.
+- Coefficient `0x36` is `0x7151`. Linux also clears its bit 13 on the ALC257, which this fix does not do. If the
+  speakers still go silent, `0x36` = `0x5151` (verbs `02050036 02045151`) is the next thing to try.
+
 ## If the speakers still go silent
 
-Run `bash audio-alc257.sh codec` once while there is sound and once in the silence, and compare the two files:
+Run `bash audio-alc257.sh codec` once while there is sound and once in the silence, and compare the two files.
+Something has to be playing both times: an idle codec sleeps (power 3, speaker muted, stream 0), which is normal.
 
 | In the silence | Meaning |
 |---|---|
