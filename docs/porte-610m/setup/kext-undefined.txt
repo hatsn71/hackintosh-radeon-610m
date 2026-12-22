@@ -144,6 +144,7 @@ __ZN8OSObject19_RESERVEDOSObject15Ev
 __ZN8OSObject4initEv
 __ZN8OSObjectdlEPvm
 __ZN8OSObjectnwEm
+__ZN8OSString11withCStringEPKc
 __ZN8OSString9metaClassE
 __ZN8OSSymbol9metaClassE
 __ZN9IOService10adjustBusyEi
