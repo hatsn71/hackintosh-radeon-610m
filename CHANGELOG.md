@@ -4,6 +4,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kext `0227`: ACPI S3, the panel lit again after the wake (2026-12-22)
+
+One patch for the 15 steps `0227` to `0241`, onto `0206`; the source tree is the one of `0241`, and a kext built from it logs that number. Research on the panel: [`S3-DISPLAY.md`](docs/porte-610m/S3-DISPLAY.md).
+
+**Tested** on the V14 G4 AMN (as `0238` to `0241`): sleeps of 3, 53 and 77 minutes in one boot, about 2 s to the desktop, about 1 % battery per hour asleep, 17 s from `sleepnow` to S3, H.264 on the hardware after a wake. Not tested: HDMI after a wake, a sleep cancelled in its first seconds.
+
+- **At the sleep** pipe 0 is saved and WindowServer is told at once that the displays sleep.
+- **At the wake** the eDP is rebuilt as Linux does for a cold DCN, then `DidWake` is delivered and WindowServer released.
+- **What went wrong on the way**, for the next port:
+  - The PSP's load of the DMCUB image after S3 stops the GFX firmware. The image now runs from plain VRAM.
+  - The panel stayed silent until its pads were back in AUX mode (`0x5d90`), and showed noise until the sink's scrambler mode (DPCD `0x10A`) was set again.
+  - The PHY has to be on before the DIG registers are written.
+  - Reading an `INVALIDATE_ENGn_SEM` register takes the semaphore.
+- **Build**: `_registerSleepWakeInterest` added to `setup/kext-undefined.txt`, without it `build-mac.sh` refuses the kext.
+
 ### Kext `0206`: ACPI S3, the GPU powered down and up again, `-rmbs3` (2026-12-22)
 
 One patch for the 21 steps `0206` to `0226`; the source tree is the one of `0226`, and a kext built from it logs that number. The PSP teardown, the wake POST and the GART part are ported from [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal) (GPL-2.0, commit `d5937e5`).
