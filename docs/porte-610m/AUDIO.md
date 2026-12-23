@@ -3,7 +3,8 @@
 Status 2026-12-22: cause of the three problems below found; the fix is prepared in
 [`installer/audio-alc257.sh`](../../installer/audio-alc257.sh) and installed. Of the three only the "Headphones" entry is
 confirmed so far. The first version did not cure the dropout. The second (`AFGLowPowerState` 0) **lost the internal
-microphone** (2026-12-23), see [below](#second-version-afglowpowerstate-0-wrong). The third uses 1; it is **not installed yet**.
+microphone** (2026-12-23), see [below](#second-version-afglowpowerstate-0-wrong). The third uses 1
+and brought it back (booted 2026-12-23 10:43); the dropout after a wake is **not tested yet**.
 
 ## Hardware and drivers
 
@@ -111,8 +112,12 @@ Installed 2026-12-22, booted 19:34:29. Reported on 2026-12-23: the internal micr
 ## Third version: `AFGLowPowerState` 1
 
 D0 to D1 is a real change, so that error cannot occur. Tried by hand with a silent file: the codec and the DAC go to D1 and
-come back, stream, pin and amplifier unchanged. To be checked after installing it: "Internal Microphone" is listed again,
-and the dropout case (a wake, music on the speakers, the microphone used and closed, 40 s).
+come back, stream, pin and amplifier unchanged.
+
+Booted 2026-12-23 10:43:15: **"Built-in Microphone" (`imic`, path 0) is there again** next to the jack's line input, and at
+10:44:55 `coreaudiod` measured -42 dB (peak -5 dB) on a built-in input, against -120 dB before. That fits the cause given
+above. Idle, the codec is in D1 and the pins in D3, as intended. Still to be tested: the dropout case (a wake, music on the
+speakers, the microphone used and closed, 40 s), and how the microphone sounds without the boost.
 
 ## If the speakers still go silent
 
