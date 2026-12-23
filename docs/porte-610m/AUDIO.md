@@ -2,8 +2,8 @@
 
 Status 2026-12-22: cause of the three problems below found; the fix is prepared in
 [`installer/audio-alc257.sh`](../../installer/audio-alc257.sh) and installed. Of the three only the "Headphones" entry is
-confirmed so far. The first version did not cure the dropout; the second (`AFGLowPowerState` 0) is
-installed and plays, but the case that failed (a wake, then the microphone used while music plays) is **not tested yet**.
+confirmed so far. The first version did not cure the dropout. The second (`AFGLowPowerState` 0) **lost the internal
+microphone** (2026-12-23), see [below](#second-version-afglowpowerstate-0-wrong). The third uses 1; it is **not installed yet**.
 
 ## Hardware and drivers
 
@@ -65,9 +65,10 @@ To bring the sound back without a restart: `~/Radeon610M-kexts/AppleALC-1.9.8/al
 - **Layout 11** instead of 100. Speakers and jack share one output, so Headphones appears only while something is plugged
   in, and the jack keeps working. No microphone boost. Everything else in the two layouts is the same.
 - **AppleALC 1.9.8** (official release, checksum checked) next to SimpleHDA, which then leaves the codec to it.
-- **`AFGLowPowerState` 0** instead of 3, in layout 11's entry in that AppleALC's `Info.plist`: with no users left the codec
-  stays in D0, so a wrong count cannot silence it. Every power-down of the codec in AppleHDA takes this value. Cost: the
-  codec no longer sleeps when nothing plays; the effect on the battery has not been measured.
+- **`AFGLowPowerState` 1** (D1) instead of 3, in layout 11's entry in that AppleALC's `Info.plist`. Every power-down of the
+  codec in AppleHDA takes this value; AppleHDA itself uses 1 for the ALC262 and ALC885. Whether the speakers still play
+  in D1, which is what would cure the dropout, is **not known**: the DAC follows the codec to D1. The effect on the
+  battery has not been measured.
 - **Coefficient `0x10` = `0x0020`** (verbs `02050010 02040020`), added to layout 11's boot and wake verbs in the
   same `Info.plist`: automatic EAPD off, as Linux does. Not the cause of the dropout, kept as a precaution. The wake verbs matter: the codec loses its registers in S3.
 - `alcverbs=1`, so that `audio-alc257.sh codec` can read the codec.
@@ -92,10 +93,26 @@ The microphone is quieter without the boost: raise the input volume in System Se
   volume before the codec. It says nothing about a dropout.
 - Coefficient `0x36` is `0x7151`. Linux also clears its bit 13 on the ALC257; nothing here points at it, so it is left alone.
 
-## Second version (2026-12-22, booted 19:34:29)
+## Second version: `AFGLowPowerState` 0, wrong
 
-`AFGLowPowerState` 0 is in the registry, music plays and the codec is in D0 (19:36). No sleep and no use of the microphone
-in this boot yet, so this does not show that the dropout is cured.
+Installed 2026-12-22, booted 19:34:29. Reported on 2026-12-23: the internal microphone cannot be used.
+
+- **The internal microphone's input does not exist.** The first version made two inputs in each boot, `imic` (path 0) and
+  `line` (the jack, path 1). The second makes only `line`, "Built-in Line Input", in every boot looked at. The jack is
+  empty, so that input is silent: `coreaudiod` measured -120 dB. Between the two versions only this value changed.
+- **The speaker pin can stay in D3.** Read at 10:31 with an engine running: pin `0x14` `0x33` (D3), DAC `0x02` `0x00` (D0).
+  To bring the sound back without a restart: `~/Radeon610M-kexts/AppleALC-1.9.8/alc-verb 0x14 0x705 0`
+- **Cause, from AppleHDA's code**: `AppleHDANode::setPowerState` returns an error (`0xE00002EB`) when a node is already in the
+  state asked for. With 0, the power-down at the last user is D0 to D0, always that error, and
+  `AppleHDAPath::setPowerState` stops there: the pin is off, the rest is on, and the path still counts as on, so the next
+  start does not power the pin up. An input engine whose `init` fails is dropped without a message
+  (`createAudioInputEngine`). **Inferred**, not traced: that this error is what fails `init`; it is not in the log.
+
+## Third version: `AFGLowPowerState` 1
+
+D0 to D1 is a real change, so that error cannot occur. Tried by hand with a silent file: the codec and the DAC go to D1 and
+come back, stream, pin and amplifier unchanged. To be checked after installing it: "Internal Microphone" is listed again,
+and the dropout case (a wake, music on the speakers, the microphone used and closed, 40 s).
 
 ## If the speakers still go silent
 
@@ -105,7 +122,9 @@ Something has to be playing both times: an idle codec sleeps (power 3, speaker m
 | In the silence | Meaning |
 |---|---|
 | `amp` without `0x02` | the amplifier was switched off by a verb |
-| codec power `0x233`, DAC and speaker `0x30` | the dropout above: `AFGLowPowerState` 0 is not in effect |
+| codec power `0x233`, DAC and speaker `0x30` | the dropout above, `AFGLowPowerState` 3 in effect |
+| codec power `0x11`, DAC `0x10` | the same dropout with `AFGLowPowerState` 1: D1 does not play either |
+| only speaker `0x33` | the pin was not powered up, see the second version |
 | `coef 0x10` with bit 9 (`0x0200`) set | the verb was not applied, or the codec lost it |
 | `stream` 0 | the converter lost its stream |
 | nothing differs | the cause is after the codec |
