@@ -3,8 +3,8 @@
 # SimpleHDA already in the EFI. Why these settings: docs/porte-610m/AUDIO.md.
 #
 #   bash audio-alc257.sh status     what config.plist and this boot use (default)
-#   bash audio-alc257.sh install    add AppleALC 1.9.8 next to SimpleHDA, layout 11, a codec that is never put to
-#                                   sleep during playback, and the speaker amplifier's automatic power-down off
+#   bash audio-alc257.sh install    add AppleALC 1.9.8 next to SimpleHDA, layout 11, a codec that goes to D1 instead
+#                                   of D3 when idle, and the speaker amplifier's automatic power-down off
 #   bash audio-alc257.sh codec      after a restart: read the codec's state (reads only). Run it once while the
 #                                   sound works and once when it is gone; each run is saved in ~/audio-codec-*.txt
 #   bash audio-alc257.sh undo       remove AppleALC again and put the audio boot-args from before 'install' back
@@ -27,9 +27,10 @@ AUDIO_ARGS="shdaid=11 alcid=11 alcverbs=1"
 # 0x10 = 0x0020, bit 9 (automatic EAPD) clear, as Linux does in alc_fill_eapd_coef(). At boot and on a wake.
 ENTRY=151
 COEF=0205001002040020
-# Power state AppleHDA puts the codec in when it counts no users: D0 instead of D3. After a wake it miscounts and
+# Power state AppleHDA puts the codec in when it counts no users: D1 instead of D3. After a wake it miscounts and
 # would switch the codec off under a running stream, 30 s after another engine (the microphone) stopped.
-AFGLOW=00000000
+# Not 0: AppleHDA refuses D0 -> D0 as an error, which loses the internal microphone and leaves the speaker pin in D3.
+AFGLOW=01000000
 
 MODE=status; EFIDISK=; CONFIG=; ZIP=; YES=
 while [ $# -gt 0 ]; do
