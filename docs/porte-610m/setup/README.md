@@ -14,6 +14,9 @@ Scripts that need `sudo` on macOS take the password from the `FZPW` environment 
 | `rmbvcn-guard.sh` | macOS, installed by `test-vcn.sh arm` as the LaunchDaemon `com.rluf.rmbvcn-guard` | One-boot guard of the VCN test: writes the previous `config.plist` back to the EFI as its first act, watches the boot for 3 minutes (WindowServer, console user, no new `.panic` / `.gpuRestart`) and restarts the machine when it is not confirmed. Does nothing when no test is armed. State and log in `/var/db/rmbvcn-guard`. | run by launchd |
 | `test-vblsync.sh` | macOS, with the driver already installed | Display tick test of patch `0054`: builds the kext with `build-mac.sh` (or takes `--kext`), reads the EFI mount point from `diskutil`, copies the whole `EFI` folder to `~/EFI-before-vblsync-<time>` and to the `CATREC` volume and compares both, then swaps `RembrandtGfx.kext` and adds `-rmbvblsync` to the boot-args, the only key of `config.plist` that changes. Shows the plan and asks `YES` before writing; `--dry-run` only shows; `--check` reads the tick rate of the current boot from `/private/var/log/rmb-msgbuf.log`; `--undo` puts the copy back. | `bash test-vblsync.sh` |
 | `build-marcos.sh` ("build milestones") | Linux (Deepin 25 of the development machine), with the prepared `/mnt/dados/fzwork` tree | Builds and links the kexts of milestones M1, M2 and M3 from patches `0001` to `0003` and generates the video BIOS from a `VFCT.bin`. | `bash build-marcos.sh` |
+| `kext-undefined.txt` | read by `build-mac.sh` | The kernel and Lilu symbols the kext may leave undefined; the build stops at any other. | — |
+
+`test-vcn.sh`, `rmbvcn-guard.sh` and `test-vblsync.sh` test the boot-args of `0053` to `0060`. With patch `0064` hardware video and the vblank tick no longer need them.
 
 ## Lab scripts (development machine)
 
