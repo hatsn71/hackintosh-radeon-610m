@@ -1,6 +1,6 @@
 #!/bin/bash
 # 1600x900 (and the other scaled modes) for the V14 G4 AMN's panel (CMN N140HCA-EAC, dae/14d4): installs the display
-# override that makes macOS ask the driver for them. Needs features.sh on dalscale (kext 0149). macOS' own list is still
+# override that makes macOS ask the driver for them. Needs features.sh on dal (kext 0248). macOS' own list is still
 # asked for after these sizes. Another panel needs a file of its own: vendor and product ID in hex as the folder and file
 # name (ioreg -lw0 | grep -E 'DisplayVendorID|DisplayProductID' gives them in decimal).
 # Run:   sudo bash install-override.sh          Undo:  sudo bash install-override.sh --undo       then restart

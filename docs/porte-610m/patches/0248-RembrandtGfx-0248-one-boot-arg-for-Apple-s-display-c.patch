@@ -1,0 +1,916 @@
+From a9106d16ff598111615573f05ace9f509002eb70 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 21:36:37 +0700
+Subject: [PATCH] RembrandtGfx: 0248, one boot-arg for Apple's display core,
+ -rmbdal
+
+Each part of the DAL work had a switch of its own while it was measured, 22
+in all: -rmbdaldry to -rmbdalbl, -rmbgopoff, -rmbscfast and -rmbnogop. They
+were only ever used together ("features.sh on dal"), so -rmbdal now turns
+all of them on. -rmbdalfb alone still counts as -rmbdal, so that a new kext
+on old boot-args keeps the DAL; the other old names do nothing.
+
+What each part checks before it starts, and the NVRAM guards (rmb-pres-try,
+rmb-cur-try, rmb-hd1-try, rmb-agdc-try), stay as they were. The checks
+for one part on and another off are gone, such as scaled modes refused
+while HDMI is connected.
+
+Also: "failed to route getLinkConfig" was logged whenever the DAL's AGDC
+part was off, also when the route had worked.
+
+Not tested on the hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 255 ++++++++++++++------------------
+ src/RembrandtGfx/kern_start.cpp |   6 +-
+ src/RembrandtGfx/mmio.cpp       |   2 +-
+ src/RembrandtGfx/rmb.hpp        |   1 +
+ 4 files changed, 120 insertions(+), 144 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 64cf33a..2319e4a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -413,7 +413,7 @@ extern uint32_t gDalWptr;
+ uint32_t remap(uint32_t reg, bool write);
+ inline uint32_t remapFwd(uint32_t r) { return remap(r, true); }
+ 
+-// Patch 0095 (-rmbdaldry): DAL dry run. Apple's Navi 23 DAL (DCN 3.0.2) has never run
++// Patch 0095: DAL dry run. Apple's Navi 23 DAL (DCN 3.0.2) has never run
+ // on the 610M: since 0023 stage 3 drops every DAL write, raw AmdRegisterAccess write and VBIOS command
+ // table, and gopfb serves the GOP's mode instead. The dry run calls AmdDalHelper::powerUp (the DAL
+ // part of AmdRadeonController::powerUp, [ctrl+0x7938] vt 0x118, without PowerPlay or BiosParser)
+@@ -452,7 +452,7 @@ uintptr_t gSp0;
+ uint32_t gSpMax;
+ bool gSpWatch;  // 0145: write() follows the stack depth (gSp0, gSpMax)
+ uint32_t ms();
+-// 0136: the -rmbdalfb run happens inside enableController, before the disk log writer can run: dsync only waits outside it.
++// 0136: the -rmbdal run happens inside enableController, before the disk log writer can run: dsync only waits outside it.
+ bool gEarly;
+ // 0137: the kernel message buffer overflows before the disk log starts, so the run's results are kept here and logged
+ // again from a thread once it runs.
+@@ -1007,7 +1007,7 @@ void curWrite(uint32_t kind, uint32_t hw, uint32_t val) {
+ 	if (n < 8)
+ 		gCurOutReg[n] = hw, gCurOutVal[n] = val;
+ }
+-// Patch 0178 (-rmbdalbl): the window of one dce_driver_set_backlight call. The DAL reads PWRSEQ0's PWM registers from the
++// Patch 0178: the window of one dce_driver_set_backlight call. The DAL reads PWRSEQ0's PWM registers from the
+ // hardware, except the group lock: that is what it last wrote itself, with nothing pending, so it does not wait up to a PWM
+ // period in here. Two writes get through: the duty, when it is the one the kext works out for this level and no other bit
+ // changes, and the group lock's own bits (0 and 31). Anything else is counted and goes nowhere, and dry nothing gets through.
+@@ -2366,7 +2366,7 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ }  // namespace
+ 
+ // Patch 0095: the dry run itself (see namespace daldry above for what the window changes).
+-// Boot-args -rmbdaldry -rmbdallive -rmbdalfb (with -rmbgopfb): once per boot, inside fb 0's enableController: DAL power-up,
++// Boot-arg -rmbdal (with -rmbgopfb): once per boot, inside fb 0's enableController: DAL power-up,
+ // links, detection and boot display dry, then the mode set on the EDID's preferred timing with the surface HUBP0 shows, and
+ // a flip, with LiveClasses going to the hardware. The DAL is told to keep the GOP's display (seamless boot, below).
+ namespace {
+@@ -2656,7 +2656,7 @@ void summary(void *, wait_result_t) {  // 0137: the results of the run, once the
+ 			    gSum.power, gSum.links, gSum.detect, gSum.boot, gSum.setMode, gSum.setModeMs, gSum.w0, gSum.w1, gSum.live, gSum.upd,
+ 			    gSum.total, gSum.cmds, gAppleFb0Fwd() ? "kept" : "not kept");
+ 		else
+-			LOG("daldry: the boot run did not happen (it needs -rmbdalfb -rmbdallive -rmbdaldry): gopfb drives the display");
++			LOG("daldry: the boot run did not happen: gopfb drives the display");
+ }
+ }  // namespace daldry
+ }  // namespace
+@@ -2688,8 +2688,17 @@ bool dalDryIri(uint64_t handle, uint64_t in, uint64_t out) {
+ 	return mine;
+ }
+ 
++// Patch 0248: -rmbdal turns all of Apple's display core on. Until 0247 each part had a boot-arg of its own (22 of them);
++// -rmbdalfb, which all of them needed, still counts, so that a new kext on old boot-args does not lose the DAL.
++bool dalOn() {
++	static int on = -1;  // plain int, set on first use (no guarded static in the kext)
++	if (on < 0)
++		on = checkKernelArgument("-rmbdal") || checkKernelArgument("-rmbdalfb");
++	return on;
++}
++
+ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	if (!checkKernelArgument("-rmbdaldry"))
++	if (!dalOn())
+ 		return;
+ 	daldry::gPowerUp = patcher.solveSymbol(index, "__ZN27AMDRadeonX6000_AmdDalHelper7powerUpEv", address, size);
+ 	patcher.clearError();
+@@ -2743,7 +2752,7 @@ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address,
+ 	    "plane: prepareDalDisplaySurfaceParameters %s, updateSurfaceInfo %s",
+ 	    daldry::gInitPath ? "found" : "MISSING", daldry::gUpdateTiming ? "found" : "MISSING", daldry::gSetMode ? "found" : "MISSING",
+ 	    daldry::gOrgNotify ? "routed" : "NOT routed", daldry::gPrepPlane ? "found" : "MISSING", daldry::gUpdPlane ? "found" : "MISSING");
+-	LOG("daldry: -rmbdaldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
++	LOG("daldry: AmdDalHelper::powerUp %s", daldry::gPowerUp ? "found" : "NOT found (the dry run will refuse)");
+ 	LOG("daldry: -rmbefiboot: AmdRadeonFramebuffer::initializeBootDisplay %s, AmdBootModeParser::createBootModeParser %s",
+ 	    daldry::gInitBootDisplay ? "found" : "NOT found (the emulation alone runs)", daldry::gCreateBootParser ? "found" : "NOT found (no parser: the emulation alone runs)");
+ 	thread_t t;
+@@ -4067,7 +4076,7 @@ void bkltGet(uintptr_t *value) {
+ 		LOG("bl: bklt get -> %lu of %u", value[0], BkltMax);
+ }
+ 
+-bool (*gBlDal)(uint32_t level);  // 0178: the DAL's own routine, null without -rmbdalbl; false = not now, gopfb writes it
++bool (*gBlDal)(uint32_t level);  // 0178: the DAL's own routine, null without -rmbdal; false = not now, gopfb writes it
+ void bkltSet(uintptr_t value) {
+ 	uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
+ 	gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
+@@ -4326,8 +4335,8 @@ bool gOn, gRouted;
+ bool gBl;
+ constexpr IODisplayModeID ModeLit = 100, ModeOffline = 200;  // 100 = IOBootNDRV's kIOBootNDRVDisplayMode
+ constexpr IODisplayModeID ModeHdmi = 300;  // 0119: fb1's one mode, the HDMI monitor's preferred timing
+-// Patch 0140 (-rmbdalfbq, with -rmbdalfb): gopfb off, step 2. fb 0's mode questions are answered by Apple's own
+-// AmdRadeonFramebuffer on the boot-display state -rmbdalfb kept: mode 0x2000 (Apple's offline mode is 0x3000),
++// Patch 0140: gopfb off, step 2. fb 0's mode questions are answered by Apple's own
++// AmdRadeonFramebuffer on the boot-display state -rmbdal kept: mode 0x2000 (Apple's offline mode is 0x3000),
+ // its information, pixel information and detailed timing. Translated where 0139 showed Apple's answers do not
+ // fit what gopfb's flips scan out: Apple's depth 0 is 16 bpp (5 bits a component) and depth 1 the 32 bpp
+ // 8 bpc surface, so IOFramebuffer sees one depth, 0, served by Apple's depth 1; Apple's mode flags are 0 and
+@@ -4335,9 +4344,8 @@ constexpr IODisplayModeID ModeHdmi = 300;  // 0119: fb1's one mode, the HDMI mon
+ // flips, cursor, interrupts, DDC and AGDC stay gopfb's. Without the boot-arg, or when the state was not kept,
+ // gopfb answers as before.
+ constexpr IODisplayModeID ModeApple = 0x2000;
+-int gDalQ = -1;  // plain int, set on first use (no guarded static in the kext)
+ bool dalQ(void *fb);
+-// Patch 0141 (-rmbdalfbe, with -rmbdalfbq): gopfb off, step 3. fb 0's EDID and detailed timings go to Apple's
++// Patch 0141: gopfb off, step 3. fb 0's EDID and detailed timings go to Apple's
+ // framebuffer: hasDDCConnect / getDDCBlock are Apple's (they read the EDID the DAL's detection kept in its sink,
+ // no AUX), so IODisplay gets the panel's EDID and user space installs its timings; validateDetailedTiming and
+ // setDetailedTimings are Apple's (in the DAL's dry window: a register write would be shadowed, a PowerPlay IRI
+@@ -4346,7 +4354,6 @@ bool dalQ(void *fb);
+ // those, and setDisplayMode accepts them as a no-op and remembers the ID for getCurrentDisplayMode.
+ // Information, pixel information and timing of any fb 0 mode are Apple's (depth 0 = Apple's depth 1).
+ mach_vm_address_t gfbOrgHasDdc, gfbOrgDdc, gfbOrgVal, gfbOrgSetDt;
+-int gDalE = -1;
+ bool dalE(void *fb);
+ static_assert(sizeof(IODetailedTimingInformationV2) == 0xa0 && sizeof(IOFBDisplayModeDescription) == 0xcc, "IOGraphics layout");
+ constexpr uint32_t DescTimingOff = 0x2c;  // IOFBDisplayModeDescription: info 0x24, appleTimingID, flags, then the V2
+@@ -4398,7 +4405,7 @@ void vblankHandler(OSObject *o, void *) {
+ 	if (f)
+ 		fbNotify(*reinterpret_cast<volatile uint64_t *>(f + 0x89b0), 0x170);
+ }
+-// Patch 0157 (-rmbdaltxni, with -rmbdalvbl): gopfb off, step 5: 'txni' (the transaction is on the panel) is Apple's event,
++// Patch 0157: gopfb off, step 5: 'txni' (the transaction is on the panel) is Apple's event,
+ // fired from the GPU's vupdate interrupt once HUBP0 has taken the flip; before, gopfb's timer thread fired it at the next
+ // vblank without looking. Apple's presenter does the same in its own vupdate handler; that one also calls the DAL and
+ // schedules its post surface update, which writes past the live filter, so only its test is taken over. All of fb 0's
+@@ -4570,19 +4577,18 @@ bool inWindow(F fn, WinCount &c) {
+ 	IOLockUnlock(gWinLock);
+ 	return true;
+ }
+-// Patch 0179 (-rmbgopoff): gopfb off where Apple has the job. Until now a flip or a brightness level that found the window busy
++// Patch 0179: gopfb off where Apple has the job. Until now a flip or a brightness level that found the window busy
+ // (a cursor image takes up to 1.4 ms in it, a colour table 2 ms) was written by gopfb, about 1 in 200. With the switch it waits
+ // for the window, 3 ms at most: the caller may hold locks the window's owner wants, so never without an end. gopfb is left for
+ // the time before Apple's parts run, the changeovers (a mode switch, HDMI plugged in or out) and for emergencies, so that the
+-// screen never stops. gGop counts all of that, with or without the switch, and gopWatch writes it down.
++// screen never stops. gGop counts all of that, and gopWatch writes it down.
+ struct GopStat {
+ 	volatile uint32_t none[2], change[3], emerg[3];  // fb 0, fb 1, brightness: Apple had not got it; a changeover; Apple had it
+ 	volatile uint32_t waits, gaveUp;
+ 	volatile uint64_t waitMax;
+ };
+ GopStat gGop;
+-bool gGopOff;
+-// Patch 0181 (-rmbnogop, with -rmbgopoff): no spare gopfb for what Apple has. A flip, HDMI flip or brightness level that did not get
++// Patch 0181: no spare gopfb for what Apple has. A flip, HDMI flip or brightness level that did not get
+ // through is not written by gopfb any more, and no run of errors hands a job back: it stays owed, and the presenter's thread gives
+ // the newest one to Apple again every 20 ms until it is right. If Apple's part stops for good, the picture stands still until a
+ // restart. gopfb is left for what Apple has not got: before its parts run, at changeovers, around sleep.
+@@ -4610,7 +4616,7 @@ bool gopLeft(uint32_t i, uint32_t why, bool again) {
+ bool winTry() {  // gWinLock, as IOLockTryLock
+ 	if (daldry::gTryLock(gWinLock))
+ 		return true;
+-	if (!gGopOff)
++	if (!gNoGop)
+ 		return false;
+ 	uint64_t t0 = mach_absolute_time(), ns = 0;
+ 	bool got = false;
+@@ -4843,7 +4849,7 @@ void flipTiling(bool noLog = false) {  // 0196: noLog = called under the acceler
+ 	gAddrCfgLast = addrCfg, gTilingLast = tiling;
+ }
+ 
+-// Patch 0148 (-rmbdalscale, with -rmbdalfbe and -rmbgopflip): scaled resolutions from macOS. The panel keeps its one timing; a
++// Patch 0148 (with -rmbgopflip): scaled resolutions from macOS. The panel keeps its one timing; a
+ // smaller 16:9 surface is enlarged by DPP0's scaler, with the values Apple's DAL computes for that mode in a dry run
+ // (scaleCompute, on a thread of its own). gScProg[0] is pipe 0 as found (1920x1080), the others one scaled mode each:
+ // the values of the registers gScReg. setDisplayMode only notes the wanted program; it reaches the hardware with the
+@@ -4865,10 +4871,9 @@ volatile bool gScRepaired;
+ ScaleProg gScProg[ScProgMax];
+ volatile uint32_t gScProgN, gScCur, gScTgt, gScPitch, gScSkipped, gScSwitches, gScWatch;
+ volatile bool gScForce;
+-// Patch 0180 (-rmbscfast): after a mode switch Apple's presenter and cursor waited until scaleTick's 2 s of looking were over, and then
++// Patch 0180: after a mode switch Apple's presenter and cursor waited until scaleTick's 2 s of looking were over, and then
+ // 0.2 and 0.3 s more. In every log so far (0169-0178) those looks found nothing. With the switch they go on, but nobody waits for them:
+ // the DAL learns the mode 20 ms after its first flip, and the cursor follows. One failed try, and that switch goes at the old pace.
+-bool gScFast;
+ volatile uint64_t gScAt;  // the last switch
+ uint32_t scSince() {  // ms
+ 	uint64_t ns = 0;
+@@ -4876,16 +4881,10 @@ uint32_t scSince() {  // ms
+ 	return static_cast<uint32_t>(ns / 1000000ULL);
+ }
+ uint32_t gScLogged, gScUf, gScUfLast;
+-// Patch 0170 (-rmbdalschdmi, with -rmbdalscale and -rmbhdmiout): the panel scaled while HDMI is a display of its own (X).
++// Patch 0170 (with -rmbhdmiout): the panel scaled while HDMI is a display of its own (X).
+ // The refusal of 0148 reached macOS too late: it had already put the HDMI display next to a panel of the smaller width,
+ // and the two overlapped. Pipe 1 has registers, surface and cursor of its own, so a switch of pipe 0 does not touch it;
+ // plugged in while the panel is scaled, pipe 1 gets pipe 0's unscaled values (gScProg[0]) in place of the current ones.
+-bool scHdmi() {
+-	static int on = -1;
+-	if (on < 0)
+-		on = checkKernelArgument("-rmbdalschdmi") ? 1 : 0;
+-	return on == 1;
+-}
+ uint32_t scW() { return gScOn && gScTgt ? gScProg[gScTgt].w : gMode.w; }
+ uint32_t scH() { return gScOn && gScTgt ? gScProg[gScTgt].h : gMode.h; }
+ uint32_t floatInt(uint32_t b) {  // a positive float's integer part, without the FPU
+@@ -5048,7 +5047,7 @@ void scaleTick(uint32_t tick) {
+ 	}
+ }
+ 
+-// 0196 (-rmbconhold, with -rmbdalapt, -rmbdalfb, -rmbgopflip and -rmbdalpres): no black boot. What the boot of 20/12 showed
++// 0196 (-rmbconhold and -rmbgopflip): no black boot. What the boot of 20/12 showed
+ // (0194, bootdiag, and IOGraphicsFamily's doSetup / findConsole read in the SystemKC): at +14.4 s WindowServer's open of fb 0
+ // makes IOFramebuffer::doSetup map fb 0's system aperture - Apple's screen at VRAM + 0x1000000 - and findConsole switches the
+ // kernel console to it, while HUBP0 kept scanning the firmware's GOP console at VRAM + 0: the logo and the bar froze. At +17.9 s
+@@ -5539,7 +5538,7 @@ void txniTick(uint32_t tick);  // 0157
+ // Patch 0203: once 'vbl ' and 'txni' come from the GPU's interrupt (0152, 0157), a still panel gives this thread nothing to do in
+ // every frame: only the stall watchdog. It wakes 10 times a second then instead of 60, and is back on the vblank at the first
+ // transaction, scaled mode, HDMI, hold, stall or gopfb registration of fb 0. `-rmbnotickidle` = every frame, as before.
+-// 0243: it never slowed down before: gScOn is on from the boot on with -rmbdalscale (the size in use counts, not the feature), and
++// 0243: it never slowed down before: gScOn is on from the boot on with -rmbdal (the size in use counts, not the feature), and
+ // the framebuffers without a display (fb1, fb2) register 'vbl ' here too.
+ bool tickCalm() {
+ 	if (!gVblLive || !gTxniLive || gVblStalled || daldry::gConHold || daldry::gConCurHold || gFb1Online)
+@@ -5703,7 +5702,7 @@ void publishFbProps(void *fb) {
+ 	    size, line, NdrvReserve, off >= NdrvReserve && off + size <= NdrvReserve + 0xa000000 ? "yes" : "NO");
+ }
+ 
+-// Patch 0167 (-rmbdalen, with -rmbdalfb): gopfb off, the last step, first part: what Apple's enableController does after its
++// Patch 0167: gopfb off, the last step, first part: what Apple's enableController does after its
+ // controller powerUp and the boot display, as far as 0166 showed it safe: fb +0x8a38 = getAgdc (0143 set it only around
+ // validateDetailedTiming), +0x89a4 |= 0x200 (getFeatures 0x10) and 4 (enabled; doSleep / doWake test it), and
+ // reportCapabilities (no register write in 0166: connector-type, av-signal-type, audio-codec-info, port-number,
+@@ -5712,7 +5711,7 @@ void publishFbProps(void *fb) {
+ mach_vm_address_t gfbReportCaps;  // 0166: AmdRadeonFramebuffer::reportCapabilities (not routed)
+ void dalEnableRest(void *fb) {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalen") || !gAppleFb0Fwd() || !gfbReportCaps)
++	if (done || !dalOn() || !gAppleFb0Fwd() || !gfbReportCaps)
+ 		return;
+ 	done = true;
+ 	auto f = reinterpret_cast<uint64_t>(fb);
+@@ -5734,7 +5733,7 @@ void dalEnableRest(void *fb) {
+ 	} else {
+ 		svc->removeProperty("IOFBScalerInfo");
+ 	}
+-	LOG("dalen: -rmbdalen: fb0 +0x8a38 %s, +0x89a4 %x -> %x, reportCapabilities = %x (connector-type %s), IOFBScalerInfo %s", q(f, 0x8a38) == agdc && agdc ? "= getAgdc" : "NOT set",
++	LOG("dalen: fb0 +0x8a38 %s, +0x89a4 %x -> %x, reportCapabilities = %x (connector-type %s), IOFBScalerInfo %s", q(f, 0x8a38) == agdc && agdc ? "= getAgdc" : "NOT set",
+ 	    was, *fl, rr, svc->getProperty("connector-type") ? "published" : "missing", hadScaler ? "gopfb's kept" : "none, as before");
+ }
+ IOReturn enable(void *fb) {
+@@ -5744,32 +5743,28 @@ IOReturn enable(void *fb) {
+ 		sample(true);
+ 	}
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+-		dalFbEarly();  // 0136: nothing without -rmbdalfb
++		dalFbEarly();  // 0136: nothing without -rmbdal
+ 	if (gOn && gRouted && gMode.ok)
+ 		publishFbProps(fb);  // before IOFramebuffer::open delivers the mode change (after enableController)
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+-		publishScalerInfo(fb);  // 0148: nothing without -rmbdalscale
++		publishScalerInfo(fb);  // 0148: nothing without -rmbdal
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+-		dalEnableRest(fb);  // 0167: nothing without -rmbdalen
++		dalEnableRest(fb);  // 0167: nothing without -rmbdal
+ 	if (gOn && gRouted && gMode.ok && fbIndex(fb) == 0)
+-		vblLive(fb), presBoot(), curBoot(), hd1Boot(), blBoot(), gopBoot();  // 0160: -rmbdalcur. 0152: nothing without -rmbdalvbl; before IOFramebuffer registers for 'vbl '. 0156: -rmbdalpres
++		vblLive(fb), presBoot(), curBoot(), hd1Boot(), blBoot(), gopBoot();  // nothing without -rmbdal; 0152: before IOFramebuffer registers for 'vbl '
+ 	return gOn && gRouted && gMode.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+ }
+ 
+ bool dalQ(void *fb) {
+-	if (gDalQ < 0)
+-		gDalQ = checkKernelArgument("-rmbdalfbq") && checkKernelArgument("-rmbdalfb");
+-	return gDalQ && fbIndex(fb) == 0 && gAppleFb0Fwd() && gfbOrgInfo && gfbOrgPix && gfbOrgCur && gfbOrgTim;
++	return fbIndex(fb) == 0 && gAppleFb0Fwd() && gfbOrgInfo && gfbOrgPix && gfbOrgCur && gfbOrgTim;
+ }
+ bool dalE(void *fb) {
+-	if (gDalE < 0)
+-		gDalE = checkKernelArgument("-rmbdalfbe");
+-	return gDalE && dalQ(fb) && gfbOrgHasDdc && gfbOrgDdc && gfbOrgVal && gfbOrgSetDt && gWinLock;
++	return dalQ(fb) && gfbOrgHasDdc && gfbOrgDdc && gfbOrgVal && gfbOrgSetDt && gWinLock;
+ }
+ IOReturn appleTiming(void *fb, IODisplayModeID mode, IOTimingInformation *t) {
+ 	return reinterpret_cast<IOReturn (*)(void *, IODisplayModeID, IOTimingInformation *)>(gfbOrgTim)(fb, mode, t);
+ }
+-// 0141: a fb 0 mode Apple answers (0x2000, or with -rmbdalfbe any detailed timing user space installed).
++// 0141: a fb 0 mode Apple answers (0x2000, or with -rmbdal any detailed timing user space installed).
+ bool appleMode(void *fb, IODisplayModeID mode) { return dalQ(fb) && (mode == ModeApple || (dalE(fb) && mode != ModeOffline)); }
+ IOItemCount getDisplayModeCount(void *fb) {
+ 	return 1;
+@@ -5882,9 +5877,9 @@ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	if (dalE(fb) && mode != ModeOffline) {  // 0141: any mode with the kept timing, as a no-op
+ 		bool same = sameMode(fb, mode);
+ 		uint32_t sc = same || !dalS(fb) ? 0 : scaleIndex(fb, mode);
+-		for (int i = 0; sc && scHdmi() && gHdmiMirror && i < 150; i++)  // 0170: HDMI is being set up (about 0.2 s)
++		for (int i = 0; sc && gHdmiMirror && i < 150; i++)  // 0170: HDMI is being set up (about 0.2 s)
+ 			IOSleep(10);
+-		bool ok = depth == 0 && (same || (sc && !gHdmiMirror && (scHdmi() || !gFb1Online)));  // 0148: scaled only without HDMI; 0170
++		bool ok = depth == 0 && (same || (sc && !gHdmiMirror));  // 0148: scaled only without HDMI; 0170
+ 		if (dalS(fb) && (sc || gScTgt)) {
+ 			static uint32_t sn;
+ 			if (sn++ < 40)
+@@ -6232,11 +6227,11 @@ void publishScaledProps(void *fb, IODisplayModeID mode) {
+ // user space installs no scaled modes. Upscaling only, up to the panel's size.
+ void publishScalerInfo(void *fb) {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalscale"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+ 	if (!dalE(fb) || !gFlipOn || !gfbOrgSetMode || !gfbOrgVrr || gMode.w != 1920 || gMode.h != 1080) {
+-		LOG("scale: -rmbdalscale needs -rmbdalfbe (%d), -rmbgopflip (%d), Apple's setDisplayMode (%d) and a 1920x1080 panel (%ux%u): off", dalE(fb), gFlipOn,
++		LOG("scale: needs Apple's EDID and timings (%d), -rmbgopflip (%d), Apple's setDisplayMode (%d) and a 1920x1080 panel (%ux%u): off", dalE(fb), gFlipOn,
+ 		    gfbOrgSetMode && gfbOrgVrr, gMode.w, gMode.h);
+ 		return;
+ 	}
+@@ -6259,7 +6254,7 @@ void publishScalerInfo(void *fb) {
+ 	gScProg[0].w = gMode.w, gScProg[0].h = gMode.h;
+ 	OSSynchronizeIO();
+ 	gScOn = true;
+-	LOG("scale: on (-rmbdalscale): IOFBScalerInfo published (upscaling, up to %ux%u), IOFBTimingRange %x; pitch %u px", gMode.w, gMode.h, r, gScPitch);
++	LOG("scale: on (-rmbdal): IOFBScalerInfo published (upscaling, up to %ux%u), IOFBTimingRange %x; pitch %u px", gMode.w, gMode.h, r, gScPitch);
+ }
+ IOReturn validateDetailedTiming(void *fb, void *desc, UInt64 size) {
+ 	if (!dalE(fb))
+@@ -6312,7 +6307,7 @@ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *fla
+ 		             : 0;  // 0140, 0141
+ 	return kIOReturnSuccess;
+ }
+-// Patch 0162 (-rmbdalapt, with -rmbdalfb): gopfb off, step 5: fb 0's aperture is Apple's. 0161 found Apple's path online and
++// Patch 0162: gopfb off, step 5: fb 0's aperture is Apple's. 0161 found Apple's path online and
+ // fb +0x89a4 bit 6 set, but no framebuffer memory (path +0x740 / +0x748 0: updateResourceConfiguration returns before it with
+ // no AGDC configuration sets). They are filled with macOS' screen, where "ATY,fb_offset" puts it (+16 MB, reserved by the
+ // accelerator), and the aperture is then what Apple's getApertureRange answers: getVRAMRange from +0x740, +0x748 + 0x80 bytes.
+@@ -6325,7 +6320,7 @@ IODeviceMemory *appleAperture(void *fb) {
+ 	static bool logged;
+ 	if (!path || !(*reinterpret_cast<volatile uint8_t *>(path + 0x719) & 1) || !(*reinterpret_cast<volatile uint32_t *>(f + 0x89a4) & 0x40) || !gfbOrgVramRange) {
+ 		if (!logged)
+-			logged = true, LOG("dalapt: -rmbdalapt: Apple's path %s, +0x89a4 %x, getVRAMRange %d: gopfb's aperture", path ? "there" : "NULL",
++			logged = true, LOG("dalapt: Apple's path %s, +0x89a4 %x, getVRAMRange %d: gopfb's aperture", path ? "there" : "NULL",
+ 			                   *reinterpret_cast<volatile uint32_t *>(f + 0x89a4), !!gfbOrgVramRange);
+ 		return nullptr;
+ 	}
+@@ -6334,7 +6329,7 @@ IODeviceMemory *appleAperture(void *fb) {
+ 	if (!*off) {
+ 		*len = bytes - 0x80;
+ 		*off = FbOffset;
+-		LOG("dalapt: -rmbdalapt: Apple's path given macOS' screen: offset (+0x740) %llx, length (+0x748) %llx", *off, *len);
++		LOG("dalapt: Apple's path given macOS' screen: offset (+0x740) %llx, length (+0x748) %llx", *off, *len);
+ 	}
+ 	auto vram = reinterpret_cast<IODeviceMemory *(*)(void *)>(gfbOrgVramRange)(fb);  // retained
+ 	if (!vram)
+@@ -6342,7 +6337,7 @@ IODeviceMemory *appleAperture(void *fb) {
+ 	auto m = IODeviceMemory::withSubRange(vram, *off, *len + 0x80);
+ 	static uint32_t n;
+ 	if (n++ < 4 || !m)
+-		LOG("dalapt: -rmbdalapt: aperture = Apple's: VRAM +%llx length %llx (phys %llx)%s", *off, *len + 0x80, m ? m->getPhysicalAddress() : 0ULL,
++		LOG("dalapt: aperture = Apple's: VRAM +%llx length %llx (phys %llx)%s", *off, *len + 0x80, m ? m->getPhysicalAddress() : 0ULL,
+ 		    m ? "" : ": NOT made, gopfb's");
+ 	if (m && daldry::gConHold && !gConSeeded) {  // 0196: before findConsole moves the kernel console into this aperture
+ 		gConSeeded = true;
+@@ -6400,8 +6395,8 @@ IOReturn getAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ 			bkltGet(value);
+ 			return kIOReturnSuccess;
+ 		case kConnectionSupportsHLDDCSense:
+-			// Patch 0144: IODisplay::readFramebufferEDID asks 'hddc' first and reads no EDID unless it succeeds, so with
+-			// 0141-0143 -rmbdalfbe was on and hasDDCConnect / getDDCBlock / the detailed timings were never asked.
++			// Patch 0144: IODisplay::readFramebufferEDID asks 'hddc' first and reads no EDID unless it succeeds: with
++			// 0141-0143 hasDDCConnect / getDDCBlock / the detailed timings were never asked.
+ 			if (dalE(fb) && conn == 0 && reinterpret_cast<bool (*)(void *, IOIndex)>(gfbOrgHasDdc)(fb, 0))
+ 				return kIOReturnSuccess;
+ 			return kIOReturnUnsupported;
+@@ -6470,7 +6465,7 @@ IOReturn getAppleSense(void *fb, IOIndex conn, UInt32 *senseType, UInt32 *primar
+ 	}
+ 	return kIOReturnSuccess;
+ }
+-// Patch 0150: macOS' gamma tables for fb 0. With -rmbdalpres Apple's presenter shows them; gopfb itself has no use for them.
++// Patch 0150: macOS' gamma tables for fb 0. With -rmbdal Apple's presenter shows them; gopfb itself has no use for them.
+ uint32_t gGamCalls;
+ mach_vm_address_t gfbOrgGamma;
+ IOReturn setGammaTable(void *fb, UInt32 ch, UInt32 count, UInt32 width, void *data, bool sync) {
+@@ -7580,10 +7575,6 @@ uint32_t mirVal(uint32_t a) {
+ 	return r(a);
+ }
+ void mirror() {
+-	if (gScOn && (gScCur || gScTgt) && !scHdmi()) {  // 0148: pipe 1 is set up as a copy of pipe 0
+-		LOG("hdmiout: refused: the panel is on a scaled resolution; choose 1920x1080 first");
+-		return;
+-	}
+ 	if (!gLit || !(r(OtgControl) & 1)) {
+ 		LOG("hdmiout: M refused: pipe 1 is not lit");
+ 		return;
+@@ -7618,7 +7609,7 @@ void mirror() {
+ 		    dt.ok ? "from OTG1 (0171)" : "copied from pipe 0: OTG0 / OTG1 not as expected", dt.hT0, dt.hT1, dt.hBe1, dt.vBe1, dt.vBs1,
+ 		    dt.p0, dt.p1, r(Rate0 + 2), r(Rate1 + 2), r(OtgVStartup) & 0x3ff);
+ 	}
+-	bool lk = gScOn && gScLock && scHdmi();  // 0170: no switch of pipe 0 in the middle of the copy
++	bool lk = gScOn && gScLock;  // 0170: no switch of pipe 0 in the middle of the copy
+ 	IOInterruptState is {};
+ 	if (lk)
+ 		is = IOSimpleLockLockDisableInterrupt(gScLock);
+@@ -7701,7 +7692,7 @@ void extend() {
+ 		    t.vA, gopfb::gMode.rowBytes, gopfb::gMode.h);
+ 		return;
+ 	}
+-	if (gScOn && scHdmi() && (gScCur || gScTgt))  // 0170: pipe 1 starts on it
++	if (gScOn && (gScCur || gScTgt))  // 0170: pipe 1 starts on it
+ 		zeroVram(static_cast<uint32_t>(gopfb::Fb1Offset), t.hA * 4 * t.vA);
+ 	if (!gHdmiMirror)
+ 		mirror();
+@@ -8031,10 +8022,7 @@ void curW(uint32_t reg, uint32_t v) {
+ volatile bool gCur1Apple, gCur1Stale;
+ volatile uint64_t gCur1Want;  // x << 32 | y << 1 | visible, in one piece
+ bool cur1Wide() {  // the DAL's pitch is always 256 px: every image of fb 1 as 256x256 then
+-	static int w = -1;
+-	if (w < 0)
+-		w = checkKernelArgument("-rmbdalhcur");
+-	return w;
++	return dalOn();
+ }
+ void cur1AppleImage(bool ok);
+ void cur1AppleState();
+@@ -8412,7 +8400,7 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ 		if (r == kIOReturnSuccess)
+ 			return r;
+ 	}
+-	if (type == 'txni' && gVblLive && fbIndex(fb) == 0 && interruptRef && checkKernelArgument("-rmbdaltxni")) {  // 0157
++	if (type == 'txni' && gVblLive && fbIndex(fb) == 0 && interruptRef) {  // 0157
+ 		auto f = reinterpret_cast<uint64_t>(fb);
+ 		uint64_t mgr = *reinterpret_cast<volatile uint64_t *>(f + 0x8a58), evt = 0;
+ 		if (mgr)
+@@ -8421,7 +8409,7 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ 		IOReturn r = kIOReturnNotFound;
+ 		if (evt)
+ 			r = reinterpret_cast<IOReturn (*)(void *, IOSelect, void (*)(OSObject *, void *), OSObject *, void *, void **)>(gfbOrgRegIrq)(fb, type, proc, target, ref, interruptRef);
+-		LOG("txniirq: -rmbdaltxni: 'txni' of fb0 -> Apple's event = %x, %s", r, r == kIOReturnSuccess ? "fired from the vupdate interrupt" : "stays with the timer");
++		LOG("txniirq: 'txni' of fb0 -> Apple's event = %x, %s", r, r == kIOReturnSuccess ? "fired from the vupdate interrupt" : "stays with the timer");
+ 		if (r == kIOReturnSuccess) {
+ 			gTxniEvt = evt, gTxniSet = 0;
+ 			gTxniRef = reinterpret_cast<uint64_t>(*interruptRef);
+@@ -8478,7 +8466,7 @@ IOReturn setInterruptState(void *fb, void *ref, UInt32 state) {
+ // "no scaler" branch (getFbCapabilityForScaler +0x14c..+0x1ae), sized from the inherited mode;
+ // every other fb and type goes to Apple's function (fb1/fb2 offline, no hardware cursor).
+ mach_vm_address_t gfbOrgAgdcExtCap;
+-// Patch 0164 (-rmbdalagdc, with -rmbdalfb): gopfb off, step 5: AGDC 0x711 (fb 0's scaler) and 0x921 (fb 0's link
++// Patch 0164: gopfb off, step 5: AGDC 0x711 (fb 0's scaler) and 0x921 (fb 0's link
+ // configuration) are Apple's AmdAgdcServices' answers again. 0163 found the scaler entry the same word for word, and Apple's
+ // 0x921 the same picture with the DAL's own pixel clock, the link flag (+8 bit 0: IOPresentment then asks 0x925 / 0x988)
+ // and a stream (+0xa4 1). In a scaled mode the scaler stays gopfb's (Apple's path keeps the panel's size) and Apple's 0x921
+@@ -8509,7 +8497,7 @@ bool agdcTry(int how) {  // as presTry
+ void agdcGuardArm() {
+ 	if (!OSCompareAndSwap(0, 1, &gAgdcGuard))
+ 		return;
+-	LOG("dalagdc: -rmbdalagdc: Apple answers fb 0's 0x711 scaler and 0x921");
++	LOG("dalagdc: Apple answers fb 0's 0x711 scaler and 0x921");
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
+ 			// 0165: the first answers come at about 13 s, before /options takes a variable (0164: "NOT set"): try every 0.5 s
+@@ -8517,15 +8505,15 @@ void agdcGuardArm() {
+ 			bool set = false;
+ 			for (; !(set = agdcTry(1)) && k < 60; k++)
+ 				IOSleep(500);
+-			LOG("dalagdc: -rmbdalagdc: NVRAM guard %s after %u tries", set ? "set" : "NOT set", k + 1);
++			LOG("dalagdc: NVRAM guard %s after %u tries", set ? "set" : "NOT set", k + 1);
+ 			uint32_t i = 0;
+ 			for (; gTxnSeen < 60 && i < 1200; i++)
+ 				IOSleep(100);
+ 			if (gTxnSeen >= 60) {
+ 				agdcTry(0);
+-				LOG("dalagdc: -rmbdalagdc: %d transactions after %u ms: guard removed (Apple %u answers, gopfb's %u times)", gTxnSeen, i * 100, gAgdcApple, gAgdcBack);
++				LOG("dalagdc: %d transactions after %u ms: guard removed (Apple %u answers, gopfb's %u times)", gTxnSeen, i * 100, gAgdcApple, gAgdcBack);
+ 			} else {
+-				LOG("dalagdc: -rmbdalagdc: only %d transactions in 120 s: guard LEFT SET, gopfb answers at the next boot", gTxnSeen);
++				LOG("dalagdc: only %d transactions in 120 s: guard LEFT SET, gopfb answers at the next boot", gTxnSeen);
+ 			}
+ 		}, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+@@ -8766,7 +8754,7 @@ bool scalerReg(uint32_t hw) {
+ 	       hw == 0x5048 || hw == 0x5049;                          // OTG0 VUPDATE, VREADY (go with the DLG values)
+ }
+ 
+-// Patch 0152 (-rmbdalvbl, with -rmbdalfb): gopfb off, step 5: the first part that is Apple's for good. registerPipeInterrupts
++// Patch 0152: gopfb off, step 5: the first part that is Apple's for good. registerPipeInterrupts
+ // runs once fb 0's state is kept, and 'vbl ' registrations go to Apple's event, which its vupdate handler fires from the GPU's
+ // interrupt. gopfb's timer thread stays for 'txni', the flip polling and the logs until the presenter is Apple's, and
+ // watches: after 100 ms without an interrupt it fires Apple's event itself until they come back.
+@@ -8774,14 +8762,14 @@ bool gVblStalled;
+ uint32_t gVblStalls, gVblLastN;
+ void vblLive(void *fb) {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalvbl"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+ 	auto f = reinterpret_cast<uint64_t>(fb);
+ 	auto q = [f](uint32_t o) { return *reinterpret_cast<volatile uint64_t *>(f + o); };
+ 	if (!gAppleFb0Fwd() || !gVblRouted || !gfbRegPipeIrq || !gfbUnregPipeIrq || !gfbOrgRegIrq || !q(0x89b0) || !q(0x89e0) || !q(0x8a00) || !q(0x8a48) || !q(0x8a50) ||
+ 	    q(0x89c0) || q(0x89d8) || q(0x89f0)) {
+-		LOG("vblirq: -rmbdalvbl refused: state kept %d, handlers %d, functions %d/%d/%d, objects %d/%d/%d/%d/%d", gAppleFb0Fwd(), gVblRouted, !!gfbRegPipeIrq,
++		LOG("vblirq: -rmbdal refused: state kept %d, handlers %d, functions %d/%d/%d, objects %d/%d/%d/%d/%d", gAppleFb0Fwd(), gVblRouted, !!gfbRegPipeIrq,
+ 		    !!gfbUnregPipeIrq, !!gfbOrgRegIrq, !!q(0x89b0), !!q(0x89e0), !!q(0x8a00), !!q(0x8a48), !!q(0x8a50));
+ 		return;
+ 	}
+@@ -8797,7 +8785,7 @@ void vblLive(void *fb) {
+ 		gVblWrites = false;
+ 	}
+ 	gVblLive = ok;
+-	LOG("vblirq: -rmbdalvbl: registerPipeInterrupts = %x, %d vblank and %d vupdate interrupts in the first frames; 3b33 %x, 504a %x -> %s", r, gVblC[0].n, n,
++	LOG("vblirq: registerPipeInterrupts = %x, %d vblank and %d vupdate interrupts in the first frames; 3b33 %x, 504a %x -> %s", r, gVblC[0].n, n,
+ 	    mmioRead(0x3b33), mmioRead(0x504a), ok ? "'vbl ' is Apple's" : "switched off, 'vbl ' stays with the timer");
+ }
+ void vblTick(uint32_t tick) {
+@@ -8877,11 +8865,11 @@ struct PresStat {
+ };
+ PresStat gPS;
+ volatile bool gPresOn;
+-// Patch 0156 (-rmbdalpres, with -rmbdalfb): the same for good, from the first complete transactions after boot.
++// Patch 0156: the same for good, from the first complete transactions after boot.
+ volatile bool gPresHold, gPresStale;  // hold: another dry run owns the DAL; stale: it left the DAL with other ideas
+ volatile bool gPresPause;             // the machine goes to sleep or off
+ uint32_t gPresBad, gPresForced, gPresLost, gPresHeld;
+-// Patch 0169 (-rmbdalscflip, with -rmbdalscale and -rmbdalpres): gopfb off, step 5: the flips of a scaled resolution through
++// Patch 0169: gopfb off, step 5: the flips of a scaled resolution through
+ // Apple's presenter too. gopfb still programs the switch itself (scaler, pitch and first address under one lock, 0148).
+ // 2 s after it the DAL is shown the new size in the dry window (scLearn): its first flip of another size is a full plane
+ // update, about 8 ms, which must not run in macOS' thread. Only when the DAL then has the scaler values that are on the
+@@ -9293,10 +9281,7 @@ bool presLive() {
+ 		gPresOwed = 0;
+ 		gPresBad = gPresForced = gPresLost = gPresHeld = 0;
+ 		gPresStale = false;
+-		gPresSc = gScOn && checkKernelArgument("-rmbdalscflip");  // 0169
+-		gScFast = gPresSc && checkKernelArgument("-rmbscfast");  // 0180
+-		if (gScFast)
+-			LOG("scfast: -rmbscfast: Apple's flips and cursor do not wait 2 s after a mode switch");
++		gPresSc = gScOn;  // 0169
+ 		gPresScIdx = gScOn && (gScCur || gScTgt) ? ~0u : 0;
+ 		gPresScSlow = gPresScN = 0;
+ 		bzero(gPresScTry, sizeof(gPresScTry));
+@@ -9361,7 +9346,7 @@ bool presLive() {
+ 					}
+ 					if (gPresSc) {  // 0169
+ 						uint32_t idx = gScCur, sw = gScSwitches;
+-						bool fast = gScFast && gScWatch && scSlow != sw;  // 0180
++						bool fast = gPresSc && gScWatch && scSlow != sw;  // 0180
+ 						if (idx != gScTgt || gScForce || (gScWatch && !fast) || gHdmiMirror || gPresScIdx == idx || idx >= ScProgMax || gPresScTry[idx] >= 3) {
+ 							scWait = 0;
+ 						} else if (++scWait >= (fast ? 1 : 10)) {
+@@ -9498,14 +9483,14 @@ bool presTry(int how) {  // 0: was it there (and remove it), 1: set
+ }
+ void presThread(void *, wait_result_t) {
+ 	if (presTry(0)) {
+-		LOG("preslive: -rmbdalpres: the last start did not live for 30 s (rmb-pres-try was set): left out this time, gopfb flips; tried again at the next boot");
++		LOG("preslive: the last start did not live for 30 s (rmb-pres-try was set): left out this time, gopfb flips; tried again at the next boot");
+ 		return;
+ 	}
+ 	for (uint32_t i = 0; ((gCap.have & 0x71) != 0x71 || gTxnSeen < 30) && i < 6000; i++)  // the login window draws
+ 		IOSleep(100);
+ 	IOSleep(1000);
+ 
+-	LOG("preslive: -rmbdalpres: starting after %d transactions; NVRAM guard %s", gTxnSeen, presTry(1) ? "set" : "NOT set");
++	LOG("preslive: starting after %d transactions; NVRAM guard %s", gTxnSeen, presTry(1) ? "set" : "NOT set");
+ 	IOSleep(500);
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
+@@ -9518,7 +9503,7 @@ void presThread(void *, wait_result_t) {
+ }
+ void presBoot() {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalpres"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+ 	thread_t t;
+@@ -9541,7 +9526,7 @@ struct CurStat {
+ CurStat gCS;
+ uint64_t gCurObj, gCurDh;
+ volatile bool gCurAppleImg, gCurOwedImg;
+-// Patch 0172 (-rmbdalcursc, with -rmbdalcur and -rmbdalscflip): gopfb off, step 5: Apple's cursor in a scaled resolution too, once
++// Patch 0172: gopfb off, step 5: Apple's cursor in a scaled resolution too, once
+ // the presenter has shown the DAL the mode (0169). The DAL takes positions in the panel's pixels and turns them into the
+ // surface's (the cursor is drawn before the scaler); Apple's setCursorState hands it the position times panel / surface, rounded
+ // down, so both roundings together can put the cursor a pixel off. Here it is rounded up, and the DAL gets back to macOS' own
+@@ -9721,7 +9706,7 @@ void curStats(const char *when) {
+ 	for (uint32_t i = 0; i < 8 && i < daldry::gCurOutN; i++)
+ 		LOG("dalcurx: %s: kept out %x = %x", when, daldry::gCurOutReg[i], daldry::gCurOutVal[i]);
+ }
+-// Patch 0160 (-rmbdalcur, with -rmbdalfb): Apple's cursor for good, from the login window on. Apple has the cursor
++// Patch 0160: Apple's cursor for good, from the login window on. Apple has the cursor
+ // only while the panel is unscaled, without the HDMI mirror and not going to sleep
+ // or off; otherwise gopfb's registers are written again from its own state, and Apple takes over again (last image, last
+ // position) once that is over. After a scaled mode was computed dry (the DAL thought of another mode), image and position go to
+@@ -9855,7 +9840,7 @@ void curRun() {
+ 	gCurObj = cur, gCurDh = dh;
+ 	gCurStarts = gCurStops = 0;
+ 	gCurStale = false;
+-	gCurSc = gScOn && checkKernelArgument("-rmbdalcursc");  // 0172
++	gCurSc = gScOn;  // 0172
+ 	gCurScIdx = 0, gCurScMoves = 0, gCurScLooks = gCurScOff = 0;
+ 	bzero(gCurScTry, sizeof(gCurScTry));
+ 	LOG("dalcurx: Apple's cursor live (image %p, position %d,%d, %s); gopfb's CONTROL %x SURFACE %x_%x; if the log stops here, it panicked or hung",
+@@ -9870,7 +9855,7 @@ void curRun() {
+ 	uint64_t t0 = mach_absolute_time(), ns = 0, nextStat = 10;
+ 	uint32_t errBase = gCS.errs, hold = 0, off = 0, curSlow = ~0u;
+ 	while (ok) {
+-		bool fast = gScFast && gScWatch && curSlow != gScSwitches;  // 0180
++		bool fast = gPresSc && gScWatch && curSlow != gScSwitches;  // 0180
+ 		IOSleep(fast ? 20 : gCurApple ? 50 : 100);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		uint32_t sec = static_cast<uint32_t>(ns / 1000000000ULL);
+@@ -9881,7 +9866,7 @@ void curRun() {
+ 			break;
+ 		}
+ 		bool want = curPlain() && !gPresPause;
+-		if (gCurApple && (!want || (gScFast && gCurScIdx != (gScOn ? gScCur : 0)))) {  // 0180: or the mode changed between two looks
++		if (gCurApple && (!want || (gPresSc && gCurScIdx != (gScOn ? gScCur : 0)))) {  // 0180: or the mode changed between two looks
+ 			curOff(fb);
+ 			if (gCurStops <= 20)
+ 				LOG("dalcurx: gopfb has the cursor (%s)", gPresPause ? "sleep / off" : "a scaled mode or the HDMI mirror");
+@@ -9954,7 +9939,7 @@ void curRun() {
+ 	curStats("end");
+ 	daldry::dsync(2000);
+ }
+-// Patch 0176 (-rmbdalhdmi, with -rmbdalpres, -rmbdalscflip and -rmbhdmiout): gopfb off, step 5: macOS' flips of the HDMI display
++// Patch 0176 (with -rmbhdmiout): gopfb off, step 5: macOS' flips of the HDMI display
+ // through Apple's AmdFbPresenter, live. The kext still lights the port and sets pipe 1 up. Once fb 0's flips are Apple's and macOS
+ // draws on the HDMI display, the monitor is made known to the DAL as 0174 did (EDID, setDisplayMode, all dry) and stays there. That
+ // is a full update of everything for the DAL, so fb 0's presenter learns its plane again (0169); then fb 1's presenter gets three flips
+@@ -10335,7 +10320,7 @@ bool hd1Try(int how) {  // 0: was it there (and remove it), 1: set
+ 	opts->release();
+ 	return there;
+ }
+-// Patch 0177 (-rmbdalhcur, with -rmbdalhdmi): gopfb off, step 5: the HDMI display's cursor through Apple's DAL. fb 1 has no AmdCursor
++// Patch 0177: gopfb off, step 5: the HDMI display's cursor through Apple's DAL. fb 1 has no AmdCursor
+ // of Apple's to go through, so the kext still converts macOS' image into its own slots (256x256 now, the DAL's pitch is always 256 px)
+ // and hands AmdDalHelper::setCursorImage / setCursorPosition the descriptor AmdCursor would; the DAL writes pipe 1's cursor
+ // registers, in a cursor window of their own (daldry::curReg). It starts once fb 1's flips are Apple's (gH1On) and five positions and
+@@ -10693,7 +10678,7 @@ struct Hd1Watch {
+ 	}
+ };
+ Hd1Watch gH1W;
+-// Patch 0178 (-rmbdalbl, with -rmbdalpres): gopfb off, step 5: the panel's brightness through Apple's DAL. Apple's framebuffer has no
++// Patch 0178: gopfb off, step 5: the panel's brightness through Apple's DAL. Apple's framebuffer has no
+ // 'bklt', so macOS' level still arrives at gopfb, and the way dc_link_set_backlight_level takes ends in DMUB ABM commands this firmware
+ // was never set up for. But the eDP link has the DAL's panel control (link +0x150) with dce_driver_set_backlight, which works the PWM
+ // itself: it is called with macOS' level, in a window of its own (daldry::blWrite). It uses the 4 fraction bits of the duty that gopfb
+@@ -10908,17 +10893,17 @@ struct BlWatch {
+ BlWatch gBlW;
+ void blBoot() {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalbl"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+-	if (!gBl || !checkKernelArgument("-rmbdalpres")) {
+-		LOG("dalbl: -rmbdalbl needs gopfb's brightness and -rmbdalpres: nothing done");
++	if (!gBl) {
++		LOG("dalbl: gopfb has no brightness: nothing done");
+ 		return;
+ 	}
+ 	gBlDal = blSet;
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
+-			LOG("dalbl: -rmbdalbl: waiting for fb 0's presenter");
++			LOG("dalbl: waiting for fb 0's presenter");
+ 			do
+ 				IOSleep(500);
+ 			while (gBlW.step());
+@@ -10926,7 +10911,7 @@ void blBoot() {
+ 		thread_deallocate(t);
+ }
+ // Patch 0179: what gopfb still does, for a run of hours: a line when a job changes hands or when gopfb had to step in although
+-// Apple had the job, and a summary after 1 and 10 minutes, then every 30. Started with -rmbdalpres, with or without -rmbgopoff.
++// Apple had the job, and a summary after 1 and 10 minutes, then every 30. Started with -rmbdal.
+ void gopWatch(void *, wait_result_t) {
+ 	auto jobs = [] { return (gPresOn ? 1u : 0u) | (gH1On ? 2u : 0u) | (gCurApple ? 4u : 0u) | (gCur1Apple ? 8u : 0u) | (gBlS.ready ? 16u : 0u); };
+ 	uint32_t was = 0, seen = 0, lines = 0, next = 60, uf0 = 0, uf1 = 0, seenA = 0, owedFor = 0;
+@@ -10963,49 +10948,40 @@ void gopWatch(void *, wait_result_t) {
+ 		next = next == 60 ? 600 : next == 600 ? 1800 : next + 1800;
+ 		if (quiet())
+ 			continue;
+-		LOG("gopoff: summary at %u min (%s): by Apple: flips %u, HDMI flips %u, brightness %u; by gopfb although Apple had the job: %u / %u / %u; at changeovers: %u / %u / %u; before Apple had it: %u / %u; "
++		LOG("gopoff: summary at %u min: by Apple: flips %u, HDMI flips %u, brightness %u; by gopfb although Apple had the job: %u / %u / %u; at changeovers: %u / %u / %u; before Apple had it: %u / %u; "
+ 			    "waited for the window %u times, %llu us at most, gave up %u; errors: flips %u, HDMI %u, cursor %u, HDMI cursor %u, brightness %u; underflow or timeout looks %u / %u; jobs %x",
+-		    sec / 60, gGopOff ? "-rmbgopoff" : "switch off", gPS.flips, gH1S.flips, gBlS.sets, gGop.emerg[0], gGop.emerg[1], gGop.emerg[2], gGop.change[0], gGop.change[1], gGop.change[2], gGop.none[0],
++		    sec / 60, gPS.flips, gH1S.flips, gBlS.sets, gGop.emerg[0], gGop.emerg[1], gGop.emerg[2], gGop.change[0], gGop.change[1], gGop.change[2], gGop.none[0],
+ 		    gGop.none[1], gGop.waits, gGop.waitMax / 1000, gGop.gaveUp, gPS.errs, gH1S.errs, gCS.errs, gC1.errs, gBlS.errs, uf0, uf1, j);
+ 		if (gNoGop)
+-			LOG("gopoff: summary at %u min (-rmbnogop): asked Apple again: flips %u, HDMI flips %u, brightness %u; owed now %x", sec / 60, gAgain[0], gAgain[1], gAgain[2], gAgainOwed);
++			LOG("gopoff: summary at %u min: asked Apple again: flips %u, HDMI flips %u, brightness %u; owed now %x", sec / 60, gAgain[0], gAgain[1], gAgain[2], gAgainOwed);
+ 	}
+ }
+ void gopBoot() {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalpres"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+-	gGopOff = checkKernelArgument("-rmbgopoff") && daldry::gTryLock;
+-	gNoGop = gGopOff && checkKernelArgument("-rmbnogop");  // 0181
+-	if (gNoGop)
+-		LOG("gopoff: -rmbnogop: no spare gopfb for what Apple has: what fails is asked of Apple again");
+-	LOG("gopoff: %s", gGopOff ? "-rmbgopoff: Apple's parts wait for the window, gopfb only before them, at changeovers and in emergencies" : "switch off: counting only");
++	gNoGop = daldry::gTryLock;
++	LOG("gopoff: %s", gNoGop ? "Apple's parts wait for the window and what fails is asked of Apple again; gopfb only before them and at changeovers" : "no IOLockTryLock: counting only");
+ 	thread_t t;
+ 	if (kernel_thread_start(gopWatch, nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+ }
+ void hd1Boot() {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalhdmi"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+-	if (!checkKernelArgument("-rmbdalpres") || !checkKernelArgument("-rmbdalscflip")) {
+-		LOG("hdmilive: -rmbdalhdmi needs -rmbdalpres and -rmbdalscflip: nothing done");
+-		return;
+-	}
+-	if (checkKernelArgument("-rmbdalhcur")) {  // 0177
+-		if (gHwCursor && daldry::gCallAlloc && daldry::gCallEnter)
+-			gCur1Call = daldry::gCallAlloc(cur1Run, nullptr);
+-		LOG("hdmicur: -rmbdalhcur: %s", gCur1Call ? "waiting for Apple's HDMI flips" : "no hardware cursor or no thread call: nothing done");
+-	}
++	if (gHwCursor && daldry::gCallAlloc && daldry::gCallEnter)  // 0177
++		gCur1Call = daldry::gCallAlloc(cur1Run, nullptr);
++	LOG("hdmicur: %s", gCur1Call ? "waiting for Apple's HDMI flips" : "no hardware cursor or no thread call: nothing done");
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
+ 			if (hd1Try(0)) {
+-				LOG("hdmilive: -rmbdalhdmi: the last start did not live for 30 s (rmb-hd1-try was set): left out this time, gopfb flips the HDMI display; tried again at the next boot");
++				LOG("hdmilive: the last start did not live for 30 s (rmb-hd1-try was set): left out this time, gopfb flips the HDMI display; tried again at the next boot");
+ 				return;
+ 			}
+-			LOG("hdmilive: -rmbdalhdmi: waiting for fb 0's presenter and the HDMI display");
++			LOG("hdmilive: waiting for fb 0's presenter and the HDMI display");
+ 			do {
+ 				IOSleep(100);
+ 				gC1W.step();  // 0177
+@@ -11024,13 +11000,13 @@ void hd1Boot() {
+ }
+ void curThread(void *, wait_result_t) {
+ 	if (curTry(0)) {
+-		LOG("dalcurx: -rmbdalcur: the last start did not live for 30 s (rmb-cur-try was set): left out this time, gopfb's cursor; tried again at the next boot");
++		LOG("dalcurx: the last start did not live for 30 s (rmb-cur-try was set): left out this time, gopfb's cursor; tried again at the next boot");
+ 		return;
+ 	}
+ 	for (uint32_t i = 0; (!gCurImage || !gAppleFb0Fwd()) && i < 6000; i++)  // the login window's cursor
+ 		IOSleep(100);
+ 	IOSleep(2000);
+-	LOG("dalcurx: -rmbdalcur: starting; NVRAM guard %s", curTry(1) ? "set" : "NOT set");
++	LOG("dalcurx: starting; NVRAM guard %s", curTry(1) ? "set" : "NOT set");
+ 	IOSleep(500);
+ 	thread_t t;
+ 	if (kernel_thread_start([](void *, wait_result_t) {
+@@ -11043,7 +11019,7 @@ void curThread(void *, wait_result_t) {
+ }
+ void curBoot() {
+ 	static bool done;
+-	if (done || !checkKernelArgument("-rmbdalcur"))
++	if (done || !dalOn())
+ 		return;
+ 	done = true;
+ 	thread_t t;
+@@ -11197,23 +11173,23 @@ void dalBootDisplay() {
+ 	LOG("dalfb: getCurrentDisplayMode %x: mode %x depth %d -> %s", rc, m, d, gAppleFb0 ? "fb 0's boot-display state is Apple's own" : "did not check out: NOT marked kept");
+ }
+ 
+-// Patch 0136 (-rmbdalfb, with -rmbdaldry and -rmbdallive): gopfb off, step 1. The DAL run happens in
++// Patch 0136: gopfb off, step 1. The DAL run happens in
+ // AmdRadeonFramebuffer::enableController for fb 0 (gopfb::enable), before IOFramebuffer opens it, and fb 0's Apple
+ // boot-display state is then kept.
+ void dalFbEarly() {
+ 	using namespace daldry;
+ 	static bool tried;
+-	if (tried || gDone || !checkKernelArgument("-rmbdalfb") || !checkKernelArgument("-rmbdallive") || !checkKernelArgument("-rmbdaldry"))
++	if (tried || gDone || !dalOn())
+ 		return;
+ 	tried = true;
+ 	gEarly = true;
+ 	if (!quiet())
+-		LOG("daldry: -rmbdalfb: running inside fb 0's enableController (before IOFramebuffer opens it)");
++		LOG("daldry: running inside fb 0's enableController (before IOFramebuffer opens it)");
+ 	run();
+ 	if (gLastPath)
+ 		dalBootDisplay();  // 0194: Apple's initializeBootDisplay with -rmbefiboot, the emulation otherwise
+ 	gEarly = false;
+-	LOG("daldry: -rmbdalfb: early run over, fb 0 Apple state %s", gAppleFb0 ? "kept" : "NOT kept");
++	LOG("daldry: early run over, fb 0 Apple state %s", gAppleFb0 ? "kept" : "NOT kept");
+ }
+ 
+ bool displayGopFbOn() { return gopfb::gOn; }
+@@ -11308,7 +11284,7 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		for (auto &q : vq)
+ 			if (!patcher.routeMultiple(index, &q, 1, address, size)) {
+ 				gVblRouted = false;
+-				LOG("gopfb: failed to route %s (err %d): -rmbdalvbl will refuse", q.symbol, patcher.getError());
++				LOG("gopfb: failed to route %s (err %d): -rmbdal will refuse", q.symbol, patcher.getError());
+ 				patcher.clearError();
+ 			}
+ 	}
+@@ -11332,26 +11308,25 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 			gfbOrgAgdcLinkCfg};
+ 		if (patcher.routeMultiple(index, &linkReq, 1, address, size))
+ 			LOG("gopfb: AGDC getLinkConfig routed (fb 0 timing answered from OTG0, 0039)");
+-		if (checkKernelArgument("-rmbdalagdc") && checkKernelArgument("-rmbdalfb")) {  // 0164
+-			gDalAgdc = !agdcTry(0);
+-			LOG("dalagdc: -rmbdalagdc: %s", gDalAgdc ? "fb 0's 0x711 scaler and 0x921 go to Apple's AGDC services"
+-			                                         : "the last boot never reached 60 transactions (rmb-agdc-try was set): gopfb answers this time");
+-		}
+ 		else
+ 			LOG("gopfb: failed to route getLinkConfig (err %d)", patcher.getError());
++		if (dalOn()) {  // 0164
++			gDalAgdc = !agdcTry(0);
++			LOG("dalagdc: %s", gDalAgdc ? "fb 0's 0x711 scaler and 0x921 go to Apple's AGDC services"
++			                            : "the last boot never reached 60 transactions (rmb-agdc-try was set): gopfb answers this time");
++		}
+ 		patcher.clearError();
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
+-	gDalApt = gRouted && checkKernelArgument("-rmbdalapt") && checkKernelArgument("-rmbdalfb");  // 0162
++	gDalApt = gRouted && dalOn();  // 0162
+ 	gConOn = gDalApt && checkKernelArgument("-rmbconhold");  // 0196
+-	daldry::gConHold = daldry::gConCurHold = gConOn && checkKernelArgument("-rmbdalpres");  // the hold ends with the presenter's flip: without it only the seed
++	daldry::gConHold = daldry::gConCurHold = gConOn;
+ 	gConArmed = conNs();
+ 	LOG("conhold: %s",
+ 	    !gConOn ? "off"
+-	            : daldry::gConHold ? "-rmbconhold: the firmware console goes into Apple's screen when the kernel console does, and stays on the "
+-	                                "panel until Apple's presenter's first flip that is not blank"
+-	                              : "-rmbconhold without -rmbdalpres: nothing to end a hold with, off");
++	            : "-rmbconhold: the firmware console goes into Apple's screen when the kernel console does, and stays on the "
++	              "panel until Apple's presenter's first flip that is not blank");
+ 	hdmiout::gOn = checkKernelArgument("-rmbhdmiout");  // patch 0075
+ 	if (hdmiout::gOn) {  // the thread: HPD, EDID over DDC2 (0074), hotplug (0125)
+ 		gHdmiDdcWrites = true;
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index e5b1e03..20949fa 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1140,7 +1140,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0247, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0248, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+@@ -1323,7 +1323,7 @@ static uint64_t wrap_gc_10_3_1_initialize_utcl2_bypass_groups(uint64_t a, uint64
+ 	return r;
+ }
+ 
+-// Patch 0095 (-rmbdaldry): HWLibs' PowerPlay IRI dispatcher, _PP_IRI_Call(handle, in, out) (in: +4 function,
++// Patch 0095: HWLibs' PowerPlay IRI dispatcher, _PP_IRI_Call(handle, in, out) (in: +4 function,
+ // +0xc input size, +0x10 input; the DAL gets it as a function pointer from _PP_IRI_Obtain through
+ // AmdPowerPlayHelper::getIri at controller start). During the DAL dry run the dry thread's calls are logged
+ // and answered 1, as PPLib answers when it is not initialized, so no clock request reaches the SMU.
+@@ -1402,7 +1402,7 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 		LOG("stage 3: ttl_hw_init runs only if the preflight passes; wake POST hooks %s", checkKernelArgument("-rmbs3") ?
+ 		    "installed (-rmbs3)" : "not installed (no -rmbs3)");
+ 	}
+-	if (checkKernelArgument("-rmbdaldry")) {  // patch 0095
++	if (dalOn()) {  // patch 0095
+ 		KernelPatcher::RouteRequest iri {"_PP_IRI_Call", wrapPpIriCall, orgPpIriCall};
+ 		bool ok = patcher.routeMultiple(index, &iri, 1, address, size);
+ 		patcher.clearError();
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index ae08508..9620ee8 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -97,7 +97,7 @@ static bool mirrorMayWrite(uint32_t reg) {
+ 	        reg == 0x398d || reg == 0x4d6e);  // 0117b: + HUBP1's cursor block (0x3c14-0x3c1b)
+ }
+ 
+-// Patch 0148 (-rmbdalscale): set only inside display.cpp's scaled flip (gScLock held): DPP0's scaler (0x41b9-0x41d5), HUBP0
++// Patch 0148: set only inside display.cpp's scaled flip (gScLock held): DPP0's scaler (0x41b9-0x41d5), HUBP0
+ // viewport and CNTL (status clear), HUBPREQ0 pitch / TTU / DLG, OTG0 VUPDATE / VREADY and its update lock.
+ volatile bool gScalerWrites;
+ volatile bool gVblWrites;  // patch 0151: pipe 0's vblank / vupdate interrupt registers, while Apple's handlers are registered
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 8163b15..33f75da 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -168,6 +168,7 @@ bool mmioAvailable();
+ void quiesceIh(const char *why);
+ // Patch 0028 (-rmbgopfb): the stubs serve the firmware-lit mode (routes, VBL/transaction timer).
+ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++bool dalOn();  // 0248: -rmbdal, Apple's display core
+ void dalDryArm(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);  // 0095
+ uint64_t rmbCtrl4a();  // 0095: the controller enableController saw (kern_start.cpp)
+ bool dalDryIri(uint64_t handle, uint64_t in, uint64_t out);  // 0095: true = PowerPlay IRI call blocked (dry run)
+-- 
+2.50.1 (Apple Git-155)
+
