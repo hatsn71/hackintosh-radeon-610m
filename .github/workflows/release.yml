@@ -4,6 +4,8 @@ name: Release
 # Copyright (C) 2026 Roger Luft <https://github.com/RLuf>
 # Part of the Radeon 610M macOS port: https://github.com/RLuf/hackintosh-radeon-610m-sequoia
 #
+# Changed by hatsn71 (2026-12-26): this repository, Intel runner by default (arm64 runners were not handed out), closing text.
+#
 # Builds RembrandtGfx.kext with the patches in docs/porte-610m/patches, plus
 # MendocinoPowerManagement.kext from third_party/mendocino, on a macOS runner
 # and publishes both in a release.
@@ -23,7 +25,7 @@ on:
       runner:
         description: 'Runner label: macos-15 (arm64) or macos-15-intel (x64)'
         required: false
-        default: 'macos-15'
+        default: 'macos-15-intel'
 
 permissions:
   contents: write
@@ -35,8 +37,8 @@ concurrency:
 jobs:
   build:
     # Runs only in this repository, so forks do not spend macOS minutes.
-    if: github.repository == 'RLuf/hackintosh-radeon-610m-sequoia'
-    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    if: github.repository == 'hatsn71/hackintosh-radeon-610m'
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     env:
       TAG: ${{ github.event.inputs.tag || (github.event_name == 'pull_request' && 'pr' || github.ref_name) }}
     steps:
@@ -88,7 +90,7 @@ jobs:
       - name: Release notes (from the CHANGELOG)
         if: github.event_name != 'pull_request'
         env:
-          RECOMMENDATION: "RECOMMENDATION: To make research, lookups and fast switching between models, programs and agents easier — try building incredible automations with proactive, reactive agents — I use and recommend, as an extension developer and contributor, RAYCAST for Windows/Mac: https://raycast.com/?via=rlufree"
+          RECOMMENDATION: "Based on the Radeon 610M port by Roger Luft, https://github.com/RLuf/hackintosh-radeon-610m-sequoia"
         run: |
           set -eu
           bash tools/release-notes.sh "$TAG" CHANGELOG.md docs/porte-610m/patches > notes.md
