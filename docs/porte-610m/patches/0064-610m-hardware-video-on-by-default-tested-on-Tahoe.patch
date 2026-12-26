@@ -1,0 +1,1275 @@
+From bf959390e49e6085ed60a49fae643ebe4887b7c5 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:48:44 +0700
+Subject: [PATCH 64/71] 610m: hardware video on by default, tested on Tahoe
+
+Replaces -rmbvcn's vcn.cpp (0053, 0055, 0058). Same three steps (firmware for HWLibs, PowerUpVcn /
+PowerUpJpeg, the MMHUB 2.3 table), and what Tahoe needed on top:
+- the MM hub's TLB, L2 and fault setup copied from the GC hub, and its context 0;
+- the codecs go back to VideoToolbox once firmware, power-up and table are all in place;
+- a hang guard: after a VCN hang the jobs are completed by the CPU and the codecs are hidden again.
+On without boot-args, -rmbnovcn turns it off.
+
+Old patches 0055, 0056, 0060 to 0072.
+
+The patches from 0061 on are one feature each. They are cut from one tested tree, so only the whole series builds.
+Numbers above 0060 in code comments ("patch 0151") are those of the old one-step-per-patch series, tag series-0248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ scripts/fw-extract.py           |  11 +-
+ src/RembrandtGfx/disklog.cpp    |  61 ++-
+ src/RembrandtGfx/display.cpp    |  56 ++-
+ src/RembrandtGfx/fw.hpp         |   2 +-
+ src/RembrandtGfx/fw.s           |   1 +
+ src/RembrandtGfx/ipdisc.cpp     |  13 +
+ src/RembrandtGfx/kern_start.cpp |  12 +-
+ src/RembrandtGfx/mmio.cpp       |   3 +-
+ src/RembrandtGfx/probe.cpp      |   1 +
+ src/RembrandtGfx/rmb.hpp        |  32 +-
+ src/RembrandtGfx/smu.cpp        |  19 +-
+ src/RembrandtGfx/vcn.cpp        | 768 +++++++++++++++++++++++---------
+ 12 files changed, 705 insertions(+), 274 deletions(-)
+
+diff --git a/scripts/fw-extract.py b/scripts/fw-extract.py
+index 9f1528b..153f0b6 100644
+--- a/scripts/fw-extract.py
++++ b/scripts/fw-extract.py
+@@ -8,6 +8,8 @@ Sets (file names as Linux requests them):
+   yellow_carp  Rembrandt, Radeon 680M: yellow_carp_{me,pfp,ce,mec,mec2,rlc,sdma,toc,dmcub}.bin  (default)
+   mendocino    Mendocino, Radeon 610M: gc_10_3_7_{me,pfp,ce,mec,mec2,rlc}.bin (gfx_v10_0.c MODULE_FIRMWARE),
+                sdma_5_2_7.bin (sdma_v5_2.c), psp_13_0_8_toc.bin (psp_v13_0.c), dcn_3_1_6_dmcub.bin (amdgpu_dm.c)
++  Both sets also take yellow_carp_vcn.bin (patch 0055, -rmbvcnfw): the discovery table of both chips
++  says VCN 3.1.1, which Linux loads as yellow_carp_vcn.bin (amdgpu_ucode.c); vcn_3_1_2.bin is the same file.
+ 
+ FW-DIR holds the decompressed files. Header layouts follow Linux amdgpu_ucode.h (MIT); payload
+ selection follows amdgpu_ucode_init_single_fw for PSP (front-door) loading. Writes OUT-DIR/<slot>.bin
+@@ -112,11 +114,16 @@ def main():
+     pieces['dmcub'] = b[h['ucode_array_offset_bytes']:h['ucode_array_offset_bytes'] + inst_const]
+     print(f"dmcub v{h['ucode_version']:#x} inst_const {inst_const:#x} bss {bss:#x}")
+ 
+-    # VCN: the payload Linux hands to the PSP for AMDGPU_UCODE_ID_VCN and copies into the VCN's memory
+-    # (amdgpu_vcn.c: fw->data + ucode_array_offset_bytes, ucode_size_bytes).
++    # Patch 0055. VCN (common_firmware_header + ucode, amdgpu_vcn.c): the payload the PSP gets for
++    # AMDGPU_UCODE_ID_VCN, a PSP-signed image ('$PS1' at +0x10). HWLibs' own VCN images
++    # (aucVcn3v0_Firmware, 'ativvaxy_vcn3.dat') have the same layout.
+     b, h = load('vcn')
+     note('vcn', h)
+     pieces['vcn'] = b[h['ucode_array_offset_bytes']:h['ucode_array_offset_bytes'] + h['ucode_size_bytes']]
++    if h['ip_major'] != 3 or pieces['vcn'][0x10:0x14] != b'$PS1':
++        sys.exit(f"fw-extract: {files['vcn']}: not a VCN 3.x PSP image (ip {h['ip_major']}.{h['ip_minor']}, "
++                 f"+0x10 {pieces['vcn'][0x10:0x14]!r})")
++    print(f"vcn v{h['ucode_version']:#x} payload {len(pieces['vcn']):#x}")
+ 
+     need = ('me pfp ce mec mec_jt rlc srlist_cntl srlist_gpm srlist_srm rlc_iram rlc_dram sdma toc dmcub vcn').split()
+     empty = [n for n in need if not pieces.get(n)]
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index cfceafe..f4ecc09 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -27,6 +27,9 @@ struct MsgBuf { int magic, size, bufx, bufr; char *bufc; };
+ MsgBuf **gMsgbufp;
+ 
+ constexpr off_t MaxLog = 32 << 20;
++// Patch 0062: past MaxLog the file is cut to its last KeepLog bytes, not emptied. On 2026-12-15 a frozen
++// boot's log was lost: the file had just passed 32 MB and the next boot emptied it on open.
++constexpr off_t KeepLog = 8 << 20;
+ constexpr const char *LogPath = "/private/var/log/rmb-msgbuf.log";
+ 
+ // Stall detector (bare metal: an NVMe write timeout froze all disk I/O, the kernel kept running
+@@ -61,6 +64,27 @@ void put(vnode_t vp, vfs_context_t ctx, off_t &off, const char *p, int len) {
+ 		off += len - resid;
+ }
+ 
++int findData(mount_t mp, void *arg) {
++	auto sfs = vfs_statfs(mp);
++	if (sfs && !strcmp(sfs->f_mntonname, "/System/Volumes/Data")) {
++		*static_cast<bool *>(arg) = true;
++		return VFS_RETURNED_DONE;
++	}
++	return VFS_RETURNED;
++}
++bool dataMountedFor2s(uint64_t nowNs) {
++	static uint64_t seenAt;
++	if (!seenAt) {
++		bool found = false;
++		vfs_iterate(0, findData, &found);
++		if (!found)
++			return false;
++		seenAt = nowNs;
++		printf("RembrandtGfx: disklog: Data volume mounted at %llu ms, log file opened 2 s later\n", nowNs / 1000000ULL);
++	}
++	return nowNs >= seenAt + 2000000000ULL;
++}
++
+ void diskLogThread(void *, wait_result_t) {
+ 	vfs_context_t ctx = vfs_context_create(nullptr);
+ 	vnode_t vp = nullptr;
+@@ -102,6 +126,14 @@ void diskLogThread(void *, wait_result_t) {
+ 				gSyncDone = req;
+ 				continue;
+ 			}
++			// 0065b: it panicked again at 5.5 s after a forced restart (2026-12-16), so the time alone
++			// is not enough. Also wait until the Data volume is mounted (found by walking the mount
++			// list, no path lookup) and 2 s more; after 40 s open anyway.
++			if (!dataMountedFor2s(nowNs) && nowNs < 40000000000ULL) {
++				gBusyAt = 0;
++				gSyncDone = req;
++				continue;
++			}
+ 			// Fails (EROFS/ENOENT) until the Data volume is mounted over /private/var.
+ 			if (vnode_open(LogPath, O_CREAT | FWRITE, 0644, 0, &vp, ctx)) {
+ 				vp = nullptr;
+@@ -112,12 +144,35 @@ void diskLogThread(void *, wait_result_t) {
+ 			struct vnode_attr va;
+ 			VATTR_INIT(&va);
+ 			VATTR_WANTED(&va, va_data_size);
+-			off = vnode_getattr(vp, &va, ctx) ? MaxLog + 1 : va.va_data_size;
++			bool sized = !vnode_getattr(vp, &va, ctx);
++			off = sized ? static_cast<off_t>(va.va_data_size) : MaxLog + 1;
+ 			if (off > MaxLog) {
+-				off = 0;
++				// Move the last KeepLog bytes to the start (source always above the destination), then cut.
++				off_t kept = 0;
++				constexpr int Chunk = 256 << 10;
++				auto buf = sized ? static_cast<char *>(IOMalloc(Chunk)) : nullptr;
++				for (off_t from = off - KeepLog; buf && kept < KeepLog;) {
++					int n = KeepLog - kept < Chunk ? static_cast<int>(KeepLog - kept) : Chunk, resid = 0;
++					if (vn_rdwr(UIO_READ, vp, buf, n, from + kept, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++					            vfs_context_proc(ctx)) || resid)
++						break;
++					off_t at = kept;
++					put(vp, ctx, at, buf, n);
++					if (at != kept + n)
++						break;
++					kept += n;
++				}
++				if (buf)
++					IOFree(buf, Chunk);
++				if (kept != KeepLog)
++					kept = 0;  // copy failed: empty the file as before
++				off = kept;
+ 				VATTR_INIT(&va);
+-				VATTR_SET(&va, va_data_size, 0);
++				VATTR_SET(&va, va_data_size, static_cast<uint64_t>(kept));
+ 				vnode_setattr(vp, &va, ctx);
++				static const char cut[] = "\n======== disklog: file was over 32 MB, kept its last 8 MB ========\n";
++				if (kept)
++					put(vp, ctx, off, cut, sizeof(cut) - 1);
+ 			}
+ 			static const char sep[] = "\n\n======== disklog: new boot ========\n";
+ 			put(vp, ctx, off, sep, sizeof(sep) - 1);
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index c5a395d..1941b05 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -2452,7 +2452,8 @@ bool isVideoKey(const char *k) {
+ 	       !strcmp(k, "IODVDBundleName");
+ }
+ 
+-OSDictionary *gVideoProps;  // patch 0055: what stripVideoProps took off, kept to be put back
++// Patch 0060: what was stripped, so -rmbvcndecode can give it back once VCN is ready.
++OSDictionary *gHiddenVideo;
+ 
+ unsigned stripVideoProps(IORegistryEntry *accel) {
+ 	unsigned n = 0;
+@@ -2460,10 +2461,9 @@ unsigned stripVideoProps(IORegistryEntry *accel) {
+ 	auto iter = props ? OSCollectionIterator::withCollection(props) : nullptr;
+ 	while (auto key = iter ? OSDynamicCast(OSSymbol, iter->getNextObject()) : nullptr) {
+ 		if (isVideoKey(key->getCStringNoCopy())) {
+-			if (!gVideoProps)
+-				gVideoProps = OSDictionary::withCapacity(8);
+-			if (auto value = gVideoProps ? props->getObject(key) : nullptr)
+-				gVideoProps->setObject(key, value);
++			if (gHiddenVideo)
++				if (auto v = props->getObject(key))
++					gHiddenVideo->setObject(key, v);
+ 			accel->removeProperty(key);
+ 			n++;
+ 		}
+@@ -2474,6 +2474,9 @@ unsigned stripVideoProps(IORegistryEntry *accel) {
+ }
+ 
+ void noVideoEngine(void *, wait_result_t) {
++	static volatile SInt32 running;  // 0060: one thread owns the properties (two call sites start it)
++	if (OSIncrementAtomic(&running))
++		return;
+ 	constexpr uint64_t Timeout = 120ULL * 1000 * 1000 * 1000;
+ 	auto matching = IOService::serviceMatching("AMDRadeonX6000_AMDNavi23GraphicsAccelerator");
+ 	auto accel = matching ? IOService::waitForMatchingService(matching, Timeout) : nullptr;
+@@ -2482,28 +2485,45 @@ void noVideoEngine(void *, wait_result_t) {
+ 		LOG("novcn: no accelerator");
+ 		return;
+ 	}
++	bool decode = vcnDecodeWanted();
++	if (decode)
++		gHiddenVideo = OSDictionary::withCapacity(16);
+ 	LOG("novcn: hid %u hardware video properties (VideoToolbox uses software codecs)", stripVideoProps(accel));
+ 	// The driver may publish more at runtime (engine powerUp); keep them off for the whole boot
+ 	// (patch 0028c: the hang of 26/11 00:23 came at 4 min 08 s, after the old 3 min window):
+ 	// every second for 3 min, then every 5 s.
+-	// Patch 0058: with -rmbvcn alone vcnShowWanted answers yes by itself after its delay; with -rmbvcnask
+-	// it answers the request of patch 0055.
+-	// Patch 0055: with -rmbvcn the properties go back only while they are asked for (vcnShowWanted)
+-	// and every check of vcn.cpp passes (vcnMayShow); the moment one stops passing they are hidden
+-	// again. Without -rmbvcn nothing below changes.
+-	bool shown = false;
++	// Patch 0060 (-rmbvcndecode): hidden first as always, so nothing reaches VCN before the checks. Once
++	// vcnDecodeReady (firmware, vcn_hw_init 0, PowerUpVcn, MM hub table on MMHUB 2.3), the saved
++	// properties go back and are no longer stripped; a VCN hang (vcnHung) hides them again for good.
++	// Not ready 120 s after the accelerator appeared: hidden for the rest of the boot, as without it.
++	bool shown = false, gaveUp = !decode || !gHiddenVideo;
++	char why[200];
+ 	for (int i = 0;; i++) {
+-		IOSleep(rmbVcn() || i < 180 ? 1000 : 5000);
+-		if (rmbVcn() && vcnShowWanted() && vcnMayShow()) {
++		IOSleep(i < 180 ? 1000 : 5000);
++		if (!gaveUp && !shown && vcnDecodeReady(why, sizeof(why))) {
++			unsigned n = 0;
++			auto iter = OSCollectionIterator::withCollection(gHiddenVideo);
++			while (auto key = iter ? OSDynamicCast(OSSymbol, iter->getNextObject()) : nullptr)
++				if (auto v = gHiddenVideo->getObject(key))
++					accel->setProperty(key, v), n++;
++			OSSafeReleaseNULL(iter);
++			shown = n > 0;
++			LOG("vcndecode: VCN ready at +%d s (%s): %u video properties given back to VideoToolbox", i + 1, why, n);
+ 			if (!shown)
+-				LOG("vcn: %u hardware video properties published at +%d s: VideoToolbox sees the hardware codecs",
+-				    restoreVideoProps(accel), i + 1);
+-			shown = true;
++				gaveUp = true;
++		} else if (!gaveUp && !shown && i + 1 >= 120) {
++			vcnDecodeReady(why, sizeof(why));
++			LOG("vcndecode: VCN not ready 120 s after the accelerator (%s): video stays hidden", why);
++			gaveUp = true;
++		}
++		if (shown && vcnHung()) {
++			shown = false, gaveUp = true;
++			LOG("vcndecode: VCN hang reported: %u video properties hidden again (VideoToolbox back to software)",
++			    stripVideoProps(accel));
+ 			continue;
+ 		}
+ 		if (shown)
+-			LOG("vcn: hardware video properties hidden again at +%d s", i + 1);
+-		shown = false;
++			continue;
+ 		if (auto n = stripVideoProps(accel))
+ 			LOG("novcn: hid %u more video properties at +%d s", n, i + 1);
+ 	}
+diff --git a/src/RembrandtGfx/fw.hpp b/src/RembrandtGfx/fw.hpp
+index efb9a60..51937bb 100644
+--- a/src/RembrandtGfx/fw.hpp
++++ b/src/RembrandtGfx/fw.hpp
+@@ -18,7 +18,7 @@ FW_DECL(rlc_dram)
+ FW_DECL(sdma)
+ FW_DECL(toc)
+ FW_DECL(dmcub)
+-FW_DECL(vcn)  // -rmbvcn (vcn.cpp): served to HWLibs as ativvaxy_vcn3_1.dat
++FW_DECL(vcn)  // patch 0055
+ #define FW_SIZE(n) static_cast<uint32_t>(fw_apu_##n##_end - fw_apu_##n)
+ // "set=<name> <slot>=<file>:<ucode version>[/<feature version>]:<file size> ...", NUL-terminated.
+ extern "C" const char fw_apu_manifest[];
+diff --git a/src/RembrandtGfx/fw.s b/src/RembrandtGfx/fw.s
+index 959c5cf..175d744 100644
+--- a/src/RembrandtGfx/fw.s
++++ b/src/RembrandtGfx/fw.s
+@@ -72,6 +72,7 @@ _fw_apu_toc_end:
+ _fw_apu_dmcub:
+ 	.incbin "fw/dmcub.bin"
+ _fw_apu_dmcub_end:
++	// Patch 0055 (-rmbvcnfw): VCN 3.1 image, handed to HWLibs as ativvaxy_vcn3_1.dat.
+ 	.globl _fw_apu_vcn, _fw_apu_vcn_end
+ 	.p2align 8
+ _fw_apu_vcn:
+diff --git a/src/RembrandtGfx/ipdisc.cpp b/src/RembrandtGfx/ipdisc.cpp
+index f90b60a..e891a63 100644
+--- a/src/RembrandtGfx/ipdisc.cpp
++++ b/src/RembrandtGfx/ipdisc.cpp
+@@ -400,6 +400,19 @@ void ipDiscProbe(IOService *svc) {
+ 	probe(svc, false);
+ }
+ 
++// Patch 0056: version and first two bases of instance 0 of hwId in the table read at this boot.
++bool ipDiscGet(uint32_t hwId, uint32_t &major, uint32_t &minor, uint32_t &rev, uint32_t &base0, uint32_t &base1) {
++	for (uint32_t i = 0; i < gIpCount; i++) {
++		auto &ip = gIps[i];
++		if (ip.hw != hwId || ip.inst != 0)
++			continue;
++		major = ip.major, minor = ip.minor, rev = ip.rev;
++		base0 = ip.bases >= 1 ? ip.base[0] : 0, base1 = ip.bases >= 2 ? ip.base[1] : 0;
++		return true;
++	}
++	return false;
++}
++
+ // Stage 3 preflight: is instance 0 of hwId in the table read at this boot, with this version and
+ // these first two base addresses (~0 = don't care)? False when no table passed its checks.
+ bool ipDiscIs(uint32_t hwId, uint32_t major, uint32_t minor, uint32_t rev, uint32_t base0, uint32_t base1) {
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index b7e4e11..280f1e1 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1327,7 +1327,9 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 	if (s2)
+ 		LOG("stage 2: ttl_hw_init and psp_hw_init blocked, firmware and golden hooks not installed");
+ 	else
+-		firmwareRoute(patcher, index, address, size), vcnRouteHWLibs(patcher, index, address, size);
++		firmwareRoute(patcher, index, address, size);
++	if (s3)
++		vcnRoute(patcher, index, address, size);  // patch 0055 (-rmbvcnfw)
+ 	if (s3) {
+ 		// Measurement only (patch 0016); prologues checked position-independent in the 15.8.1 KC.
+ 		KernelPatcher::RouteRequest diag[] {
+@@ -1467,9 +1469,11 @@ static void scanKmods() {
+ 				processHWLibs(*gPatcher, kexts[i].loadIndex, kmod->address, size);
+ 			else if (i == 1)
+ 				processFramebuffer(*gPatcher, kexts[i].loadIndex, kmod->address, size);
+-			else
+-				probeRouteAccel(*gPatcher, kexts[i].loadIndex, kmod->address, size),
+-				vcnRouteAccel(*gPatcher, kexts[i].loadIndex, kmod->address, size);
++			else {
++				probeRouteAccel(*gPatcher, kexts[i].loadIndex, kmod->address, size);
++				if (stage == 3)
++					mmhubRoute(*gPatcher, kexts[i].loadIndex, kmod->address, size);  // patch 0056 (-rmbmmhub23)
++			}
+ 		}
+ 		auto &bl = kexts[BacklightIdx];
+ 		if ((full || gopfbBacklight) && !hooked[BacklightIdx] && !strncmp(kmod->name, bl.id, KMOD_MAX_NAME) &&
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index e86dd70..14aec89 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -92,7 +92,8 @@ static bool vcnMayWrite(uint32_t reg) {
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+-	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !vcnMayWrite(reg)) {  // stages 1-3: only what the stage lists
++	if (rmbProbe() && !stage2MayWrite(reg, value) && !stage3MayWrite(reg) && !gopFlipMayWrite(reg) && !scalerMayWrite(reg) && !hwCursorMayWrite(reg) && !hdmiDdcMayWrite(reg) && !hdmiOutMayWrite(reg) && !dmubLoadMayWrite(reg) && !mirrorMayWrite(reg) &&
++	    !(rmbStage() == 3 && displayGopBlMayWrite(reg)) && !(rmbStage() == 3 && mmCtx0MayWrite(reg))) {  // stages 1-3: only what the stage lists
+ 		static uint32_t dropped;
+ 		if (dropped++ < 40)
+ 			LOG("mmio: stage %u dropped write %x = %x (#%u)", rmbStage(), reg, value, dropped);
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 8b76f83..df76f45 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -49,6 +49,7 @@ uint64_t wrapSdmaReset(uint64_t self, uint64_t ring, uint64_t c, uint64_t d, uin
+ uint64_t wrapResetHardware(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	LOG("hw-reset: resetHardware(%llx)", b);
+ 	auto r = reinterpret_cast<Fn6>(orgResetHardware)(self, b, c, d, e, f);
++	vcnGuardNoteReset(b);  // patch 0070
+ 	syncSdmaAddrConfig("after resetHardware");
+ 	return r;
+ }
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 8ce4ae8..0a65159 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -180,19 +180,25 @@ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, s
+ // GC firmware substitution (Navi 23 microcode descriptors -> embedded Rembrandt images).
+ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ 
+-// Hardware video (vcn.cpp), boot-arg -rmbvcn: VCN firmware for HWLibs, MMHUB 2.3 register table for the
+-// accelerator; smu.cpp powers the VCN and JPEG blocks up when rmbVcn() is set.
+-bool rmbVcn();
+-void vcnRouteHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+-void vcnRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+-// Patch 0055: with -rmbvcn the codecs stay hidden from VideoToolbox until they are asked for at run
+-// time (NVRAM rmb-vcn, set after boot) or at boot (-rmbvcnshow), and only while every check passes.
+-void vcnNotePowerUp(uint32_t respVcn, uint32_t respJpeg);  // smu.cpp: PMFW answers to PowerUpVcn / PowerUpJpeg
+-void vcnNoteWaitHook(bool routed);  // kern_start.cpp: AmdTtlServices::cosWaitForFunc is routed (stage 3)
+-void vcnWaitSeen(uint64_t callback, uint32_t timeoutMs, uint64_t tookMs, uint64_t ret);  // every HWLibs wait (kern_start.cpp)
+-bool vcnShowWanted();  // the request is there and was not there when the boot started
+-bool vcnMayShow();     // every check passed and nothing gave up since; logs the reason once when it turns false
+-extern bool gVcnSelfTestWrite;  // mmio.cpp: lets the one MMHUB write of the self-test through at stages 1-3
++// Patch 0055 (-rmbvcnfw, vcn.cpp): VCN 3.1 firmware for HWLibs ("ativvaxy_vcn3_1.dat") and VCN init logging;
++// the PMFW power-up of VCN/JPEG is in smu.cpp (smuVcnPowered: PowerUpVcn was accepted at this boot).
++void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++bool vcnFwEnabled();
++void vcnStatusLog(const char *why);
++bool smuVcnPowered();
++// Patch 0060 (-rmbvcndecode, vcn.cpp): step 3 of hardware video. noVideoEngine (display.cpp) gives the
++// video properties back only when vcnDecodeReady, and hides them again once vcnHung.
++bool vcnArg(const char *name);  // 0072: a step-6 VCN boot-arg, or on by default when no VCN boot-arg is given
++bool vcnDefaultOn();
++bool vcnDecodeWanted();
++bool vcnDecodeReady(char *why, size_t size);
++bool vcnHung();
++bool mmCtx0MayWrite(uint32_t reg);
++void vcnGuardNoteReset(uint64_t mask);  // 0070: a GPU restart of VCN channels 15-17 arms the hang guard
++// Patch 0056 (-rmbmmhub23, vcn.cpp): the accelerator's MM hub register table (AMDMMHub_2_1_1::fillVMRegisters)
++// moved to MMHUB 2.3 offsets for VM contexts 1-15 and the invalidate engines.
++void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++bool ipDiscGet(uint32_t hwId, uint32_t &major, uint32_t &minor, uint32_t &rev, uint32_t &base0, uint32_t &base1);
+ 
+ // VRAM probes (framebuffer memory size, accelerator AMDHWMemory).
+ void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 9db1c0a..965d07e 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -27,17 +27,9 @@ enum : uint32_t {
+ 	// amdgpu_smu.c:689-692). They return the current clock in MHz in the argument; they change nothing.
+ 	PPSMC_MSG_GetGfxclkFrequency = 0x17,
+ 	PPSMC_MSG_GetFclkFrequency = 0x18,
+-	// Patch 0036 (-rmbgfxrange, EXPERIMENT, not what Linux does at boot): Linux only sends the GFX range
+-	// (SetHardMinGfxClk/SetSoftMaxGfxClk, yellow_carp_ppt.c:947-990) when the DPM level changes, and only
+-	// if GetEnabledSmuFeatures (0x12, arg 0 = low 32 bits) has FEATURE_GFX_DPM_BIT 19 (smu_cmn.c:690-701,
+-	// smu_v13_0_1_pmfw.h:54). Here: read the mask, and only with bit 19 send SetSoftMaxGfxClk(1900 MHz,
+-	// the 610M published max) to lift a possibly low default cap. No hard min. Argument in MHz.
+-	PPSMC_MSG_GetEnabledSmuFeatures = 0x12,
+-	PPSMC_MSG_SetSoftMaxGfxClk = 0x1B,
+-	PPSMC_MSG_SetHardMinGfxClk = 0x1C,
+-	// -rmbvcn (vcn.cpp): smu_v13_0_1_ppsmc.h:51,78, "VCN is power gated by default". Linux sends them
+-	// with argument 0 before it starts the block (yellow_carp_ppt.c, yellow_carp_dpm_set_vcn_enable /
+-	// _set_jpeg_enable); "vcn dpm on is a prerequisite" = FEATURE_VCN_DPM_BIT 11 (smu_v13_0_1_pmfw.h:46).
++	// Patch 0055 (-rmbvcnfw): smu_v13_0_1_ppsmc.h:51/78 ("VCN is power gated by default"). Linux sends both,
++	// argument 0, from smu_hw_init on every APU (amdgpu_smu.c: smu_dpm_set_vcn_enable / _jpeg_enable ->
++	// yellow_carp_dpm_set_vcn_enable / _jpeg_enable, yellow_carp_ppt.c:223-250).
+ 	PPSMC_MSG_PowerUpVcn = 0x07,
+ 	PPSMC_MSG_PowerUpJpeg = 0x22,
+ };
+@@ -49,6 +41,8 @@ bool gSmuClk, gSmuClkWatch, gGfxRange;
+ // temperature. Clocks: the same two PMFW queries as patch 0035.
+ bool gSensors;
+ constexpr uint32_t ThmTconCurTmp = 0x16600;
++bool gVcnPower, gVcnPowered;  // patch 0055 (-rmbvcnfw): send PowerUpVcn/Jpeg; PowerUpVcn accepted
++uint32_t gGfxCap;             // rmbgfxcapbatt=MHz: GFXCLK DPM maximum on battery, 0 = off
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
+ IOLock *gSmuLock;  // patch 0036: the watch thread and the hang path share the MP1 mailbox
+ 
+@@ -290,6 +284,9 @@ void smuExitReset(const char *tag) {
+ 	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), mmioRead(RegResp));
+ }
+ 
++// Patch 0055: the PMFW accepted PowerUpVcn at this boot (vcn.cpp reads VCN status registers only then).
++bool smuVcnPowered() { return gVcnPowered; }
++
+ // Stage 3 preflight: did the PMFW answer GetSmuVersion at this boot?
+ bool smuPmfwOk() { return gPmfwResp == 1 && gPmfwVersion && gPmfwVersion != 0xFFFFFFFF; }
+ 
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 2f6a63b..8d9f076 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -1,270 +1,596 @@
+ //
+-//  vcn.cpp: hardware video (VCN) on the 610M. Everything here runs only with the boot-arg -rmbvcn;
+-//  without it the kext hides the hardware codecs from VideoToolbox (display.cpp, noVideoEngine).
++//  Patch 0055 (-rmbvcnfw), step 1 of hardware video (docs/vcn/RESEARCH.md in the 610M repository).
+ //
+-//  MEASURED on the 82X5, macOS 15.8.5 (24H350), kext label 0043, boot of 2026-12-23:
+-//   - IP discovery: UVD/VCN hw_id 12 v3.1.1, bases 0x7800 0x7E00 0x02403000 (the Navi bases);
+-//     MMHUB hw_id 34 v2.4.0, bases 0x13200 0x1A000 0x02408800.
+-//   - "AMD Error: Firmware ativvaxy_vcn3_1.dat not found in directory, for deviceId 0x000073ff":
+-//     HWLibs maps VCN (3, 1) to that name (_vcn_hwip_to_fw_name_mapping, read by
+-//     _engine_3_0_set_fw_entry_info) and embeds only the VCN 2.0 and 3.0 images.
+-//   - HWLibs' GVM runs _vm_10_3_3_hw_init -> _vm_10_3_1_hw_init -> _mmhub_2_3_0_initialize_registers
+-//     here (GC is presented as 10.3.3), so its own MMHUB programming already uses the 2.3 layout.
+-//   - AMDNavi23Hardware::newMMHub always builds AMDMMHub_2_1_1, whose fillVMRegisters asks for MMHUB
+-//     base segment 0 (0x13200 on this chip) and adds MMHUB 2.0 offsets (0x680 L2_CNTL, 0x6c0
+-//     CONTEXT0_CNTL, 0x6e3 INVALIDATE_ENG0_REQ, 0x6f5 ..._ACK, 0x72b CONTEXT0_PAGE_TABLE_BASE ...).
+-//     On MMHUB 2.3 those registers live in segment 1 (0x1A000) at 0x700 / 0x740 / 0xa01 / 0xa02 /
+-//     0x940 (Linux mmhub_2_3_0_offset.h, yellow_carp_offset.h). The accelerator's VMPT jobs for the
+-//     MM hub therefore write and poll other registers: the invalidate ACK never comes and SDMA0 stays
+-//     in POLL_REGMEM (.gpuRestart of 2026-11-26: "SDMA0: BUSY ... LastCmd: 0x00000008").
+-//  FACT (Linux, drivers/gpu/drm/amd): UVD 3.1.1 loads amdgpu/yellow_carp_vcn.bin
+-//  (amdgpu_ucode.c, amdgpu_ucode_legacy_naming) and runs vcn_v3_0; MMHUB 2.4.0 runs mmhub_v2_3;
+-//  on SMU 13.0.1/13.0.8 the VCN and JPEG blocks are power gated until PPSMC_MSG_PowerUpVcn (0x07) /
+-//  PPSMC_MSG_PowerUpJpeg (0x22), argument 0 (yellow_carp_ppt.c, smu_v13_0_1_ppsmc.h).
++//  The IP discovery table of the 610M (and of the 680M) says VCN 3.1.1, so HWLibs asks its firmware
++//  directory for "ativvaxy_vcn3_1.dat". AMDRadeonHWLibsX6000::populateFirmwareDirectory registers only
++//  aucVcn3v0_Firmware ("ativvaxy_vcn3.dat", Navi 21/23 VCN 3.0) for device type 8 (0x73ff), so the
++//  lookup fails at boot ("AMD Error: Firmware ativvaxy_vcn3_1.dat not found in directory, for deviceId
++//  0x000073ff") and the VCN never gets firmware ("VCN Version"=0 in SWIP_Firmware_Info).
+ //
+-//  What -rmbvcn does:
+-//   1. AmdTtlServices::getFirmware answers "ativvaxy_vcn3_1.dat" with the embedded Yellow Carp VCN
+-//      image (the payload Linux hands to the PSP: the file from ucode_array_offset_bytes on).
+-//   2. AMDMMHub_2_1_1::fillVMRegisters: every register of the table is moved to its MMHUB 2.3 place.
+-//   3. smu.cpp sends PowerUpVcn and PowerUpJpeg in smu_hw_init.
+-//   4. Patch 0055: the codec properties (IOGVA*, IOVARendererID, IODVDBundleName; 8 in the Navi 23
+-//      personality) stay hidden as without -rmbvcn. display.cpp puts them back on request (NVRAM
+-//      rmb-vcn set after the boot, or -rmbvcnshow) while vcnMayShow() holds: firmware handed over,
+-//      214 MMHUB registers moved, PMFW answered 1 to both power-ups, MMHUB answers a CPU flush within
+-//      100 ms, and no _engine_vcn_fw_loaded wait failed.
++//  The .dat images are the PSP-signed payload of the Linux firmware file (bytes from
++//  ucode_array_offset_bytes, '$PS1' at +0x10), so the embedded yellow_carp_vcn.bin payload (fw.s,
++//  scripts/fw-extract.py) is answered for that name when Apple's directory has none.
++//  AMDFirmwareDirectory::getFirmware is wrapped rather than putFirmware called, because the
++//  directory holds at most 2 images per device type.
++//
++//  The VCN power-up the PMFW needs (PowerUpVcn / PowerUpJpeg, as Linux smu_hw_init sends on every
++//  APU) is in smu.cpp. Video stays hidden from VideoToolbox (noVideoEngine) until a later step: this
++//  one only lets the engine get its firmware and start, and logs how far it gets.
+ //
+ 
+ #include "rmb.hpp"
+ #include "fw.hpp"
++#include <libkern/libkern.h>
+ #include <IOKit/IOLib.h>
+-#include <IOKit/IODeviceTreeSupport.h>
+-#include <IOKit/IORegistryEntry.h>
+-#include <libkern/c++/OSData.h>
+-#include <libkern/c++/OSString.h>
++#include <kern/clock.h>
+ 
+ namespace {
+ 
+-// Name HWLibs asks for with VCN hwip (3, 1): _vcn_hwip_to_fw_name_mapping {3, 1, "ativvaxy_vcn3_1.dat"}.
+-const char VcnFwName[] = "ativvaxy_vcn3_1.dat";
+-
+-// _TtlFwInfo as AmdTtlServices::getFirmware (15.8.5, HWLibs +0xb3110) uses it: destination buffer,
+-// its capacity, and the size written (the uncompressed path: memcpy(info->buf, fw->data, fw->size),
+-// info->size = fw->size, return 1). The VCN engine passes a 1 MB buffer (_engine_3_0_get_max_fw_size).
+-struct TtlFwInfo {
+-	void *buf;
+-	uint32_t cap;
++// AMDFirmware (HWLibs, AMDFirmware::initFirmware / createFirmware): +0x00 name, +0x08 size,
++// +0x0C flags, +0x10 data, +0x18 second name (unused by the VCN entries).
++struct AmdFirmware {
++	const char *name;
+ 	uint32_t size;
++	uint32_t flags;
++	const uint8_t *data;
++	const char *name2;
+ };
++static_assert(sizeof(AmdFirmware) == 0x20, "AMDFirmware layout");
+ 
+-// Patch 0055: what each step of the bring-up answered in this boot.
+-bool gFwRouted, gFwServed, gHubRouted, gPowerSeen, gGaveUp, gWaitHooked;
+-uint32_t gHubMoved, gHubKept, gPowerVcn, gPowerJpeg, gFwWaits;
+-int gSelfTest = -1;           // -1 not run, 0 failed, 1 passed
+-uint64_t gFwLoadedCallback;   // HWLibs _engine_vcn_fw_loaded: the callback of the 1 s wait of 2026-11-26
++constexpr const char *VcnFwName = "ativvaxy_vcn3_1.dat";
++constexpr uint32_t VcnFwFlags = 0x300;  // what populateFirmwareDirectory gives ativvaxy_vcn3.dat
++AmdFirmware gVcnFirmware;
++bool gVcnFw;
++uint32_t gServed;
++// Patch 0072: hardware video on by default. Step 6 of installer/vcn-test.sh (-rmbvcnfw -rmbmmhub23
++// -rmbvcndecode -rmbvcnagp -rmbmmhubcfg) decoded H.264/HEVC and encoded H.264 on VCN without a fault or
++// a GPU restart on Tahoe 26.7.3, so with none of these boot-args (and no -rmbnovcn) all five are on.
++// Any one of them given explicitly means the boot-args choose, as before (vcn-test.sh steps 1-6).
++}  // namespace
++static const char *const VcnStepArgs[] {"-rmbvcnfw", "-rmbmmhub23", "-rmbvcndecode", "-rmbvcnagp", "-rmbmmhubcfg"};
++bool vcnDefaultOn() {
++	static int cached = -1;
++	if (cached < 0) {
++		bool explicitArgs = false;
++		for (auto a : VcnStepArgs)
++			explicitArgs |= checkKernelArgument(a);
++		cached = !explicitArgs && !checkKernelArgument("-rmbnovcn");
++	}
++	return cached;
++}
++bool vcnArg(const char *name) { return checkKernelArgument(name) || vcnDefaultOn(); }
++namespace {
+ 
+-mach_vm_address_t orgGetFirmware;
+-uint64_t wrapGetFirmware(void *self, const char *name, TtlFwInfo *info) {
+-	if (name && info && !strcmp(name, VcnFwName)) {
+-		uint32_t n = FW_SIZE(vcn);
+-		if (!info->buf || info->cap < n) {
+-			LOG("vcn: getFirmware(%s): buffer %s, capacity %#x, image %#x bytes: not served", name,
+-			    info->buf ? "present" : "missing", info->cap, n);
+-			return 0;
+-		}
+-		lilu_os_memcpy(info->buf, fw_apu_vcn, n);
+-		info->size = n;
+-		gFwServed = true;
+-		LOG("vcn: getFirmware(%s): served the embedded image, %#x bytes (capacity %#x)", name, n, info->cap);
+-		return 1;
++bool gVcnDecode;  // -rmbvcndecode (0060); declared here for the 0061 probes
++
++// Patch 0061 (-rmbmmctx0, needs -rmbvcndecode): MM hub VM context 0 from the GC hub's, before a VCN queue
++// starts. 0056 left context 0 of the accelerator's MM hub table on Navi offsets, so whatever Apple
++// programs there after HWLibs' init lands on other registers. Copied only when the GC hub's context 0
++// maps the VCN stack window that faulted (0x400010000) and the MM hub's does not; then MM TLB for
++// vmid 0 is invalidated on engine 17 with its semaphore (Linux gmc_v10_0_flush_vm_hub). The MM hub's
++// other client, the display, reads through the FB aperture, which is not translated in vmid 0.
++bool gMmCtx0, gMmAgp;
++}  // namespace
++// mmio.cpp's stage 3 write rules do not cover the MM hub (0x1A000+): let exactly these through.
++bool gMmHubCfg;  // patch 0069 (-rmbmmhubcfg)
++bool mmCtx0MayWrite(uint32_t reg) {
++	bool eng17 = reg >= 0x1AA88 && reg <= 0x1AA8A;
++	bool cfg = reg == 0x1A8F3 || (reg >= 0x1A700 && reg <= 0x1A702) || reg == 0x1A708 || reg == 0x1A709;
++	return (gMmCtx0 && (reg == 0x1A740 || (reg >= 0x1A940 && reg <= 0x1A945) || eng17)) ||
++	       (gMmAgp && ((reg >= 0x1A8EE && reg <= 0x1A8F1) || eng17)) || (gMmHubCfg && (cfg || eng17));
++}
++namespace {
++// MM TLB invalidate for vmid 0 on engine 17 with its semaphore (Linux gmc_v10_0_flush_vm_hub). REQ:
++// PER_VMID bit 0, FLUSH_TYPE 0, INVALIDATE_L2_PTES/L2_PDE0/1/2/L1_PTES (bits 19-23).
++bool mmInvalidateVmid0(bool &sem) {
++	constexpr uint32_t M = 0x1A000, Sem = 0xa00 + 8 * 17, Req = Sem + 1, Ack = Sem + 2;
++	sem = false;
++	for (int i = 0; i < 100000 && !sem; i++)
++		sem = mmioRead(M + Sem) & 1;
++	mmioWrite(M + Req, 1u | (0x1Fu << 19));
++	bool ack = false;
++	for (int i = 0; i < 100000 && !ack; i++)
++		ack = mmioRead(M + Ack) & 1;
++	mmioWrite(M + Sem, 0);
++	return ack;
++}
++
++// Patch 0063 (-rmbvcnagp, needs -rmbvcndecode): the MM hub's AGP aperture over the VRAM carve-out's
++// physical range, identity-mapped, once, before the first VCN queue starts. The kext sends SETUP_TMR as
++// Linux does for PSP 13.0.8 (virt_phy_addr = 1, the TMR's system physical address), and in DPG indirect
++// mode the PSP fills the VCPU's firmware and stack windows itself (0062: HWLibs' SRAM leaves
++// UVD_LMI_VCPU_CACHE_64BIT_BAR and CACHE1 at 0, as Linux does). On an APU Linux reaches such physical
++// addresses through the AGP aperture (mmhub_v2_3_init_system_aperture_regs); here it was off (BOT
++// 0xffffff > TOP 0), so those windows went through VM context 0 and faulted. Range: MMMC_VM_FB_OFFSET
++// (the carve-out's physical base) for the size of FB_LOCATION; AGP_BOT = AGP_BASE = that base >> 24, so
++// MC == physical. SYSTEM_APERTURE_LOW comes down to the base so the aperture covers it (Linux: min of
++// fb_start and agp_start). Then vmid 0 is invalidated. The display reads the FB aperture, not changed.
++// Patch 0069 (-rmbmmhubcfg). 0068 at boot: HWLibs drives the MM hub as MMHUB 2.1 on other offsets,
++// so MMHUB 2.3's hub-wide setup is the power-on one, unlike the GC hub HWLibs did program:
++//   MX_L1_TLB_CNTL  MM 1d19 GC 1d59  (MM lacks ENABLE_ADVANCED_DRIVER_MODEL, bit 6; Linux sets it)
++//   L2_CNTL         MM c0601 GC c0603 (MM lacks ENABLE_L2_FRAGMENT_PROCESSING)
++//   L2_CNTL3        MM 80100007 GC 80120007 (MM L2_CACHE_BIGK_FRAGMENT_SIZE 0, GC 4)
++//   PF_CNTL / CNTL2 MM 3ffffffc / a0000 GC 1ffc / 0 (MM: retry-fault interrupts for every client)
++// Once, before the first VCN queue starts: copy those five registers from the GC hub (what HWLibs
++// meant for both hubs), then invalidate all L1 TLBs and the L2 cache (L2_CNTL2 bits 0-1) and vmid 0.
++void mmHubCfgMirror(uint32_t call) {
++	static bool done;
++	if (!gMmHubCfg || !gVcnDecode || done)
++		return;
++	done = true;
++	constexpr uint32_t M = 0x1A000, G = 0x1260;
++	struct Pair {
++		const char *name;
++		uint32_t mm, gc;
++	} const pairs[] {{"L1_TLB", 0x8f3, 0x1703}, {"L2_CNTL", 0x700, 0x15bc}, {"L2_CNTL3", 0x702, 0x15be}, {"PF_CNTL", 0x708, 0x15c4},
++	                 {"PF_CNTL2", 0x709, 0x15c5}};
++	char buf[400];
++	int o = 0;
++	for (auto &p : pairs) {
++		uint32_t before = mmioRead(M + p.mm), want = mmioRead(G + p.gc);
++		if (before != want)
++			mmioWrite(M + p.mm, want);
++		o += snprintf(buf + o, sizeof(buf) - static_cast<size_t>(o), " %s %x->%x", p.name, before, mmioRead(M + p.mm));
+ 	}
+-	return reinterpret_cast<uint64_t (*)(void *, const char *, TtlFwInfo *)>(orgGetFirmware)(self, name, info);
++	mmioWrite(M + 0x701, mmioRead(M + 0x701) | 3u);  // INVALIDATE_ALL_L1_TLBS | INVALIDATE_L2_CACHE
++	bool sem, ack = mmInvalidateVmid0(sem);
++	LOG("mmhubcfg: start_queue #%u: MM hub setup copied from the GC hub:%s; L1/L2 invalidated, eng17 sem %s ack %s", call, buf,
++	    sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
+ }
+ 
+-// MMHUB 2.0 register offset (Linux mmhub_2_0_0_offset.h, base index 0) -> the same register on
+-// MMHUB 2.3 (mmhub_2_3_0_offset.h, base index 1). Only the registers AMDMMHub_2_1_1::fillVMRegisters
+-// puts in its table; anything else returns false.
+-bool mmhub20to23(uint32_t o, uint32_t &n) {
+-	if (o == 0x873)  // MMMC_VM_MX_L1_TLB_CNTL
+-		n = 0x8f3;
+-	else if ((o >= 0x680 && o <= 0x682) || (o >= 0x688 && o <= 0x68e) || o == 0x698)
+-		n = o + 0x80;  // MMVM_L2_CNTL/2/3, L2_PROTECTION_FAULT_CNTL..ADDR_HI32, L2_CNTL4
+-	else if (o >= 0x6c0 && o <= 0x6cf)  // MMVM_CONTEXTn_CNTL
+-		n = 0x740 + (o - 0x6c0);
+-	else if (o >= 0x6d1 && o <= 0x6e2)  // MMVM_INVALIDATE_ENGn_SEM
+-		n = 0xa00 + 8 * (o - 0x6d1);
+-	else if (o >= 0x6e3 && o <= 0x6f4)  // MMVM_INVALIDATE_ENGn_REQ
+-		n = 0xa01 + 8 * (o - 0x6e3);
+-	else if (o >= 0x6f5 && o <= 0x706)  // MMVM_INVALIDATE_ENGn_ACK
+-		n = 0xa02 + 8 * (o - 0x6f5);
+-	else if (o >= 0x707 && o <= 0x72a)  // MMVM_INVALIDATE_ENGn_ADDR_RANGE_LO32/HI32
+-		n = 0xa03 + 8 * ((o - 0x707) / 2) + ((o - 0x707) & 1);
+-	else if (o >= 0x72b && o <= 0x74a)  // MMVM_CONTEXTn_PAGE_TABLE_BASE_ADDR_LO32/HI32
+-		n = 0x940 + 8 * ((o - 0x72b) / 2) + ((o - 0x72b) & 1);
+-	else if (o >= 0x74b && o <= 0x76a)  // MMVM_CONTEXTn_PAGE_TABLE_START_ADDR_LO32/HI32
+-		n = 0x942 + 8 * ((o - 0x74b) / 2) + ((o - 0x74b) & 1);
+-	else if (o >= 0x76b && o <= 0x78a)  // MMVM_CONTEXTn_PAGE_TABLE_END_ADDR_LO32/HI32
+-		n = 0x944 + 8 * ((o - 0x76b) / 2) + ((o - 0x76b) & 1);
+-	else
+-		return false;
+-	return true;
++void mmAgpCarve(uint32_t call) {
++	static bool done;
++	if (!gMmAgp || !gVcnDecode || done)
++		return;
++	done = true;
++	constexpr uint32_t M = 0x1A000;
++	auto m = [](uint32_t o) { return mmioRead(M + o); };
++	uint32_t top = m(0x8ee), bot = m(0x8ef), base = m(0x8f0), low = m(0x8f1), high = m(0x8f2);
++	uint32_t fbOff = m(0x8d7) & 0xffffff, fbBase = m(0x8ec) & 0xffffff, fbTop = m(0x8ed) & 0xffffff;
++	if (bot <= top || !fbOff || fbTop < fbBase) {
++		LOG("vcnagp: start_queue #%u: AGP top/bot/base %x/%x/%x, FB offset %x location %x-%x: AGP already on or no carve-out, left alone",
++		    call, top, bot, base, fbOff, fbBase, fbTop);
++		return;
++	}
++	uint32_t newTop = fbOff + (fbTop - fbBase), newLow = fbOff << 6 < low ? fbOff << 6 : low;
++	mmioWrite(M + 0x8f0, fbOff);
++	mmioWrite(M + 0x8ef, fbOff);
++	mmioWrite(M + 0x8ee, newTop);
++	mmioWrite(M + 0x8f1, newLow);
++	bool sem, ack = mmInvalidateVmid0(sem);
++	LOG("vcnagp: start_queue #%u: AGP top/bot/base %x/%x/%x -> %x/%x/%x (physical %llx-%llx identity), system aperture %x-%x -> %x-%x; "
++	    "invalidate eng17 sem %s ack %s", call, top, bot, base, m(0x8ee), m(0x8ef), m(0x8f0), (uint64_t)fbOff << 24,
++	    ((uint64_t)(newTop + 1) << 24) - 1, low, high, m(0x8f1), m(0x8f2), sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
+ }
+ 
+-// AMD_GFX10_VM_REGS_PER_HUB as AMDMMHub_2_1_1::fillVMRegisters (15.8.5, AMDRadeonX6000 +0x9ecce) fills
+-// it: 12 hub registers, 16 contexts of 7 and 18 invalidation engines of 5, all dword register
+-// indices; 0x358 bytes (AMDGFX10VMM::fillVMRegisters keeps the GC table at +0xba0 and the MM one at
+-// +0xef8 of a 0x6b0-byte block).
+-constexpr size_t MmHubTableWords = 0x358 / 4;
+-constexpr uint32_t MmHub23Base = 0x1A000;  // MMHUB_BASE__INST0_SEG1 (yellow_carp_offset.h; this chip's discovery)
+-
+-mach_vm_address_t orgMmHubFill;
+-uint64_t wrapMmHubFill(void *self, uint32_t *regs) {
+-	auto r = reinterpret_cast<uint64_t (*)(void *, uint32_t *)>(orgMmHubFill)(self, regs);
+-	if (!(r & 0xFF) || !regs)
+-		return r;
+-	// regs[0] = base + 0x873 and regs[1] = base + 0x680: both must give the same base.
+-	uint32_t base = regs[0] - 0x873;
+-	if (regs[1] - 0x680 != base) {
+-		LOG("vcn: MMHUB table: first entries %x %x are not base+0x873 / base+0x680, table left as Apple filled it",
+-		    regs[0], regs[1]);
++void mmCtx0Mirror(uint32_t call) {
++	if (!gMmCtx0 || !gVcnDecode)
++		return;
++	constexpr uint32_t G = 0x1260, M = 0x1A000;
++	auto g = [](uint32_t o) { return mmioRead(G + o); };
++	auto m = [](uint32_t o) { return mmioRead(M + o); };
++	// GC (gc_10_3_0): CONTEXT0_CNTL 0x15fc, PT_BASE 0x1667/8, START 0x1687/8, END 0x16a7/8.
++	// MM (mmhub_2_3_0): CONTEXT0_CNTL 0x740, PT_BASE 0x940/1, START 0x942/3, END 0x944/5.
++	uint64_t gs = (uint64_t)g(0x1688) << 32 | g(0x1687), ge = (uint64_t)g(0x16a8) << 32 | g(0x16a7);
++	uint64_t ms = (uint64_t)m(0x943) << 32 | m(0x942), me = (uint64_t)m(0x945) << 32 | m(0x944);
++	constexpr uint64_t Page = 0x400010000ULL >> 12;
++	bool gcHas = (g(0x15fc) & 1) && Page >= gs && Page <= ge, mmHas = (m(0x740) & 1) && Page >= ms && Page <= me;
++	if (!gcHas || mmHas) {
++		if (call <= 4)
++			LOG("mmctx0: start_queue #%u: GC ctx0 %llx-%llx %s, MM ctx0 %llx-%llx %s: not copied", call, gs, ge,
++			    gcHas ? "maps 0x400010000" : "does not map 0x400010000", ms, me, mmHas ? "maps it" : "does not");
++		return;
++	}
++	uint32_t before[7] {m(0x740), m(0x940), m(0x941), m(0x942), m(0x943), m(0x944), m(0x945)};
++	mmioWrite(M + 0x940, g(0x1667)), mmioWrite(M + 0x941, g(0x1668));
++	mmioWrite(M + 0x942, g(0x1687)), mmioWrite(M + 0x943, g(0x1688));
++	mmioWrite(M + 0x944, g(0x16a7)), mmioWrite(M + 0x945, g(0x16a8));
++	mmioWrite(M + 0x740, g(0x15fc));
++	bool sem, ack = mmInvalidateVmid0(sem);
++	LOG("mmctx0: start_queue #%u: MM ctx0 cntl/base/start/end %x %x_%x %x_%x %x_%x -> GC's %x %x_%x %x_%x %x_%x; invalidate eng17 sem %s ack %s",
++	    call, before[0], before[2], before[1], before[4], before[3], before[6], before[5], m(0x740), m(0x941), m(0x940), m(0x943),
++	    m(0x942), m(0x945), m(0x944), sem ? "taken" : "NOT taken", ack ? "ok" : "MISSING");
++}
++
++// VCN 3.x registers (vcn_3_0_0_offset.h, BASE_IDX 1 = discovery base 0x7E00 on the 610M and Navi 23).
++constexpr uint32_t VcnBase1 = 0x7E00;
++constexpr uint32_t UvdPgfsmStatus = VcnBase1 + 0x0001, UvdPowerStatus = VcnBase1 + 0x0004,
++                   UvdStatus = VcnBase1 + 0x0080, UvdVcpuCntl = VcnBase1 + 0x0156;
++
++// AMDFirmwareDirectory::getFirmware(this, _AMD_DEVICE_TYPE, const char *name) -> AMDFirmware *
++mach_vm_address_t orgGetFirmware;
++uint64_t wrapGetFirmware(uint64_t dir, uint64_t type, uint64_t name, uint64_t d, uint64_t e, uint64_t f) {
++	auto r = reinterpret_cast<Fn6>(orgGetFirmware)(dir, type, name, d, e, f);
++	auto n = reinterpret_cast<const char *>(name);
++	if (r || !n || strcmp(n, VcnFwName))
+ 		return r;
++	gServed++;
++	if (gServed <= 4)
++		LOG("vcnfw: getFirmware(type %llu, %s): not in Apple's directory, answering the embedded VCN 3.1 image "
++		    "(%#x bytes, flags %#x)%s", type & 0xFFFFFFFF, n, gVcnFirmware.size, gVcnFirmware.flags,
++		    gServed == 4 ? "; further requests not logged" : "");
++	return reinterpret_cast<uint64_t>(&gVcnFirmware);
++}
++
++// Wrappers around HWLibs' VCN init and queue start: the return value (vcnDecodeReady wants vcn_hw_init's) and, before
++// the queue starts (HWLibs starts it on demand, not at init), what the MM hub needs. Only failures are logged.
++mach_vm_address_t org_vcn_hw_init, org_vcn_start_queue;
++volatile uint32_t last_vcn_hw_init = 0xffffffff;
++uint64_t wrap_vcn_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	auto r = reinterpret_cast<Fn6>(org_vcn_hw_init)(a, b, c, d, e, f);
++	last_vcn_hw_init = static_cast<uint32_t>(r);
++	if (last_vcn_hw_init) {
++		LOG("vcnfw: vcn_hw_init = %x", last_vcn_hw_init);
++		vcnStatusLog("after vcn_hw_init");
++	}
++	return r;
++}
++uint64_t wrap_vcn_start_queue(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	static uint32_t calls, fails;
++	uint32_t i = ++calls;
++	mmHubCfgMirror(i), mmAgpCarve(i), mmCtx0Mirror(i);
++	auto r = reinterpret_cast<Fn6>(org_vcn_start_queue)(a, b, c, d, e, f);
++	if (static_cast<uint32_t>(r) && fails++ < 8) {
++		LOG("vcnfw: vcn_start_queue #%u = %llx", i, r & 0xFFFFFFFF);
++		vcnStatusLog("after vcn_start_queue");
+ 	}
+ 	return r;
+ }
+ 
+-// MMHUB 2.3 answers a TLB flush requested by the CPU: the question the accelerator's page-table jobs
+-// put to it through SDMA0 (POLL_REGMEM on INVALIDATE_ENGn_ACK, no end if the hub does not answer),
+-// asked here with a 100 ms limit. Engine 17 and the request word are the ones Linux uses for its own
+-// CPU flushes (gmc_v10_0_flush_vm_hub, mmhub_v2_3_get_invalidate_req: VMID 0, flush type 0, L1 PTEs
+-// and L2 PTE/PDE0/PDE1/PDE2). Also reads the VCN power registers (vcn_3_0_0_offset.h, VCN segment 1
+-// at 0x7E00 on this chip), for the log.
+-bool selfTest() {
+-	constexpr uint32_t Hub = MmHub23Base, Req = Hub + 0xa89, Ack = Hub + 0xa8a, Vcn = 0x7E00, Word = 0x00f80001;
+-	uint32_t l2 = mmioRead(Hub + 0x700), ctx0 = mmioRead(Hub + 0x740), ackBefore = mmioRead(Ack);
+-	gVcnSelfTestWrite = true;
+-	mmioWrite(Req, Word);
+-	gVcnSelfTestWrite = false;
+-	uint32_t back = mmioRead(Req), ack = 0, us = 0;
+-	for (; us < 100000; us += 10) {
+-		ack = mmioRead(Ack);
+-		if (ack != 0xFFFFFFFF && (ack & 1))
+-			break;
+-		IODelay(10);
++// Patch 0060 (-rmbvcndecode), step 3 of hardware video: show the video engine to VideoToolbox only on a
++// boot where steps 1 and 2 worked, and hide it again the moment Apple's driver reports a VCN hang.
++bool gTdrRouted, gHangRouted;
++volatile bool gVcnHung;
++void vcnGuardArm(const char *who);
++volatile bool gMmhubRemapped;
++mach_vm_address_t orgVcnTdr, orgVcnHangDump;
++uint64_t wrapVcnTdr(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (!gVcnHung)
++		LOG("vcndecode: HWLibs vcn_notify_tdr: VCN timed out, video hidden from VideoToolbox again");
++	gVcnHung = true;
++	vcnGuardArm("vcn_notify_tdr");
++	vcnStatusLog("vcn_notify_tdr");
++	return reinterpret_cast<Fn6>(orgVcnTdr)(a, b, c, d, e, f);
++}
++uint64_t wrapVcnHangDump(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (!gVcnHung)
++		LOG("vcndecode: AMDVCN3HWEngine::dumpEngineHangState: VCN hang, video hidden from VideoToolbox again");
++	gVcnHung = true;
++	vcnGuardArm("dumpEngineHangState");
++	vcnStatusLog("dumpEngineHangState");
++	return reinterpret_cast<Fn6>(orgVcnHangDump)(a, b, c, d, e, f);
++}
++
++// Patch 0064: VCN hang guard (-rmbvcndecode). On 2026-12-15 (step 5) the first decode job hung VCN.
++// Apple's GPU restart stops the VCN queue (vcn_stop_queue) but never starts it again, then replays the
++// pending job into it (AMDAccelChannel::resetHardwareAndReplay; the guilty task's IBs become empty, but
++// its fence still needs VCN). The fence never lands, so the restart repeated every ~7 s until the
++// machine froze. Once a VCN hang is reported, a thread plays VCN's part instead: for each VCN channel
++// it writes the last submitted HW timestamp into the channel's fence memory, as VCN's fence packet
++// would. Apple's own polling (waitForTimestamp, SWScheduler::checkTimestamps) then sees the jobs done.
++// AMDHWChannel layout (Tahoe 26.7.3 AMDRadeonX6000): +0x80 last submitted HW timestamp
++// (getCommandSubmitTimestamp = +0x80 + 1), +0x84 last read (getCommandLastReadTimestamp), +0xc0 CPU
++// pointer to the fence dword (timestampUpdated reads it), +0xc8 its GPU address (initializeFence).
++// Channels are learned from AMDVCN2DecChannel / AMDVCN3UnifiedChannel::commitIndirectCommandBuffer.
++// Patch 0070: also AMDVCN2EncChannel::commitIndirectCommandBuffer (VCN0Enc, and VCN0EncLLQ, whose class
++// AMDVCN2EncLLQChannel inherits it), same AMDHWChannel fields (initializeFence reads +0xc8). Encode is
++// offered to apps with gvaForceAMDKE (Chrome lists a hardware H.264 encoder) but was never tested, so
++// an encode hang must not loop either. And a second trigger: Apple's GPU restart resets a channel set
++// as a mask of 1 << HW channel (resetAndReplay: shl by the channel's HW index); VCN0Dec / VCN0Enc /
++// VCN0EncLLQ are HW channels 15 / 16 / 17 (gpuRestart report), so resetHardware with any of
++// 0x38000 arms the guard even if neither vcn_notify_tdr nor dumpEngineHangState runs.
++constexpr unsigned MaxVcnCh = 6;
++uint8_t *volatile gVcnCh[MaxVcnCh];
++volatile bool gVcnGuard, gVcnGuardArmed;
++mach_vm_address_t orgVcnCommitDec, orgVcnCommitUni;
++using Fn2 = uint64_t (*)(uint64_t, uint64_t);
++
++bool kernelPtr(uint64_t p) { return p >= 0xffffff8000000000ULL && !(p & 3); }
++
++void vcnNoteChannel(uint64_t self, const char *cls) {
++	auto ch = reinterpret_cast<uint8_t *>(self);
++	for (unsigned i = 0; i < MaxVcnCh; i++) {
++		if (gVcnCh[i] == ch)
++			return;
++		if (!gVcnCh[i] && OSCompareAndSwapPtr(nullptr, ch, reinterpret_cast<void *volatile *>(&gVcnCh[i]))) {
++			uint64_t fp = *reinterpret_cast<uint64_t *>(ch + 0xc0);
++			LOG("vcnguard: channel #%u %s %p: submitted %x, read %x, fence %s %x, fence GPU %llx", i, cls, ch,
++			    *reinterpret_cast<uint32_t *>(ch + 0x80), *reinterpret_cast<uint32_t *>(ch + 0x84),
++			    kernelPtr(fp) ? "at" : "NOT a kernel pointer", kernelPtr(fp) ? *reinterpret_cast<volatile uint32_t *>(fp) : 0,
++			    *reinterpret_cast<uint64_t *>(ch + 0xc8));
++			return;
++		}
+ 	}
+-	bool ok = us < 100000 && back == Word && l2 != 0xFFFFFFFF && (l2 & 1);
+-	LOG("vcn: self-test: MMHUB 2.3 L2_CNTL %x CONTEXT0_CNTL %x; ENG17 REQ %x written, reads %x; ACK %x before, %x after %u us: %s",
+-	    l2, ctx0, Word, back, ackBefore, ack, us, ok ? "the hub answers the flush" : "NO answer within 100 ms");
+-	LOG("vcn: self-test: UVD_PGFSM_CONFIG %x PGFSM_STATUS %x POWER_STATUS %x UVD_STATUS %x", mmioRead(Vcn + 0x0),
+-	    mmioRead(Vcn + 0x1), mmioRead(Vcn + 0x4), mmioRead(Vcn + 0x80));
+-	return ok;
++}
++uint64_t wrapVcnCommitDec(uint64_t self, uint64_t info) {
++	vcnNoteChannel(self, "VCN2Dec");
++	return reinterpret_cast<Fn2>(orgVcnCommitDec)(self, info);
++}
++mach_vm_address_t orgVcnCommitEnc;
++uint64_t wrapVcnCommitEnc(uint64_t self, uint64_t info) {
++	vcnNoteChannel(self, "VCN2Enc");
++	return reinterpret_cast<Fn2>(orgVcnCommitEnc)(self, info);
++}
++uint64_t wrapVcnCommitUni(uint64_t self, uint64_t info) {
++	vcnNoteChannel(self, "VCN3Unified");
++	return reinterpret_cast<Fn2>(orgVcnCommitUni)(self, info);
+ }
+ 
+-// -1: absent; otherwise the first byte of the NVRAM variable.
+-int nvramValue(const char *name) {
+-	int r = -1;
+-	auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+-	auto p = opts ? opts->copyProperty(name) : nullptr;
+-	if (auto d = OSDynamicCast(OSData, p))
+-		r = d->getLength() ? *static_cast<const uint8_t *>(d->getBytesNoCopy()) : 0;
+-	else if (auto str = OSDynamicCast(OSString, p))
+-		r = static_cast<uint8_t>(str->getChar(0));
+-	else if (p)
+-		r = 0;
+-	OSSafeReleaseNULL(p);
+-	OSSafeReleaseNULL(opts);
+-	return r;
++// One pass: complete every VCN job submitted but not fenced. Returns how many channels it moved.
++unsigned vcnGuardPass(unsigned &logged) {
++	unsigned moved = 0;
++	for (unsigned i = 0; i < MaxVcnCh; i++) {
++		auto ch = gVcnCh[i];
++		if (!ch)
++			continue;
++		uint64_t fp = *reinterpret_cast<uint64_t *>(ch + 0xc0);
++		if (!kernelPtr(fp))
++			continue;
++		auto fence = reinterpret_cast<volatile uint32_t *>(fp);
++		uint32_t sub = *reinterpret_cast<volatile uint32_t *>(ch + 0x80), cur = *fence;
++		auto ahead = static_cast<int32_t>(sub - cur);
++		if (ahead <= 0)
++			continue;
++		if (ahead > 0x10000) {  // not a timestamp pair: leave it alone
++			if (logged++ < 8)
++				LOG("vcnguard: channel #%u fence %x vs submitted %x: too far apart, not touched", i, cur, sub);
++			continue;
++		}
++		*fence = sub;
++		moved++;
++		if (logged++ < 32)
++			LOG("vcnguard: channel #%u fence %x -> %x (submitted), %d job(s) completed for the hung VCN", i, cur, sub, ahead);
++	}
++	return moved;
++}
++
++void vcnGuardThread(void *, wait_result_t) {
++	unsigned logged = 0, passes = 0, total = 0;
++	LOG("vcnguard: armed: VCN jobs left after the hang are completed by the CPU from now on");
++	for (;;) {
++		total += vcnGuardPass(logged);
++		if ((++passes % 600) == 0 && total)
++			LOG("vcnguard: %u fence write(s) so far", total);
++		IOSleep(100);
++	}
++}
++
++void vcnGuardArm(const char *who) {
++	if (!gVcnGuard || gVcnGuardArmed)
++		return;
++	gVcnGuardArmed = true;
++	unsigned n = 0;
++	for (unsigned i = 0; i < MaxVcnCh; i++)
++		n += gVcnCh[i] != nullptr;
++	LOG("vcnguard: VCN hang reported by %s, %u VCN channel(s) known: arming", who, n);
++	thread_t t;
++	if (kernel_thread_start(vcnGuardThread, nullptr, &t) == KERN_SUCCESS)
++		thread_deallocate(t);
++	else
++		LOG("vcnguard: thread NOT started");
+ }
+ 
+ }  // namespace
+ 
+-void vcnNoteWaitHook(bool routed) {
+-	gWaitHooked = routed;
++// Patch 0070: Apple's resetHardware mask is 1 << HW channel; 15-17 are VCN0Dec, VCN0Enc, VCN0EncLLQ.
++void vcnGuardNoteReset(uint64_t mask) {
++	if (!(mask & 0x38000) || !gVcnGuard)
++		return;
++	if (!gVcnHung)
++		LOG("vcndecode: resetHardware(%llx) resets a VCN channel: VCN hang, video hidden from VideoToolbox again", mask);
++	gVcnHung = true;
++	vcnGuardArm("resetHardware");
++}
++
++bool vcnFwEnabled() { return gVcnFw; }
++bool vcnDecodeWanted() { return gVcnDecode; }
++bool vcnHung() { return gVcnHung; }
++// Every piece steps 1 and 2 proved on the hardware, measured again at this boot.
++bool vcnDecodeReady(char *why, size_t size) {
++	bool fw = gVcnFw && gServed > 0, hw = last_vcn_hw_init == 0, pwr = smuVcnPowered(), mm = gMmhubRemapped;
++	snprintf(why, size, "firmware %s, vcn_hw_init %x, PowerUpVcn %s, MM hub table %s, hang hooks %s/%s", fw ? "served" : "NOT served",
++	         last_vcn_hw_init, pwr ? "accepted" : "NOT accepted", mm ? "on MMHUB 2.3" : "NOT remapped", gTdrRouted ? "tdr" : "-",
++	         gHangRouted ? "dump" : "-");
++	return gVcnDecode && fw && hw && pwr && mm && !gVcnHung;
+ }
+ 
+-void vcnNotePowerUp(uint32_t respVcn, uint32_t respJpeg) {
+-	gPowerSeen = true;
+-	gPowerVcn = respVcn;
+-	gPowerJpeg = respJpeg;
++// PGFSM and POWER_STATUS are the VCN power controller's own registers, readable while the engine is
++// gated (Linux polls them to ungate). UVD_STATUS and VCPU_CNTL only once our PowerUpVcn was accepted.
++void vcnStatusLog(const char *why) {
++	if (smuVcnPowered())
++		LOG("vcnfw: %s: PGFSM_STATUS %x POWER_STATUS %x UVD_STATUS %x VCPU_CNTL %x", why, mmioRead(UvdPgfsmStatus),
++		    mmioRead(UvdPowerStatus), mmioRead(UvdStatus), mmioRead(UvdVcpuCntl));
++	else
++		LOG("vcnfw: %s: PGFSM_STATUS %x POWER_STATUS %x (VCN not powered up by us)", why, mmioRead(UvdPgfsmStatus),
++		    mmioRead(UvdPowerStatus));
+ }
+ 
+-// Every HWLibs wait passes here. The one that matters is _engine_vcn_fw_loaded: on 2026-11-26 it ran
+-// out its 1000 ms (ret 4) and the GPU did not complete another page-table job. A wait that does not
+-// return 0 hides the codecs for the rest of the boot, so no other video session reaches the engine.
+-void vcnWaitSeen(uint64_t callback, uint32_t timeoutMs, uint64_t tookMs, uint64_t ret) {
+-	if (!gFwLoadedCallback || callback != gFwLoadedCallback)
++// HWLibs (stage 3 only).
++void vcnRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	gVcnFw = vcnArg("-rmbvcnfw");
++	LOG("vcnfw: hardware video %s", vcnDefaultOn() ? "on by default (no VCN boot-arg; -rmbnovcn turns it off)"
++	                                                 : "set by the boot-args (explicit VCN step or -rmbnovcn)");
++	if (!gVcnFw) {
++		LOG("vcnfw: off (no -rmbvcnfw): VCN gets no firmware, as before");
++		return;
++	}
++	gVcnFirmware = {VcnFwName, FW_SIZE(vcn), VcnFwFlags, fw_apu_vcn, nullptr};
++	// The build refuses anything else (fw-extract.py), so this only catches a stale fw/ directory.
++	bool image = FW_SIZE(vcn) > 0x100 && !memcmp(fw_apu_vcn + 0x10, "$PS1", 4);
++	LOG("vcnfw: on (-rmbvcnfw): embedded VCN image %#x bytes, '$PS1' header %s", FW_SIZE(vcn), image ? "ok" : "MISSING");
++	if (!image) {
++		gVcnFw = false;
+ 		return;
+ 	}
+-	calls++;
+-	bool off = nvramValue("rmb-vcn-off") >= 0;
+-	if (off != wasOff)
+-		LOG("vcn: NVRAM rmb-vcn-off %s", off ? "set: the codecs stay hidden" : "deleted");
+-	wasOff = off;
+-	bool want = !off && (ask ? arg || (atBoot == -1 && nvramValue("rmb-vcn") >= 0) : calls > kAutoSeconds);
+-	if (want != said)
+-		LOG("vcn: publish request %s%s", want ? "received" : "taken back",
+-		    ask ? "" : want ? " (automatic, -rmbvcn)" : " (NVRAM rmb-vcn-off)");
+-	said = want;
+-	return want;
++	KernelPatcher::RouteRequest fw[] {
++		{"__ZN20AMDFirmwareDirectory11getFirmwareE16_AMD_DEVICE_TYPEPKc", wrapGetFirmware, orgGetFirmware},
++	};
++	if (!patcher.routeMultiple(index, fw, arrsize(fw), address, size)) {
++		LOG("vcnfw: getFirmware NOT routed (err %d): VCN stays without firmware", patcher.getError());
++		gVcnFw = false;
++	}
++	patcher.clearError();
++	KernelPatcher::RouteRequest init[] {
++		{"_vcn_hw_init", wrap_vcn_hw_init, org_vcn_hw_init},
++		{"_vcn_start_queue", wrap_vcn_start_queue, org_vcn_start_queue},
++	};
++	for (auto &r : init) {
++		if (!patcher.routeMultiple(index, &r, 1, address, size))
++			LOG("vcnfw: %s NOT routed (err %d)", r.symbol, patcher.getError());
++		patcher.clearError();
++	}
++	gVcnDecode = vcnArg("-rmbvcndecode");
++	gMmCtx0 = gVcnDecode && checkKernelArgument("-rmbmmctx0");
++	gMmAgp = gVcnDecode && vcnArg("-rmbvcnagp");
++	gMmHubCfg = gVcnDecode && vcnArg("-rmbmmhubcfg");
++	if (gMmHubCfg)
++		LOG("mmhubcfg: on (-rmbmmhubcfg): MM hub TLB/L2/fault setup copied from the GC hub before the first VCN queue starts");
++	if (gVcnDecode) {
++		KernelPatcher::RouteRequest tdr {"_vcn_notify_tdr", wrapVcnTdr, orgVcnTdr};
++		gTdrRouted = patcher.routeMultiple(index, &tdr, 1, address, size);
++		patcher.clearError();
++		LOG("vcndecode: on (-rmbvcndecode): video goes back to VideoToolbox once VCN is ready; HWLibs vcn_notify_tdr %s; "
++		    "MM ctx0 from GC at queue start %s; MM AGP aperture over the carve-out %s", gTdrRouted ? "watched" : "NOT routed",
++		    gMmCtx0 ? "on (-rmbmmctx0)" : "off", gMmAgp ? "on (-rmbvcnagp)" : "off");
++	}
+ }
+ 
+-// Every step of the bring-up answered as expected in this boot, and nothing gave up since.
+-bool vcnMayShow() {
+-	const char *why = nullptr;
+-	if (gGaveUp)
+-		why = "the VCN did not report its firmware loaded (firmware-loaded wait above)";
+-	else if (!gFwRouted || !gFwServed)
+-		why = "the VCN firmware was not handed to HWLibs";
+-	else if (!gFwLoadedCallback || !gWaitHooked)
+-		why = "_engine_vcn_fw_loaded or the HWLibs wait hook (rmbstage=3) missing: its wait cannot be watched";
+-	else if (!gHubRouted || gHubMoved != 214 || gHubKept)
+-		why = "the MMHUB table was not rewritten (214 registers moved, 0 kept)";
+-	else if (!gPowerSeen || gPowerVcn != 1 || gPowerJpeg != 1)
+-		why = "the PMFW did not answer 1 to PowerUpVcn and PowerUpJpeg";
+-	else {
+-		if (gSelfTest < 0)
+-			gSelfTest = selfTest();
+-		if (!gSelfTest)
+-			why = "MMHUB 2.3 did not answer the flush of the self-test";
++//
++//  Patch 0056 (-rmbmmhub23), step 2 of hardware video.
++//
++//  VCN reaches memory through the MM hub. AMDNavi23Hardware::newMMHub creates AMDMMHub_2_1_1, whose
++//  fillVMRegisters(AMD_GFX10_VM_REGS_PER_HUB *) fills the table the accelerator programs VM contexts
++//  and sends TLB invalidations with (prepareVMInvalidateRequest: engines 5/6, CPU MMIO and SDMA
++//  POLL_REGMEM on the ACK register). It uses Navi's MMHUB 2.0/2.1 offsets on discovery base 0. The
++//  610M's MMHUB (discovery 2.4.0, driven by Linux with mmhub_v2_3) has every one of those registers
++//  elsewhere, on base 1 (mmhub_2_3_0_offset.h), so an MM-hub invalidate polls a register that never
++//  acks: the VMPT/SDMA0 hang upstream saw with hardware video.
++//
++//  Table layout (from the 26.7.3 disassembly, 0x358 bytes per hub; GC hub at vmm+0xba0, MM at +0xef8):
++//    +0x00 L1_TLB_CNTL, +0x04..+0x10 L2_CNTL..CNTL4, +0x14..+0x2c L2 protection fault regs,
++//    +0x30 + 28*i (i = 0..15): CONTEXTi PAGE_TABLE_BASE_LO/HI, START_LO/HI, END_LO/HI, CNTL,
++//    +0x1f0 + 20*j (j = 0..17): INVALIDATE_ENGj ADDR_RANGE_LO32/HI32, REQ, ACK, SEM.
++//  Only contexts 1-15 and the engines move. The header (L1_TLB_CNTL and the L2 regs, which
++//  initializeTlbRegs writes) and context 0 (VMID 0, the GART that the display reads through; HWLibs'
++//  mmhub_2_3_0_initialize_registers already set it) keep Apple's values, so what runs today is
++//  unchanged for them. Field layouts match: ENG REQ/ACK/SEM are identical in 2.0 and 2.3, and
++//  CONTEXT_CNTL 2.3 only adds bits 23-24 (secure protection fault).
++//
++namespace {
++
++bool gMmhub23;
++uint32_t gMmhubBase1;
++mach_vm_address_t orgMmhubFill;
++uint32_t gMmhubFills;
++
++// Navi offsets as AMDMMHub_2_1_1 writes them (base 0) and MMHUB 2.3 offsets (base 1).
++constexpr uint32_t CtxOff = 0x30, CtxStride = 28, EngOff = 0x1f0, EngStride = 20, NumCtx = 16, NumEng = 18;
++constexpr uint32_t NaviCtx[7] {0x72b, 0x72c, 0x74b, 0x74c, 0x76b, 0x76c, 0x6c0};  // + 2i (+ i for CNTL)
++constexpr uint32_t NaviEng[5] {0x707, 0x708, 0x6e3, 0x6f5, 0x6d1};                // + 2j, 2j, j, j, j
++constexpr uint32_t Mm23Ctx[7] {0x940, 0x941, 0x942, 0x943, 0x944, 0x945, 0x740};  // + 8i (+ i for CNTL)
++constexpr uint32_t Mm23Eng[5] {0xa03, 0xa04, 0xa01, 0xa02, 0xa00};                // + 8j
++
++uint32_t naviCtx(uint32_t f, uint32_t i) { return NaviCtx[f] + (f == 6 ? i : 2 * i); }
++uint32_t naviEng(uint32_t f, uint32_t j) { return NaviEng[f] + (f < 2 ? 2 * j : j); }
++uint32_t mm23Ctx(uint32_t f, uint32_t i) { return Mm23Ctx[f] + (f == 6 ? i : 8 * i); }
++uint32_t mm23Eng(uint32_t f, uint32_t j) { return Mm23Eng[f] + 8 * j; }
++
++uint32_t &field(uint64_t regs, uint32_t off) { return *reinterpret_cast<uint32_t *>(regs + off); }
++
++uint64_t wrapMmhubFill(uint64_t hub, uint64_t regs, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	auto r = reinterpret_cast<Fn6>(orgMmhubFill)(hub, regs, c, d, e, f);
++	uint32_t call = ++gMmhubFills;
++	if (!(r & 0xFF) || !regs) {
++		LOG("mmhub23: fillVMRegisters #%u = %llx, table not touched", call, r & 0xFF);
++		return r;
+ 	}
+-	static const char *last = reinterpret_cast<const char *>(1);
+-	if (why != last) {
+-		if (why)
+-			LOG("vcn: codecs stay hidden: %s (firmware routed %d served %d; MMHUB routed %d moved %u kept %u; "
+-			    "PowerUpVcn resp %u PowerUpJpeg resp %u; self-test %d)", why, gFwRouted, gFwServed, gHubRouted, gHubMoved,
+-			    gHubKept, gPowerVcn, gPowerJpeg, gSelfTest);
+-		else
+-			LOG("vcn: checks passed: firmware served, MMHUB table 214 registers, PowerUpVcn/PowerUpJpeg resp 1, hub answers the flush");
+-		last = why;
++	// Apple's base 0 for this hub, and a check that the table is laid out as measured: every field moved
++	// below must hold base0 + its Navi offset. Anything else (another macOS) leaves the table as it is.
++	uint32_t base0 = field(regs, CtxOff) - NaviCtx[0];
++	uint32_t bad = 0, badOff = 0;
++	for (uint32_t i = 1; i < NumCtx; i++)
++		for (uint32_t k = 0; k < 7; k++)
++			if (field(regs, CtxOff + CtxStride * i + 4 * k) != base0 + naviCtx(k, i) && !bad++)
++				badOff = CtxOff + CtxStride * i + 4 * k;
++	for (uint32_t j = 0; j < NumEng; j++)
++		for (uint32_t k = 0; k < 5; k++)
++			if (field(regs, EngOff + EngStride * j + 4 * k) != base0 + naviEng(k, j) && !bad++)
++				badOff = EngOff + EngStride * j + 4 * k;
++	if (bad) {
++		LOG("mmhub23: fillVMRegisters #%u: %u fields differ from the measured Navi layout (first at +%#x = %#x, base0 %#x): "
++		    "table NOT changed", call, bad, badOff, field(regs, badOff), base0);
++		return r;
+ 	}
+-	return !why;
++	for (uint32_t i = 1; i < NumCtx; i++)
++		for (uint32_t k = 0; k < 7; k++)
++			field(regs, CtxOff + CtxStride * i + 4 * k) = gMmhubBase1 + mm23Ctx(k, i);
++	for (uint32_t j = 0; j < NumEng; j++)
++		for (uint32_t k = 0; k < 5; k++)
++			field(regs, EngOff + EngStride * j + 4 * k) = gMmhubBase1 + mm23Eng(k, j);
++	gMmhubRemapped = true;
++	LOG("mmhub23: fillVMRegisters #%u: MM hub table on MMHUB 2.3 offsets (base %#x, was base0 %#x): CONTEXT1 base/cntl %#x/%#x, "
++	    "ENG5 req/ack %#x/%#x, ENG6 req/ack %#x/%#x; header and CONTEXT0 kept (L1_TLB_CNTL %#x, CONTEXT0_CNTL %#x)",
++	    call, gMmhubBase1, base0, field(regs, CtxOff + CtxStride), field(regs, CtxOff + CtxStride + 24),
++	    field(regs, EngOff + EngStride * 5 + 8), field(regs, EngOff + EngStride * 5 + 12), field(regs, EngOff + EngStride * 6 + 8),
++	    field(regs, EngOff + EngStride * 6 + 12), field(regs, 0), field(regs, CtxOff + 24));
++	return r;
+ }
+ 
+-bool rmbVcn() {
+-	static int on = -1;
+-	if (on < 0)
+-		on = checkKernelArgument("-rmbvcn");
+-	return on;
+-}
++}  // namespace
+ 
+-void vcnRouteHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	if (!rmbVcn())
++// Accelerator (stage 3 only).
++void mmhubRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	gMmhub23 = vcnArg("-rmbmmhub23");
++	if (!gMmhub23) {
++		LOG("mmhub23: off (no -rmbmmhub23): the MM hub table keeps Navi's offsets, as before");
+ 		return;
+-	KernelPatcher::RouteRequest req {"__ZN14AmdTtlServices11getFirmwareEPKcP10_TtlFwInfo", wrapGetFirmware, orgGetFirmware};
+-	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
+-	patcher.clearError();
+-	gFwRouted = ok;
+-	gFwLoadedCallback = patcher.solveSymbol(index, "_engine_vcn_fw_loaded", address, size);
+-	patcher.clearError();
+-	LOG("vcn: -rmbvcn: AmdTtlServices::getFirmware %s; embedded VCN image %#x bytes for %s; _engine_vcn_fw_loaded %s",
+-	    ok ? "routed" : "NOT routed", FW_SIZE(vcn), VcnFwName, gFwLoadedCallback ? "found, its wait is watched" : "NOT found");
+-}
+-
+-void vcnRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	if (!rmbVcn())
++	}
++	// MMHUB is hw_id 34 in the discovery table; Linux drives 2.3.0, 2.4.0 and 2.4.1 with mmhub_v2_3
++	// (gmc_v10_0.c). The 610M lists 2.4.0 with bases 0x13200 / 0x1a000.
++	uint32_t maj = 0, min = 0, rev = 0, b0 = 0, b1 = 0;
++	bool found = ipDiscGet(34, maj, min, rev, b0, b1);
++	bool ok = found && maj == 2 && (min == 3 || min == 4) && b1;
++	LOG("mmhub23: discovery MMHUB %s v%u.%u.%u bases %#x %#x: %s", found ? "found" : "NOT found", maj, min, rev, b0, b1,
++	    ok ? "MMHUB 2.3 layout, base 1 used" : "not an MMHUB 2.3-layout hub, table not changed");
++	if (!ok)
+ 		return;
+-	KernelPatcher::RouteRequest req {"__ZN29AMDRadeonX6000_AMDMMHub_2_1_115fillVMRegistersEP25AMD_GFX10_VM_REGS_PER_HUB",
+-	                                 wrapMmHubFill, orgMmHubFill};
+-	bool ok = patcher.routeMultiple(index, &req, 1, address, size);
++	gMmhubBase1 = b1;
++	KernelPatcher::RouteRequest req[] {
++		{"__ZN29AMDRadeonX6000_AMDMMHub_2_1_115fillVMRegistersEP25AMD_GFX10_VM_REGS_PER_HUB", wrapMmhubFill, orgMmhubFill},
++	};
++	if (!patcher.routeMultiple(index, req, arrsize(req), address, size)) {
++		LOG("mmhub23: fillVMRegisters NOT routed (err %d)", patcher.getError());
++		patcher.clearError();
++		return;
++	}
+ 	patcher.clearError();
+-	gHubRouted = ok;
+-	LOG("vcn: -rmbvcn: AMDMMHub_2_1_1::fillVMRegisters %s", ok ? "routed" : "NOT routed");
++	if (vcnArg("-rmbvcndecode")) {
++		KernelPatcher::RouteRequest hang {"__ZN30AMDRadeonX6000_AMDVCN3HWEngine19dumpEngineHangStateEb", wrapVcnHangDump, orgVcnHangDump};
++		gHangRouted = patcher.routeMultiple(index, &hang, 1, address, size);
++		patcher.clearError();
++		LOG("vcndecode: AMDVCN3HWEngine::dumpEngineHangState %s", gHangRouted ? "watched" : "NOT routed");
++		// Patch 0064: the hang guard.
++		{
++			KernelPatcher::RouteRequest commit[] {
++				{"__ZN32AMDRadeonX6000_AMDVCN2DecChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO", wrapVcnCommitDec,
++				 orgVcnCommitDec},
++				{"__ZN36AMDRadeonX6000_AMDVCN3UnifiedChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
++				 wrapVcnCommitUni, orgVcnCommitUni},
++				{"__ZN32AMDRadeonX6000_AMDVCN2EncChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO", wrapVcnCommitEnc,
++				 orgVcnCommitEnc},
++			};
++			unsigned ok = 0;
++			for (auto &r : commit) {
++				ok += patcher.routeMultiple(index, &r, 1, address, size);
++				patcher.clearError();
++			}
++			gVcnGuard = ok > 0;
++			LOG("vcnguard: %s (%u/3 VCN channel commit hooks: decode, unified, encode): after a VCN hang the CPU completes the VCN jobs left",
++			    gVcnGuard ? "on" : "OFF", ok);
++		}
++	}
++	LOG("mmhub23: on (-rmbmmhub23)");
+ }
++
++// 0224: for firmware.cpp's S3 MM hub restore (mmInvalidateVmid0 is local to this file).
++bool mmHubInvalidateVmid0(bool &sem) { return mmInvalidateVmid0(sem); }
+-- 
+2.50.1 (Apple Git-155)
+
