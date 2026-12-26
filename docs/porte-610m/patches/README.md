@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only | Copyright (C) 2026 Roger Luft <https://github.com/RLuf> | https://github.com/RLuf/hackintosh-radeon-610m-sequoia -->
 # docs/porte-610m/patches/ — the driver, as a patch series
 
-The Radeon 610M driver is not kept as a source tree. It is the upstream RembrandtGfx at commit `87a01b5` ([caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh)) plus the 59 patches of this folder, applied in order with `git am`. All of them are authored by Roger Luft.
+The Radeon 610M driver is not kept as a source tree. It is the upstream RembrandtGfx at commit `87a01b5` ([caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh)) plus the 71 patches of this folder, applied in order with `git am`: `0001` to `0060` by Roger Luft, `0061` to `0071` by hatsn71.
 
 ## How to use
 
@@ -15,10 +15,10 @@ git am /path/to/docs/porte-610m/patches/[0-9][0-9][0-9][0-9]-*.patch
 
 ## Rules of the series
 
-- A driver change is a new numbered patch at the end. An existing patch is never rewritten.
+- A driver change is a new numbered patch at the end. An existing patch is never rewritten. A feature or a fix is one patch; probes, dry runs and measurements stay on a work branch and get no number.
 - A change in behavior moves the kext log label, the `kext patch NNNN` text the driver prints in the stage 3 line of its log. The label is not the patch number: the table gives the label the driver carries after each patch.
 
-## The 60 patches
+## Patches `0001` to `0060`: Roger Luft
 
 The "kext label" column is read from `src/RembrandtGfx/kern_start.cpp` after applying the series up to that patch. Patches `0001` to `0015` come before the label line exists.
 
@@ -84,3 +84,25 @@ The "kext label" column is read from `src/RembrandtGfx/kern_start.cpp` after app
 | [`0058`](0058-610m-rmbvcn-publishes-the-codecs-by-itself-once-the-.patch) | 2026-12-24 | `0043` | 610m: -rmbvcn publishes the codecs by itself once the checks pass |
 | [`0059`](0059-610m-rmbsensors-publishes-the-raw-thermal-register-a.patch) | 2026-12-24 | `0043` | 610m: -rmbsensors publishes the raw thermal register as 64 bits |
 | [`0060`](0060-610m-the-interrupt-watchdog-measures-only-the-ring-i.patch) | 2026-12-24 | `0060` | 610m: the interrupt watchdog measures only, the ring is never stopped |
+
+## Patches `0061` to `0071`: this repository
+
+By hatsn71, 2026-12-26, one patch per feature. They are cut from one finished tree, so only the whole series builds, not each step; the kext label is `0071` after the last one. The first 60 are Roger Luft's, unchanged.
+
+| Patch | Feature | Patches of the old series |
+|---|---|---|
+| [`0061`](0061-610m-macOS-Tahoe-26.patch) | macOS Tahoe 26 | `0049`, `0050` |
+| [`0062`](0062-610m-probes-and-one-shot-tests-out.patch) | Probes and one-shot tests out | `0182`, `0202` |
+| [`0063`](0063-610m-panel-brightness-a-tick-on-the-real-vblank-Fn-k.patch) | Panel: brightness, real vblank, Fn keys | `0051`, `0057`, `0058`, `0194` |
+| [`0064`](0064-610m-hardware-video-on-by-default-tested-on-Tahoe.patch) | Hardware video | `0055`, `0056`, `0060`–`0072` |
+| [`0065`](0065-610m-hardware-cursor-rmbhwcursor.patch) | Hardware cursor | `0071`, `0094` |
+| [`0066`](0066-610m-HDMI-display-with-hot-plug.patch) | HDMI with hot plug | `0073`–`0093`, `0102`–`0126`, `0171`, `0246`, `0247` |
+| [`0067`](0067-610m-Apple-s-display-core-rmbdal.patch) | Apple's display core | `0095`–`0101`, `0127`–`0181`, `0248` |
+| [`0068`](0068-610m-no-black-gap-in-the-boot.patch) | No black gap in the boot | `0184`–`0187`, `0194`–`0201` |
+| [`0069`](0069-610m-S3-sleep-rmbs3.patch) | S3 sleep | `0206`, `0227`, `0242`, `0244`, `0245` |
+| [`0070`](0070-610m-GPU-power-cap-on-battery-idle-tick-metrics.patch) | GPU power and metrics | `0053`, `0054`, `0183`, `0243` |
+| [`0071`](0071-610m-a-short-kernel-log-rmbquiet.patch) | Short kernel log | `0059`, `0188`–`0193`, `0202` |
+
+`kext patch 0071 (Radeon 610M port by Roger Luft)` is this series; `kext patch 0071, built` without the name is a kext of the old one. The installer scripts tell them apart.
+
+The old series, with every probe and dry run up to `0248`, is on the branch [`dev`](https://github.com/hatsn71/hackintosh-radeon-610m/tree/dev) (tag `series-0248`). Comments in the code that name a patch above `0060` mean that series. `-rmbvcnask`, `-rmbvcnshow`, `-rmbvblsync` and `-rmbirqwatch` of `0053` to `0060` do nothing after `0064`: hardware video, the tick on the real vblank and the watchdog are those of this repository.
