@@ -397,6 +397,7 @@ void mpmResolveAndRegister(KernelPatcher &patcher) {
 	// Resolve CPPC helpers only when explicitly requested. No MSR is read or
 	// written here; all CPPC access remains a manual user-client operation.
 	mpmCppcInitialize(patcher);
+	mpmTscInitialize(patcher);  // independent of the idle modes: replaces AmdTscSync
 	const bool hltRequested = checkKernelArgument(kHltBootArgument);
 	const bool c1Requested = checkKernelArgument(kC1BootArgument);
 	const bool c2Requested = checkKernelArgument(kC2BootArgument);
@@ -630,7 +631,7 @@ OSDefineMetaClassAndStructors(MendocinoPowerManagement, IOService);
 
 bool MendocinoPowerManagement::start(IOService *provider) {
 	if (!IOService::start(provider)) return false;
-	setProperty("MendocinoPowerManagementVersion", "0.4.2");
+	setProperty("MendocinoPowerManagementVersion", "0.4.8");
 	setProperty("MendocinoPowerManagementMode", "HLT default; ACPI C1 MWAIT or C2 SystemIO opt-in");
 	registerService();
 	MPM_TRACE("IOKit service registered; mode and per-CPU counters available through privileged one-shot client");

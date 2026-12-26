@@ -1,5 +1,5 @@
 NAME := MendocinoPowerManagement
-VERSION := 0.4.2
+VERSION := 0.4.8
 SDK_ROOT ?= $(shell xcrun --show-sdk-path)
 MAC_KERNEL_SDK ?= ../../../../build/RembrandtGfx-v53-SMU-IF-PROBE/src/MacKernelSDK
 LILU_ROOT ?= $(MAC_KERNEL_SDK)/../Lilu-1.7.2/Lilu/Lilu
@@ -14,7 +14,7 @@ CXXFLAGS := $(KFLAGS) -std=c++17 -fapple-kext -nostdlib -fno-rtti -fno-exception
 	-fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering \
 	-Wno-deprecated-declarations -Wall -Wextra
 OBJS := build/MendocinoPowerManagement.o build/MendocinoPowerManagementUserClient.o \
-	build/MendocinoCppcEpp.o build/LiluPlugin.o build/plugin_start.o build/info.o
+	build/MendocinoCppcEpp.o build/MendocinoTscSync.o build/LiluPlugin.o build/plugin_start.o build/info.o
 CONTENTS := MendocinoPowerManagement.kext/Contents
 
 all: $(CONTENTS)/MacOS/$(NAME) build/mendocino-pmctl
@@ -29,6 +29,9 @@ build/MendocinoPowerManagementUserClient.o: Sources/MendocinoPowerManagementUser
 	clang++ $(CXXFLAGS) -c $< -o $@
 
 build/MendocinoCppcEpp.o: Sources/MendocinoCppcEpp.cpp Sources/MendocinoPowerManagement.hpp Shared/IdleProtocol.h ../MendocinoTelemetry/Shared/MendocinoCpu.h | build
+	clang++ $(CXXFLAGS) -c $< -o $@
+
+build/MendocinoTscSync.o: Sources/MendocinoTscSync.cpp Sources/MendocinoPowerManagement.hpp | build
 	clang++ $(CXXFLAGS) -c $< -o $@
 
 build/LiluPlugin.o: Sources/LiluPlugin.cpp Sources/MendocinoPowerManagement.hpp | build

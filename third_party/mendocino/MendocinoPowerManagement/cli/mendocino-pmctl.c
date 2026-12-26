@@ -9,8 +9,6 @@
 #include "../Shared/IdleProtocol.h"
 #include "../Shared/CppcAutomaticPolicy.h"
 #include <sys/stat.h>
-#include <sys/sysctl.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 static const char *stateName(uint32_t state) {
@@ -96,16 +94,6 @@ static bool autoConfigurationEnabled(void) {
     }
     return geteuid() == 0;
 }
-static bool noSystemSleepSinceBoot(void) {
-    struct timeval boot={0}, slept={0}, woke={0};
-    size_t n=sizeof(boot);
-    if (sysctlbyname("kern.boottime", &boot, &n, NULL, 0) || n!=sizeof(boot) || !boot.tv_sec) return false;
-    n=sizeof(slept);
-    if (sysctlbyname("kern.sleeptime", &slept, &n, NULL, 0) || n!=sizeof(slept)) return false;
-    n=sizeof(woke);
-    if (sysctlbyname("kern.waketime", &woke, &n, NULL, 0) || n!=sizeof(woke)) return false;
-    return slept.tv_sec < boot.tv_sec && woke.tv_sec < boot.tv_sec;
-}
 static bool automaticExchange(io_connect_t c, uint32_t op, struct mpm_cppc_snapshot *s) {
     struct mpm_cppc_request r = {0};
     r.magic=MPM_CPPC_MAGIC; r.version=MPM_CPPC_VERSION; r.size=sizeof(r);
@@ -119,7 +107,7 @@ static int automaticCppc(io_connect_t c) {
     if (!autoConfigurationEnabled() || !automaticExchange(c, MPM_CPPC_READ, &s)) return 1;
     enum mpm_auto_decision d=mpmAutoDecision(&s);
     if (d==MPM_AUTO_KEEP) { puts("cppc-auto: already enabled/coherent; preserved all EPP values"); return 0; }
-    if (d!=MPM_AUTO_INITIALIZE || !autoConfigurationEnabled() || !noSystemSleepSinceBoot()) {
+    if (d!=MPM_AUTO_INITIALIZE || !autoConfigurationEnabled()) {
         puts("cppc-auto: mixed/unexpected configuration; no writes"); return 1;
     }
     puts("cppc-auto: one initialization requested; ENABLE cannot be cleared"); fflush(stdout);
