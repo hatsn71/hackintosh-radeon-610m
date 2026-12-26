@@ -1,0 +1,3113 @@
+From 84caffee6b6a59d49faf34589386bfbeb7033d3e Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:48:43 +0700
+Subject: [PATCH 62/71] 610m: probes and one-shot tests out
+
+vramcrc.cpp, most of probe.cpp and vmwatch.cpp, and the measurements of the stage 3 bring-up go, with
+their boot-args: they did their job, and the log stays short. The GE_PC_ALLOC patches for the Metal and
+the OpenGL driver (-rmbpcalloc7e, 0057) stay; walk fence, pc lines and binning experiments go.
+
+Old patches 0182, 0202.
+
+The patches from 0061 on are one feature each. They are cut from one tested tree, so only the whole series builds.
+Numbers above 0060 in code comments ("patch 0151") are those of the old one-step-per-patch series, tag series-0248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ scripts/fw-extract.py           |   2 -
+ src/RembrandtGfx/display.cpp    | 348 -------------
+ src/RembrandtGfx/dmub.cpp       |   1 -
+ src/RembrandtGfx/firmware.cpp   |   5 -
+ src/RembrandtGfx/kern_start.cpp | 309 ------------
+ src/RembrandtGfx/mmio.cpp       |  67 ---
+ src/RembrandtGfx/probe.cpp      | 859 --------------------------------
+ src/RembrandtGfx/rmb.hpp        |  22 -
+ src/RembrandtGfx/smu.cpp        | 112 -----
+ src/RembrandtGfx/vcn.cpp        |  56 ---
+ src/RembrandtGfx/vmwatch.cpp    | 255 ----------
+ src/RembrandtGfx/vramcrc.cpp    | 256 ----------
+ 12 files changed, 2292 deletions(-)
+ delete mode 100644 src/RembrandtGfx/vramcrc.cpp
+
+diff --git a/scripts/fw-extract.py b/scripts/fw-extract.py
+index 2a99a79..9f1528b 100644
+--- a/scripts/fw-extract.py
++++ b/scripts/fw-extract.py
+@@ -18,8 +18,6 @@ import argparse, os, struct, sys
+ 
+ SETS = {
+     'yellow_carp': dict({n: f'yellow_carp_{n}.bin' for n in ('me', 'pfp', 'ce', 'mec', 'mec2', 'rlc', 'sdma', 'toc', 'dmcub', 'vcn')}),
+-    # vcn: both chips report UVD/VCN 3.1.1 in IP discovery, for which Linux loads yellow_carp_vcn.bin
+-    # (amdgpu_ucode.c, amdgpu_ucode_legacy_naming); linux-firmware's vcn_3_1_2.bin has the same bytes.
+     'mendocino': dict({n: f'gc_10_3_7_{n}.bin' for n in ('me', 'pfp', 'ce', 'mec', 'mec2', 'rlc')},
+                       sdma='sdma_5_2_7.bin', toc='psp_13_0_8_toc.bin', dmcub='dcn_3_1_6_dmcub.bin',
+                       vcn='yellow_carp_vcn.bin'),
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 563fea5..a30a670 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -48,7 +48,6 @@ uint32_t remap(uint32_t reg, bool write) {
+ 		if (loggedBl++ < 20)
+ 			LOG("bl: DAL %s BL_PWM reg %x -> %x", write ? "write" : "read", reg, reg + 0x2f19 - 0x2888);
+ 		return reg + 0x2f19 - 0x2888;
+-	}
+ 	auto m = find(reg);
+ 	if (!m)
+ 		return reg;
+@@ -83,10 +82,6 @@ uint32_t fieldsToDal(Fields k, uint32_t h) {
+ uint32_t fieldsToHw(Fields k, uint32_t hw, uint32_t v, uint32_t old) {
+ 	uint32_t h = k == Fields::OdmSrc ? (v & 3) | ((v >> 2 & 3) << 8) | ((v >> 8 & 0xffff) << 16)
+ 									 : (v & 0xffff0000) | (old & 0x1ff0) | ((v >> 12 & 1) << 15);
+-	static uint32_t logged;
+-	if (logged++ < 40)
+-		LOG("dcn: field remap write %x: DAL %x -> hw %x", hw, v, h);
+-	return h;
+ }
+ 
+ // Power gating. DCN 3.0.2: HUBP pipe n = DOMAIN(2n), DPP pipe n = DOMAIN(2n+1) (0..9), DSC =
+@@ -534,7 +529,6 @@ bool gKeepFams;
+ // Rembrandt firmware (no ABM SET_PIPE), so program the PWM like Linux dce_driver_set_backlight and
+ // NULL the cmd (-rmbabm: pass it). level = u16.16 duty, 0x10000 = full; kept >= 2% so the panel
+ // never goes dark.
+-constexpr uint32_t BlPwmCntl = 0x34C0 + 0x2f19, BlPwmPeriod = BlPwmCntl + 2, BlPwmLock = BlPwmCntl + 3;
+ 
+ // After S3 the DMUB firmware owns PWRSEQ0 (auto-1022-1102: the whole block reads 0 and ignores CPU and
+ // host writes; PWRSEQ1 stays writable), the DCN3.1 way: Linux always drives the panel PWM through DMUB
+@@ -590,8 +584,6 @@ void pwrseqWatch(bool before, const char *what, uint32_t reg, uint32_t val) {
+ 	}
+ }
+ 
+-void psDiagBoot();
+-
+ void savePwrseq0() {
+ 	PwrseqRegs p = {mmioRead(PsCntl),	 mmioRead(PsDelay1),   mmioRead(PsDelay2),
+ 					mmioRead(PsRefDiv1), mmioRead(BlPwmCntl),  mmioRead(BlPwmCntl2),
+@@ -603,8 +595,6 @@ void savePwrseq0() {
+ 	gPsAlive = true;
+ 	if (gPs.period && !(p.cntl & 0x10))  // PANEL_PWRSEQ_TARGET_STATE off: a revive must not power the panel down
+ 		p.cntl = gPs.cntl;
+-	if (!gPs.period)
+-		psDiagBoot();
+ 	if (!gPs.period)
+ 		LOG("bl: PWRSEQ0 saved: CNTL %x DELAY1 %x DELAY2 %x REF_DIV1 %x BL_PWM_CNTL %x CNTL2 %x PERIOD %x LOCK %x REF_DIV2 %x",
+ 			p.cntl, p.delay1, p.delay2, p.refDiv1, p.blCntl, p.blCntl2, p.period, p.lock, p.refDiv2);
+@@ -667,175 +657,8 @@ bool revivePwrseq0(uint32_t level) {
+ 	return ok;
+ }
+ 
+-// Long-S3 dark panel (BM 10-28..30): right after the wake vbs_post PWRSEQ0 is alive at reset defaults
+-// (PERIOD 1), ~8 s later (DMUB reload + VBIOSSMC votes in between) it reads all 0 and the DCIO soft reset
+-// no longer brings it back (revive STILL DEAD for minutes; panel VDD/HPD never return). Which clock or
+-// power gate takes it is unknown, so: snapshot the DCCG/DMU/PG/RBBMIF/DCIO regs while it works at boot,
+-// poll it every 10 ms after wake (dmub poller) logging the death moment + changes of a few gate/status
+-// regs, diff everything at death, then try one gate at a time (each followed by the normal reset+restore)
+-// and log which one revives it. -rmbnopsdiag: off.
+-struct PsDiagReg {
+-	uint32_t hw;
+-	const char *name;
+-};
+-constexpr uint32_t DcSeg1 = 0xC0;
+-constexpr PsDiagReg PsDiagRegs[] = {
+-	{DcSeg1 + 0x48, "DPREFCLK_CGTT_BLK_CTRL"}, {DcSeg1 + 0x49, "DCCG_GATE_DISABLE_CNTL4"},
+-	{DcSeg1 + 0x4b, "REFCLK_CGTT_BLK_CTRL"}, {DcSeg1 + 0x55, "DCCG_DS_CNTL"}, {DcSeg1 + 0x58, "DPREFCLK_CNTL"},
+-	{DcSeg1 + 0x71, "DISPCLK_FREQ_CHANGE_CNTL"}, {DcSeg1 + 0x72, "DC_MEM_GLOBAL_PWR_REQ_CNTL"},
+-	{DcSeg1 + 0x74, "DCCG_GATE_DISABLE_CNTL"}, {DcSeg1 + 0x75, "DISPCLK_CGTT_BLK_CTRL"},
+-	{DcSeg1 + 0x76, "SOCCLK_CGTT_BLK_CTRL"}, {DcSeg1 + 0x7c, "DCCG_GATE_DISABLE_CNTL2"},
+-	{DcSeg1 + 0x7d, "SYMCLK_CGTT_BLK_CTRL"}, {DcSeg1 + 0x7f, "DCCG_DISP_CNTL"}, {DcSeg1 + 0xa6, "DCCG_SOFT_RESET"},
+-	{Seg2 + 0x5a, "DCCG_GATE_DISABLE_CNTL3"}, {Seg2 + 0x80, "DOMAIN0_PG_CONFIG"}, {Seg2 + 0x81, "DOMAIN0_PG_STATUS"},
+-	{Seg2 + 0x83, "DOMAIN1_PG_STATUS"}, {Seg2 + 0x85, "DOMAIN2_PG_STATUS"}, {Seg2 + 0x87, "DOMAIN3_PG_STATUS"},
+-	{Seg2 + 0x8a, "DOMAIN16_PG_STATUS"}, {Seg2 + 0x8c, "DOMAIN17_PG_STATUS"}, {Seg2 + 0x8e, "DOMAIN18_PG_STATUS"},
+-	{Seg2 + 0x93, "DC_IP_REQUEST_CNTL"}, {Seg2 + 0xca, "CC_DC_PIPE_DIS"}, {Seg2 + 0xcb, "DMU_CLK_CNTL"},
+-	{Seg2 + 0xcc, "DMU_MEM_PWR_CNTL"}, {Seg2 + 0xcf, "ZSC_CNTL"}, {Seg2 + 0xd0, "ZSC_CNTL2"},
+-	{Seg2 + 0xd6, "DMU_MISC_ALLOW_DS_FORCE"}, {Seg2 + 0xd7, "ZSC_STATUS"}, {Seg2 + 0x17a, "DMCUB_RBBMIF_SEC_CNTL"},
+-	{Seg2 + 0x17f, "RBBMIF_TIMEOUT"}, {Seg2 + 0x180, "RBBMIF_STATUS"}, {Seg2 + 0x181, "RBBMIF_STATUS_2"},
+-	{Seg2 + 0x182, "RBBMIF_INT_STATUS"}, {Seg2 + 0x185, "RBBMIF_STATUS_FLAG"}, {Seg2 + 0x2880, "DC_PINSTRAPS"},
+-	{Seg2 + 0x2884, "INTERCEPT_STATE"}, {Seg2 + 0x289e, "DCIO_SOFT_RESET"}, {Seg2 + 0x2f10, "PWRSEQ0_GPIO_EN"},
+-	{Seg2 + 0x2f11, "PWRSEQ0_GPIO_CTRL"}, {Seg2 + 0x2f13, "PWRSEQ0_GPIO_A_Y"}, {Seg2 + 0x2f14, "PWRSEQ0_CNTL"},
+-	{Seg2 + 0x2f15, "PWRSEQ0_STATE"}, {Seg2 + 0x2f18, "PWRSEQ0_REF_DIV1"}, {Seg2 + 0x2f19, "PWRSEQ0_BL_PWM_CNTL"},
+-	{Seg2 + 0x2f1b, "PWRSEQ0_BL_PWM_PERIOD"}, {Seg2 + 0x2f1c, "PWRSEQ0_BL_PWM_LOCK"}};
+-constexpr uint32_t PsDiagN = sizeof(PsDiagRegs) / sizeof(PsDiagRegs[0]);
+-// Cheap set polled every 10 ms after wake (none in PWRSEQ0: a dead block costs a 33 us timeout per read).
+-constexpr uint32_t PsWatchIdx[] = {7, 25, 27, 30, 35, 20, 21, 22};  // GATE_DISABLE_CNTL, DMU_CLK, ZSC_CNTL/STATUS, RBBMIF_INT, PG16-18
+-uint32_t gPsBoot[PsDiagN];
+-bool gPsBootSnap, gPsDiagOff;
+-uint64_t gPsWakeUs;  // nonzero: armed by the wake vbs_post
+-bool gPsWakeAlive;
+-uint32_t gPsWatch[sizeof(PsWatchIdx) / sizeof(PsWatchIdx[0])];
+-
+-void psSnap(uint32_t *v) {
+-	for (uint32_t i = 0; i < PsDiagN; i++)
+-		v[i] = mmioRead(PsDiagRegs[i].hw);
+-}
+-
+-void psDiff(const char *tag) {
+-	uint32_t now[PsDiagN];
+-	psSnap(now);
+-	char buf[200];
+-	uint32_t len = 0, lines = 0;
+-	for (uint32_t i = 0; i < PsDiagN; i++) {
+-		if (gPsBootSnap && now[i] == gPsBoot[i])
+-			continue;
+-		int n = snprintf(buf + len, sizeof(buf) - len, " %s %x->%x", PsDiagRegs[i].name, gPsBootSnap ? gPsBoot[i] : 0, now[i]);
+-		if (n < 0 || len + n >= sizeof(buf) - 1) {
+-			buf[len] = 0;
+-			LOG("psdiag: %s vs boot:%s", tag, buf);
+-			lines++;
+-			len = 0;
+-			n = snprintf(buf, sizeof(buf), " %s %x->%x", PsDiagRegs[i].name, gPsBootSnap ? gPsBoot[i] : 0, now[i]);
+-		}
+-		len += n;
+-	}
+-	buf[len] = 0;
+-	LOG("psdiag: %s vs boot:%s%s", tag, buf, len || lines ? "" : " (no difference)");
+-}
+-
+ bool psAlive() { return mmioRead(BlPwmPeriod) & 0xffff; }
+ 
+-// One gate at a time, each followed by revivePwrseq0 (DCIO soft reset + restore + retrain).
+-void psTryRevive() {
+-	static const struct { uint32_t hw, set; const char *what; } Steps[] = {
+-		{DcSeg1 + 0x74, 0x7c4e1f5f, "DCCG_GATE_DISABLE_CNTL all gates off"},
+-		{DcSeg1 + 0x49, 0x2001f, "DCCG_GATE_DISABLE_CNTL4 refclk root gates off"},
+-		{Seg2 + 0x5a, 0xf0ffff, "DCCG_GATE_DISABLE_CNTL3 all gates off"},
+-		{Seg2 + 0xcb, 0x70, "DMU_CLK_CNTL DMU/DMCU/RBBMIF gates off"},
+-		{DcSeg1 + 0x72, 0x1, "DC_MEM_GLOBAL_PWR_REQ_DIS"},
+-		{0, 0, "VBIOSSMC DisallowZstatesEntry + IdleOpt(0) again"}};
+-	for (auto &s : Steps) {
+-		if (s.hw) {
+-			uint32_t b = mmioRead(s.hw);
+-			mmioWrite(s.hw, b | s.set);
+-			LOG("psdiag: try %s: %x -> %x", s.what, b, mmioRead(s.hw));
+-		} else {
+-			uint32_t r1 = vbiosSmcSend(0x16, 0), r2 = vbiosSmcSend(0x12, 0);
+-			LOG("psdiag: try %s: resp %x %x", s.what, r1, r2);
+-		}
+-		IODelay(1000);
+-		bool before = psAlive();
+-		bool ok = revivePwrseq0(0);
+-		LOG("psdiag: after \"%s\": PWRSEQ0 %s before revive, revive %s", s.what, before ? "ALIVE" : "dead", ok ? "OK" : "failed");
+-		if (ok) {
+-			psDiff("revived");
+-			return;
+-		}
+-	}
+-}
+-
+-void psDiagBoot() {
+-	if (gPsBootSnap)
+-		return;
+-	gPsDiagOff = !checkKernelArgument("-rmbpsdiag");
+-	if (gPsDiagOff)
+-		return;
+-	psSnap(gPsBoot);
+-	gPsBootSnap = true;
+-	char buf[200];
+-	uint32_t len = 0;
+-	for (uint32_t i = 0; i < PsDiagN; i++) {
+-		int n = snprintf(buf + len, sizeof(buf) - len, " %s %x", PsDiagRegs[i].name, gPsBoot[i]);
+-		if (n < 0 || len + n >= sizeof(buf) - 1) {
+-			buf[len] = 0;
+-			LOG("psdiag: boot:%s", buf);
+-			len = 0;
+-			n = snprintf(buf, sizeof(buf), " %s %x", PsDiagRegs[i].name, gPsBoot[i]);
+-		}
+-		len += n;
+-	}
+-	buf[len] = 0;
+-	LOG("psdiag: boot:%s", buf);
+-}
+-
+-void psWakeArm() {
+-	if (gPsDiagOff || !checkKernelArgument("-rmbpsdiag"))
+-		return;
+-	gPsWakeAlive = psAlive();
+-	for (uint32_t i = 0; i < sizeof(PsWatchIdx) / sizeof(PsWatchIdx[0]); i++)
+-		gPsWatch[i] = mmioRead(PsDiagRegs[PsWatchIdx[i]].hw);
+-	gPsWakeUs = nowUs();
+-	LOG("psdiag: wake armed, PWRSEQ0 %s", gPsWakeAlive ? "alive" : "dead");
+-	psDiff("wake start");
+-}
+-
+-// dmub poller, every 1-10 ms.
+-void psWakeTick() {
+-	if (!gPsWakeUs)
+-		return;
+-	uint64_t ms = (nowUs() - gPsWakeUs) / 1000;
+-	if (ms > 300000) {
+-		LOG("psdiag: wake watch done, PWRSEQ0 %s", psAlive() ? "alive" : "dead");
+-		gPsWakeUs = 0;
+-		return;
+-	}
+-	static uint32_t lines;
+-	for (uint32_t i = 0; i < sizeof(PsWatchIdx) / sizeof(PsWatchIdx[0]); i++) {
+-		auto &r = PsDiagRegs[PsWatchIdx[i]];
+-		uint32_t v = mmioRead(r.hw);
+-		if (v != gPsWatch[i] && lines < 120) {
+-			lines++;
+-			LOG("psdiag: +%llu ms %s %x -> %x (PWRSEQ0 %s)", ms, r.name, gPsWatch[i], v, gPsWakeAlive ? "alive" : "dead");
+-		}
+-		gPsWatch[i] = v;
+-	}
+-	// Alive: a cheap read. Dead: check every 100 ms only (each dead read = 33 us bus timeout).
+-	if (!gPsWakeAlive && ms % 100 >= 10)
+-		return;
+-	bool a = psAlive();
+-	if (a == gPsWakeAlive)
+-		return;
+-	gPsWakeAlive = a;
+-	static uint32_t flips;
+-	if (flips++ >= 12)
+-		return;
+-	LOG("psdiag: +%llu ms PWRSEQ0 %s", ms, a ? "CAME BACK" : "DIED");
+-	psDiff(a ? "came back" : "died");
+-	if (!a && flips <= 2)
+-		psTryRevive();
+-}
+-
+ void setBacklight(uint32_t level) {
+ 	if (level > 0x10000)
+ 		level = 0x10000;
+@@ -1582,7 +1405,6 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
+ 	uint32_t r = reg & 0xFFFFFFFF;
+ 	if (stage2Dropped("DAL write", r, val & 0xFFFFFFFF))
+ 		return 0;
+-	eoi0Note(r | 0x40000000, val & 0xFFFFFFFF);  // bit 30 = DAL write
+ 	if (r >= PgFirst && r <= PgLast) {
+ 		gPgShadow[r - PgFirst] = val & 0xFFFFFFFF;
+ 		forceDomainsOn();
+@@ -1699,20 +1521,6 @@ bool isNaviRawCaller(uint32_t caller) { return gBootWmFirst && caller >= gBootWm
+ 
+ bool isDisplayReg(uint32_t r) { return (r >= 0xc0 && r < 0x1260) || (r >= Seg2 && r < 0x8000); }
+ 
+-void logRawAccess(bool rd, uint32_t r, uint32_t val, uint32_t caller) {
+-	static uint64_t seen[256];
+-	static uint32_t n;
+-	uint64_t key = (uint64_t)r << 32 | caller;
+-	for (uint32_t i = 0; i < n; i++)
+-		if (seen[i] == key)
+-			return;
+-	if (n >= 256)
+-		return;
+-	seen[n++] = key;
+-	auto m = find(r);
+-	LOG("raw: %s %x%s%s = %x from fb+%x", rd ? "rd" : "wr", r, m ? " " : "", m ? m->name : "", val, caller);
+-}
+-
+ bool rawBlocked(bool rd, uint32_t r, uint32_t caller) {
+ 	if (gKeepPhyWrites || !(rd ? isPhyHole(r) : (r >= PhyFirst && r <= PhyLast)))
+ 		return false;
+@@ -1749,7 +1557,6 @@ uint64_t wrapRawRead(uint64_t self, uint64_t reg) {
+ 	uint64_t v = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(Org)(self, reg);
+ 	traceAccess(true, r | 0x80000000, caller, v & 0xFFFFFFFF);
+ 	rawPhyCheck(false, true, r, v & 0xFFFFFFFF, caller);
+-	logRawAccess(true, r, v & 0xFFFFFFFF, caller);
+ 	return v;
+ }
+ 
+@@ -1780,7 +1587,6 @@ uint64_t wrapRawWrite(uint64_t self, uint64_t reg, uint64_t val) {
+ 	}
+ 	if (stage2Dropped("raw write", r, val & 0xFFFFFFFF))  // every register, display or not
+ 		return 0;
+-	eoi0Note(r, val & 0xFFFFFFFF);
+ 	if (gDalThread == current_thread() || !isDisplayReg(r))
+ 		return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t)>(orgRawWrite)(self, reg, val);
+ 	uint32_t caller = callerOff(__builtin_return_address(0));
+@@ -1794,7 +1600,6 @@ uint64_t wrapRawWrite(uint64_t self, uint64_t reg, uint64_t val) {
+ 	auto ret = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t)>(orgRawWrite)(self, reg, val);
+ 	pwrseqWatch(false, "raw write", r, val & 0xFFFFFFFF);
+ 	rawPhyCheck(false, false, r, val & 0xFFFFFFFF, caller);
+-	logRawAccess(false, r, val & 0xFFFFFFFF, caller);
+ 	return ret;
+ }
+ 
+@@ -2540,7 +2345,6 @@ void edpLinkWatch() {
+ 			continue;
+ 		if (!(mmioRead(Otg0Control) & 1) || !(mmioRead(Dp0VidStream) & 1))
+ 			continue;  // eDP off
+-		vramCrcTrack();
+ 		// auto-1024-0546: after a wake DAL left DP_LINK_TRAINING_COMPLETE clear with the stream on and the sink
+ 		// reset -> the old gate on it skipped every check (panel dark). DAL training is AUX traffic, so with
+ 		// the bit clear just want a longer DAL AUX quiet time.
+@@ -2665,18 +2469,6 @@ unsigned stripVideoProps(IORegistryEntry *accel) {
+ 	return n;
+ }
+ 
+-// Patch 0055: the properties back on the accelerator, as its personality had them.
+-unsigned restoreVideoProps(IORegistryEntry *accel) {
+-	unsigned n = 0;
+-	auto iter = gVideoProps ? OSCollectionIterator::withCollection(gVideoProps) : nullptr;
+-	while (auto key = iter ? OSDynamicCast(OSSymbol, iter->getNextObject()) : nullptr) {
+-		if (auto value = gVideoProps->getObject(key))
+-			n += accel->setProperty(key, value);
+-	}
+-	OSSafeReleaseNULL(iter);
+-	return n;
+-}
+-
+ void noVideoEngine(void *, wait_result_t) {
+ 	constexpr uint64_t Timeout = 120ULL * 1000 * 1000 * 1000;
+ 	auto matching = IOService::serviceMatching("AMDRadeonX6000_AMDNavi23GraphicsAccelerator");
+@@ -3283,91 +3075,6 @@ bool displayRouteStage2(KernelPatcher &patcher, size_t index, mach_vm_address_t
+ 	return routed == arrsize(reqs);
+ }
+ 
+-// Patch 0027 (-rmbgopcensus, opt-in, READ-ONLY): what the firmware left lit on the DCN 3.1.6, the
+-// input for a framebuffer that inherits the GOP mode instead of running Apple's DAL. Every offset
+-// is a DCN segment-2 dword (DMU base 0x34C0, ipdisc hw_id 271) and is identical in Linux v6.12
+-// dcn_3_1_2_offset.h and dcn_3_1_6_offset.h (6402 common registers, no offset differs). Nothing is
+-// written: mmioRead only, plus IORegistry property reads on the framebuffer stub.
+-// -rmbgopcensus absent: this function returns at once.
+-static void gopCensus(IOService *fb0, const char *when) {
+-	if (!checkKernelArgument("-rmbgopcensus") || !mmioAvailable())
+-		return;
+-	constexpr uint32_t D = 0x34C0;
+-	constexpr uint32_t HubpStride = 0xdc, OtgStride = 0x80;
+-	for (uint32_t i = 0; i < 4; i++) {
+-		uint32_t h = D + i * HubpStride, o = D + i * OtgStride;
+-		// OTGn: CONTROL 0x1b41, H_TOTAL 0x1b2a, H_BLANK 0x1b2b, V_TOTAL 0x1b2f, V_BLANK 0x1b36,
+-		// STATUS_POSITION 0x1b4a, STATUS_FRAME_COUNT 0x1b4c; ODMn OPTC_DATA_SOURCE_SELECT 0x1acb (+0x10/inst).
+-		LOG("gop %s: OTG%u CONTROL %x H_TOTAL %x H_BLANK %x V_TOTAL %x V_BLANK %x POS %x FRAMES %x ODM_SRC %x", when, i,
+-		    mmioRead(o + 0x1b41), mmioRead(o + 0x1b2a), mmioRead(o + 0x1b2b), mmioRead(o + 0x1b2f), mmioRead(o + 0x1b36),
+-		    mmioRead(o + 0x1b4a), mmioRead(o + 0x1b4c), mmioRead(D + 0x1acb + i * 0x10));
+-		// HUBPn: SURFACE_CONFIG 0x5e5, ADDR_CONFIG 0x5e6, TILING 0x5e7, PRI_VIEWPORT_DIMENSION 0x5ea,
+-		// CLK_CNTL 0x5f4, PITCH 0x607, PRIMARY_ADDR 0x60a / HIGH 0x60b, FLIP_CONTROL 0x61b.
+-		LOG("gop %s: HUBP%u CFG %x ADDR_CFG %x TILING %x VIEWPORT %x CLK %x PITCH %x ADDR %x_%08x FLIP %x DET %x", when, i,
+-		    mmioRead(h + 0x5e5), mmioRead(h + 0x5e6), mmioRead(h + 0x5e7), mmioRead(h + 0x5ea), mmioRead(h + 0x5f4),
+-		    mmioRead(h + 0x607), mmioRead(h + 0x60b), mmioRead(h + 0x60a), mmioRead(h + 0x61b), mmioRead(D + 0x4cc + i));
+-	}
+-	// HUBP0 again, what a GOP-inheriting framebuffer will touch or must preserve: PRI_VIEWPORT_START
+-	// 0x5e9, PITCH_C 0x608, SECONDARY_ADDR 0x60e, SURFACE_CONTROL 0x61a, SURFACE_INUSE 0x621 / HIGH
+-	// 0x622 (the address being scanned out now), HUBPRET_CONTROL 0x66c; OTG0 MASTER_EN 0x1b5c.
+-	LOG("gop %s: HUBP0 VP_START %x PITCH_C %x SEC_ADDR %x SURF_CTL %x INUSE %x_%08x HUBPRET %x; OTG0 MASTER_EN %x", when,
+-	    mmioRead(D + 0x5e9), mmioRead(D + 0x608), mmioRead(D + 0x60e), mmioRead(D + 0x61a), mmioRead(D + 0x622),
+-	    mmioRead(D + 0x621), mmioRead(D + 0x66c), mmioRead(D + 0x1b5c));
+-	// The console the firmware handed to the kernel (GOP framebuffer): CPU physical address and geometry.
+-	PE_Video v {};
+-	if (auto pe = IOService::getPlatform(); pe && pe->getConsoleInfo(&v) == kIOReturnSuccess)
+-		LOG("gop %s: firmware console base %lx rowBytes %lu %lux%lu depth %lu display %lu", when, v.v_baseAddr, v.v_rowBytes,
+-		    v.v_width, v.v_height, v.v_depth, v.v_display);
+-	else
+-		LOG("gop %s: firmware console info not available", when);
+-	// DCHUBBUB_COMPBUF_CTRL 0x4cb, DPP0 DPP_CONTROL 0xcc5, CNVC0 FORMAT_CONTROL 0xcd0, DIG0 FE 0x208b /
+-	// BE 0x20b0, DP0 LINK_CNTL 0x2108 / CONFIG 0x210b, PWRSEQ0 BL_PWM_CNTL 0x2f19 / PERIOD 0x2f1b,
+-	// DMCUB CNTL 0x1f6 / CNTL2 0x200 / SCRATCH0 0x1e3 / SCRATCH14 0x1f1 (boot options).
+-	LOG("gop %s: COMPBUF %x DPP0 %x CNVC0 %x DIG0 FE %x BE %x DP0 LINK %x CFG %x BL_PWM %x PERIOD %x DMCUB %x/%x S0 %x S14 %x",
+-	    when, mmioRead(D + 0x4cb), mmioRead(D + 0xcc5), mmioRead(D + 0xcd0), mmioRead(D + 0x208b), mmioRead(D + 0x20b0),
+-	    mmioRead(D + 0x2108), mmioRead(D + 0x210b), mmioRead(D + 0x2f19), mmioRead(D + 0x2f1b), mmioRead(D + 0x1f6),
+-	    mmioRead(D + 0x200), mmioRead(D + 0x1e3), mmioRead(D + 0x1f1));
+-	// Refresh rate without the pixel clock: OTG0 frame counter over 1 s (only if OTG0 is enabled).
+-	if (mmioRead(D + 0x1b41) & 1) {
+-		uint32_t f0 = mmioRead(D + 0x1b4c);
+-		IOSleep(1000);
+-		uint32_t f1 = mmioRead(D + 0x1b4c);
+-		LOG("gop %s: OTG0 frame counter %x -> %x in 1000 ms (%u frames)", when, f0, f1, f1 - f0);
+-	}
+-	// What the accelerator's AMDHWDisplay::getDisplayInfo will read from this stub (Radeonized's
+-	// journal, 15.x X6000: 'ATY,fb_offset' and friends), and what IOFramebuffer published.
+-	static const char *const keys[] {"ATY,fb_offset", "ATY,fb_linebytes", "ATY,fb_size", "IOFBCurrentPixelCount",
+-	                                  "IOFBMemorySize", "AAPL,boot-display", "connector-type", "display-connect-flags"};
+-	for (auto k : keys) {
+-		auto p = fb0 ? fb0->getProperty(k) : nullptr;
+-		if (auto d = OSDynamicCast(OSData, p))
+-			LOG("gop %s: fb0 %s = data[%u] %08x", when, k, d->getLength(),
+-			    d->getLength() >= 4 ? *static_cast<const uint32_t *>(d->getBytesNoCopy()) : 0);
+-		else if (auto n = OSDynamicCast(OSNumber, p))
+-			LOG("gop %s: fb0 %s = %llu", when, k, n->unsigned64BitValue());
+-		else
+-			LOG("gop %s: fb0 %s %s", when, k, p ? "(other type)" : "absent");
+-	}
+-}
+-
+-// The same census on request (NVRAM trigger rmb-census, kern_start.cpp), any time after boot.
+-void displayGopCensus(const char *when) {
+-	IOService *fb0 = nullptr;
+-	auto matching = IOService::serviceMatching("AMDRadeonX6000_AmdRadeonFramebuffer");
+-	auto iter = matching ? IOService::getMatchingServices(matching) : nullptr;
+-	OSSafeReleaseNULL(matching);
+-	while (auto svc = iter ? OSDynamicCast(IOService, iter->getNextObject()) : nullptr) {
+-		auto loc = svc->getLocation();
+-		if (!fb0 && loc && !strcmp(loc, "0")) {
+-			fb0 = svc;
+-			fb0->retain();
+-		}
+-	}
+-	OSSafeReleaseNULL(iter);
+-	gopCensus(fb0, when);
+-	OSSafeReleaseNULL(fb0);
+-}
+-
+ // Patch 0028 (-rmbgopfb, opt-in; needs rmbstage=3 -rmbfbstubs): Apple's AmdRadeonFramebuffer stubs
+ // serve the mode the firmware left lit on the eDP, without the DAL and without writing the DCN.
+ // The IOGraphics side (IOGraphics-599 IOFramebuffer.cpp, the 15.8.1 kext is IOGraphicsFamily 599):
+@@ -3479,13 +3186,6 @@ struct Irq {
+ 	volatile bool used, on;
+ };
+ Irq gIrq[24];
+-struct TxnSnap {
+-	volatile bool ready, logged;
+-	int fb;
+-	uint64_t addr, txn[6];
+-	uint32_t flip[16];
+-};
+-TxnSnap gTxnSnap[4];
+ IOSimpleLock *gIrqLock;
+ volatile UInt32 gTxnPending[4];
+ volatile SInt32 gTxnSeen;
+@@ -3707,18 +3407,15 @@ IOReturn enable(void *fb) {
+ }
+ 
+ IOItemCount getDisplayModeCount(void *fb) {
+-	first(0, "getDisplayModeCount", fb);
+ 	return 1;
+ }
+ IOReturn getDisplayModes(void *fb, IODisplayModeID *ids) {
+-	first(1, "getDisplayModes", fb);
+ 	if (!ids)
+ 		return kIOReturnBadArgument;
+ 	*ids = fbIndex(fb) == 0 ? ModeLit : ModeOffline;
+ 	return kIOReturnSuccess;
+ }
+ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info) {
+-	first(2, "getInformationForDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	if (!info)
+ 		return kIOReturnBadArgument;
+ 	bzero(info, sizeof(*info));
+@@ -3734,11 +3431,9 @@ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayM
+ 	return kIOReturnSuccess;
+ }
+ UInt64 getPixelFormatsForDisplayMode(void *fb, IODisplayModeID, IOIndex) {
+-	first(3, "getPixelFormatsForDisplayMode", fb);
+ 	return 0;  // deprecated; Apple's returns 0 too (c014af8)
+ }
+ const char *getPixelFormats(void *fb) {
+-	first(4, "getPixelFormats", fb);
+ 	static const char formats[] = IO32BitDirectPixels "\0";
+ 	return formats;
+ }
+@@ -3771,7 +3466,6 @@ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth)
+ 	return kIOReturnSuccess;
+ }
+ IOReturn getStartupDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth) {
+-	first(7, "getStartupDisplayMode", fb);
+ 	if (mode)
+ 		*mode = fbIndex(fb) == 0 ? ModeLit : ModeOffline;
+ 	if (depth)
+@@ -3783,11 +3477,9 @@ IOReturn setDisplayMode(void *fb, IODisplayModeID mode, IOIndex depth) {
+ 	return (mode == ModeLit && depth == 0) || mode == ModeOffline ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+ }
+ IOReturn setStartupDisplayMode(void *fb, IODisplayModeID mode, IOIndex) {
+-	first(9, "setStartupDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	return kIOReturnSuccess;  // nothing persisted
+ }
+ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInformation *t) {
+-	first(10, "getTimingInfoForDisplayMode", fb, static_cast<uint32_t>(mode));
+ 	if (!t)
+ 		return kIOReturnBadArgument;
+ 	if (mode == ModeOffline) {
+@@ -3810,7 +3502,6 @@ IOReturn setDetailedTimings(void *fb, OSArray *) {
+ 	return kIOReturnUnsupported;
+ }
+ IOReturn connectFlags(void *fb, IOIndex, IODisplayModeID mode, IOOptionBits *flags) {
+-	first(13, "connectFlags", fb, static_cast<uint32_t>(mode));
+ 	if (flags)
+ 		*flags = mode == ModeLit ? kDisplayModeValidFlag | kDisplayModeSafeFlag : 0;
+ 	return kIOReturnSuccess;
+@@ -3896,7 +3587,6 @@ IOReturn setCursorState(void *fb, SInt32, SInt32, bool) {
+ 	return kIOReturnUnsupported;
+ }
+ IOReturn getAttribute(void *fb, IOSelect sel, uintptr_t *value) {
+-	first(23, "getAttribute", fb, sel);
+ 	if (sel == 'amtr')
+ 		return gTxnPending[fbIndex(fb) & 3] ? kIOReturnNotReady : kIOReturnSuccess;  // *value untouched, as Apple's
+ 	if (sel == 'fbrs') {  // patch 0028b: size of the console reservation (reserveNDRVSpace), see publishFbProps
+@@ -3910,20 +3600,9 @@ IOReturn getAttribute(void *fb, IOSelect sel, uintptr_t *value) {
+ 		}
+ 		return kIOReturnSuccess;
+ 	}
+-	static IOSelect logged[32];
+-	static uint32_t n;
+-	bool known = false;
+-	for (uint32_t i = 0; i < n; i++)
+-		known |= logged[i] == sel;
+-	if (!known && n < 32) {
+-		logged[n++] = sel;
+-		LOG("gopfb: getAttribute(fb%d, '%c%c%c%c') -> unsupported", fbIndex(fb), (sel >> 24) & 0xff, (sel >> 16) & 0xff,
+-		    (sel >> 8) & 0xff, sel & 0xff);
+-	}
+ 	return kIOReturnUnsupported;  // 'crsr' (no hardware cursor), 'vclt', ...
+ }
+ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+-	first(24, "setAttribute", fb, sel, value);
+ 	int i = fbIndex(fb);
+ 	if (sel == 'amtr') {
+ 		if (!value)
+@@ -3946,21 +3625,10 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 			gTxnPending[i] = 1;  // retired by the next tick ('txni')
+ 		return kIOReturnSuccess;
+ 	}
+-	static IOSelect logged[32];
+-	static uint32_t n;
+-	bool known = false;
+-	for (uint32_t k = 0; k < n; k++)
+-		known |= logged[k] == sel;
+-	if (!known && n < 32) {
+-		logged[n++] = sel;
+-		LOG("gopfb: setAttribute(fb%d, '%c%c%c%c', %lx) -> success, nothing done", i, (sel >> 24) & 0xff, (sel >> 16) & 0xff,
+-		    (sel >> 8) & 0xff, sel & 0xff, value);
+-	}
+ 	return kIOReturnSuccess;  // power ('pwrs', 'dpow', 'spwr'), 'wsrv', ...: no hardware behind an inherited mode
+ }
+ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject *, void *), OSObject *target, void *ref,
+                                   void **interruptRef) {
+-	first(25, "registerForInterruptType", fb, type);
+ 	// Apple's registerForInterruptType looks every type up in its own interrupt table ([fb+0x8a58]->0x150) and
+ 	// only falls to "Interrupt Type Not Found" when it is missing; its 0x20000000 test only picks '.' for the log.
+ 	// Four printable bytes = IOFramebuffer type (handled here); anything else = GPU source of the accelerator.
+@@ -3995,7 +3663,6 @@ IOReturn registerForInterruptType(void *fb, IOSelect type, void (*proc)(OSObject
+ 	return kIOReturnNoResources;
+ }
+ IOReturn unregisterInterrupt(void *fb, void *ref) {
+-	first(26, "unregisterInterrupt", fb);
+ 	auto q = static_cast<Irq *>(ref);
+ 	if (q < gIrq || q >= gIrq + arrsize(gIrq))
+ 		return reinterpret_cast<IOReturn (*)(void *, void *)>(gfbOrgUnregIrq)(fb, ref);  // Apple's source
+@@ -4004,7 +3671,6 @@ IOReturn unregisterInterrupt(void *fb, void *ref) {
+ 	return kIOReturnSuccess;
+ }
+ IOReturn setInterruptState(void *fb, void *ref, UInt32 state) {
+-	first(27, "setInterruptState", fb, state);
+ 	auto q = static_cast<Irq *>(ref);
+ 	if (q < gIrq || q >= gIrq + arrsize(gIrq))
+ 		return reinterpret_cast<IOReturn (*)(void *, void *, UInt32)>(gfbOrgSetIrqState)(fb, ref, state);  // Apple's source
+@@ -4224,8 +3890,6 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
+ 	LOG("gopfb: HUBP0 flip on 'amtr' %s", gFlipOn ? "ON (only 0x3aca/0x3acb)" : "off");
+-	gVblSync = gRouted && checkKernelArgument("-rmbvblsync");  // patch 0054
+-	LOG("gopfb: tick %s", gVblSync ? "follows OTG0 V_BLANK_START (-rmbvblsync)" : "by timer (IOSleep)");
+ 	// Patch 0028c: boot of 26/11 00:19 hung at 248.97 s in _engine_initialize -> _engine_vcn_fw_loaded
+ 	// (1 s timeout) while VTDecoderXPCService decoded video, then VMPT/SDMA0 never completed
+ 	// (POLL_REGMEM) and watchdogd panicked. The upstream guard (noVideoEngine, VideoToolbox in
+@@ -4272,11 +3936,6 @@ static void stage4aOpen(void *, wait_result_t) {
+ 		return;
+ 	}
+ 	IOSleep(1000);
+-	// Read-only picture of what the BIOS left running (the DMCUB that drives the panel).
+-	if (mmioAvailable())
+-		LOG("4a: before open: DMCUB_CNTL %x CNTL2 %x SCRATCH0 %x SCRATCH14 %x; accel flags %x (enabled %d) vram desc %s",
+-		    mmioRead(DcnSeg2 + 0x1f6), mmioRead(DcnSeg2 + 0x200), mmioRead(DcnSeg2 + 0x1e3), mmioRead(DcnSeg2 + 0x1f1),
+-		    accelFlags(accel), (accelFlags(accel) >> 1) & 1, accelVram(accel) ? "set" : "null");
+ 	IOService *fb0 = nullptr;
+ 	unsigned count = 0;
+ 	matching = IOService::serviceMatching("AMDRadeonX6000_AmdRadeonFramebuffer");
+@@ -4292,7 +3951,6 @@ static void stage4aOpen(void *, wait_result_t) {
+ 	}
+ 	OSSafeReleaseNULL(iter);
+ 	LOG("4a: %u AmdRadeonFramebuffer services, framebuffer 0 %s", count, fb0 ? "found" : "NOT found");
+-	gopCensus(fb0, "before open");
+ 	displayGopFbSample();  // patch 0028: no-op without -rmbgopfb
+ 	if (fb0 && !checkKernelArgument("-rmbnoopen")) {
+ 		auto vt = *reinterpret_cast<mach_vm_address_t **>(fb0);
+@@ -4303,7 +3961,6 @@ static void stage4aOpen(void *, wait_result_t) {
+ 		if (!slot) {
+ 			LOG("4a: framebuffer open %llx not in vtable slots %zu-%zu, not opening", gFbOpen, FbOpenSlotMin, FbOpenSlotMax);
+ 		} else {
+-			LOG("4a: opening framebuffer 0 (vtable slot %zu)", slot);
+ 			auto r = reinterpret_cast<IOReturn (*)(IOService *)>(vt[slot])(fb0);
+ 			LOG("4a: framebuffer 0 open = %x (%s)", r, displayGopFbOn() ? "-rmbgopfb: 0 expected" : "an error is expected: enableController is refused");
+ 		}
+@@ -4312,11 +3969,6 @@ static void stage4aOpen(void *, wait_result_t) {
+ 	LOG("4a: after open: accel flags %x (enabled %d) vram desc %s; DMCUB_CNTL %x CNTL2 %x SCRATCH0 %x", accelFlags(accel),
+ 	    (accelFlags(accel) >> 1) & 1, accelVram(accel) ? "set" : "null", mmioAvailable() ? mmioRead(DcnSeg2 + 0x1f6) : 0,
+ 	    mmioAvailable() ? mmioRead(DcnSeg2 + 0x200) : 0, mmioAvailable() ? mmioRead(DcnSeg2 + 0x1e3) : 0);
+-	gopCensus(fb0, "after open");
+-	if (checkKernelArgument("-rmbgopcensus")) {
+-		IOSleep(30000);
+-		gopCensus(fb0, "30 s after open");  // WindowServer has tried (and failed) by now
+-	}
+ 	OSSafeReleaseNULL(fb0);
+ 	accel->release();
+ }
+diff --git a/src/RembrandtGfx/dmub.cpp b/src/RembrandtGfx/dmub.cpp
+index 48e5005..19d384c 100644
+--- a/src/RembrandtGfx/dmub.cpp
++++ b/src/RembrandtGfx/dmub.cpp
+@@ -105,7 +105,6 @@ void poll(void *, wait_result_t) {
+ 		IOSleep(i < 60000 ? 1 : 10);
+ 		if (!mmioAvailable())
+ 			continue;
+-		pwrseqWakeTick();
+ 		// Without -rmbphypoll: sample PHY A only every 2 s, and only while the DMUB inbox is idle.
+ 		if (phyPollOn() || (i % 2000 == 0 && mmioRead(DmcubInbox1Rptr) == mmioRead(DmcubInbox1Wptr))) {
+ 			uint32_t p = mmioRead(PhyA);
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 01b2a23..d95cba1 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -84,20 +84,17 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 		gEdpLinkPause = true;
+ 	}
+ 	else if (type == kIOMessageSystemHasPoweredOn) {
+-		smuSensorsResume();  // patch 0056
+ 		diskLogSleep(false);
+ 		gKiqSleepSkip = false;
+ 		edpAllowPowerOff(nullptr);  // aborted or finished sleep: wake training OFFs must stay NULLed
+ 		panelWakeWatch();
+ 		gEdpLinkPause = false;
+ 		gEdpLinkKick = true;
+-		vramCrcStep("full wake");
+ 	}
+ 	else if (cpuCapChange(type, arg, true)) {
+ 		// Resumed into dark wake: the sleep-entry panic clock must stop here (10-27 false panic
+ 		// 38 s after a WillSleep with two dark wakes and no HasPoweredOn in between).
+ 		LOG("wake: dark wake (capability change brings CPU back)");
+-		vramCrcStep("dark wake");
+ 		diskLogSleep(false);
+ 	}
+ 	// Power off: skip the PSP teardown + SMU MODE2. They only existed so the next VM start in the same
+@@ -186,7 +183,6 @@ uint64_t wrapPspTmrInit(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64
+ mach_vm_address_t orgPspPowerDown;
+ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	bool light = !(*reinterpret_cast<uint64_t *>(psp + 0x28) & 0x20) && (*reinterpret_cast<uint8_t *>(flags) & 1);
+-	gartCensus("sleep entry");
+ 	auto r = reinterpret_cast<Fn6>(orgPspPowerDown)(psp, flags, c, d, e, f);
+ 	LOG("psp-sleep: power_down_event (%s branch), C2PMSG_64 %08x", light ? "light" : "full/none", mmioRead(0x16080));
+ 	edpPanelPowerLost();
+@@ -203,7 +199,6 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
+ 			smuExitReset("psp-sleep");
+ 		}
+ 	} else {
+-		gartCensus("after psp-sleep");
+ 		gartSave();
+ 	}
+ 	vramCrcStep("psp-sleep");
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 634e047..356a2e2 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -39,67 +39,8 @@ static auto &kextHWLibs = kexts[0];
+ // the trampoline, so a RIP-relative lea or short jump there breaks the original (seen with
+ // _DevIsSupportedDevice, whose prologue loads _DeviceCapabilityTbl RIP-relative).
+ // Check with scripts/hook-safe.py.
+-#define TRACE_HOOK(name)                                                                     \
+-	static mach_vm_address_t org_##name;                                                     \
+-	static uint64_t wrap_##name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { \
+-		LOG(">> " #name "(%llx, %llx)", a, b);                                              \
+-		auto r = reinterpret_cast<Fn6>(org_##name)(a, b, c, d, e, f);                       \
+-		LOG("<< " #name " = %llx (lo32 %x)", r, static_cast<uint32_t>(r));                   \
+-		return r;                                                                            \
+-	}
+-
+-TRACE_HOOK(ttl_sw_init)
+-TRACE_HOOK(ttl_hw_init)
+-TRACE_HOOK(IpiSwInit)
+-TRACE_HOOK(IpiHwInit)
+-TRACE_HOOK(TlsSwInit)
+-TRACE_HOOK(TlsHwInit)
+-TRACE_HOOK(psp_sw_init)
+-TRACE_HOOK(PP_Initialize_internal)
+-TRACE_HOOK(PHM_Initialize)
+-TRACE_HOOK(PEM_Initialize)
+-TRACE_HOOK(PSM_Initialize)
+-TRACE_HOOK(PECI_Initialize)
+-TRACE_HOOK(PhwNavi21_Initialize)
+-TRACE_HOOK(PP_Tables_Initialize)
+-TRACE_HOOK(PP_ThermalController_Initialize)
+-TRACE_HOOK(PHM_RegAccessInitialize)
+-TRACE_HOOK(PP_Navi21_Thermal_Initialize)
+-TRACE_HOOK(psp_allocate_private_mem)
+-TRACE_HOOK(psp_ring_init)
+-TRACE_HOOK(psp_cmd_km_init)
+-TRACE_HOOK(psp_dtm_init)
+-TRACE_HOOK(psp_np_fw_init)
+-TRACE_HOOK(psp_cmd_km_reset)
+-TRACE_HOOK(psp_tmr_load)
+-TRACE_HOOK(gc_sw_init)
+-TRACE_HOOK(gc_get_config)
+-TRACE_HOOK(gc_set_fw_entry_info)
+-TRACE_HOOK(gc_init_fcn_ptr_list)
+-TRACE_HOOK(gc_validate_hw_config_tbl_version)
+-TRACE_HOOK(psp_hw_init)
+-TRACE_HOOK(psp_init_pfn_ptr)
+-TRACE_HOOK(ttlDevCreateInstance)
+-TRACE_HOOK(ttl_cgs_initialize)
+-TRACE_HOOK(validateCosInfo)
+-TRACE_HOOK(ttl_initialize)
+-static mach_vm_address_t org_TtlInitialize;
+-static uint64_t wrap_TtlInitialize(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	uint64_t in10 = b ? *reinterpret_cast<const uint64_t *>(b + 0x10) : 0;
+-	LOG(">> TtlInitialize(%llx, %llx) in10=%llx", a, b, in10);
+-	auto r = reinterpret_cast<Fn6>(org_TtlInitialize)(a, b, c, d, e, f);
+-	LOG("<< TtlInitialize = %llx", r);
+-	return r;
+-}
+-TRACE_HOOK(TtlServicesInitialize)
+-TRACE_HOOK(TtlInitializeCos)
+-TRACE_HOOK(TtlInitializeGmm)
+-TRACE_HOOK(TtlInitializeIcm)
+-TRACE_HOOK(TtlInitializePrm)
+-
+ // bcs_log(ctx, eventId, phase, a, b): AMD's SWIP event log. Bit 31 of eventId marks an error.
+ static mach_vm_address_t org_bcs_log;
+-static uint32_t bcsLogCount;
+ static uint64_t wrap_bcs_log(uint64_t ctx, uint64_t event, uint64_t phase, uint64_t a, uint64_t b, uint64_t f) {
+ 	if (bcsLogCount < 400 || (event & 0x80000000)) {
+ 		bcsLogCount++;
+@@ -137,7 +78,6 @@ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, ui
+ 			auto r = reinterpret_cast<Fn6>(org_vbs_post)(gVbs, 0, 0, 0, 0, 0);
+ 			LOG("wakepost: vbs_post = %llx, PWRSEQ0 PERIOD %x CNTL %x STATE %x", r & 0xFFFFFFFF, mmioRead(0x63db),
+ 			    mmioRead(0x63d9), mmioRead(0x63da));
+-			vramCrcStep("after vbs_post");
+ 			diskLogSync(1000);
+ 		}
+ 		pwrseqWakeArm();
+@@ -164,20 +104,6 @@ static uint64_t wrapMessageAccelerator(void *ctrl, uint64_t type, uint64_t a, ui
+ 	return r;
+ }
+ 
+-TRACE_HOOK(CtrlStart)
+-TRACE_HOOK(CtrlInitInternals)
+-TRACE_HOOK(CtrlPowerUp)
+-TRACE_HOOK(FbEnableController)
+-TRACE_HOOK(CreateCoreServices)
+-TRACE_HOOK(WranglerStart)
+-static mach_vm_address_t orgVendorAttr;
+-static uint64_t wrapVendorAttr(uint64_t self, uint64_t attr, uint64_t in, uint64_t inSize, uint64_t out, uint64_t args) {
+-	LOG(">> wrangler vendor_doDeviceAttribute(attr %llu)", attr & 0xFFFFFFFF);
+-	auto r = reinterpret_cast<Fn6>(orgVendorAttr)(self, attr, in, inSize, out, args);
+-	LOG("<< wrangler vendor_doDeviceAttribute(attr %llu) = %llx", attr & 0xFFFFFFFF, r);
+-	return r;
+-}
+-
+ // -rmbheadless: publish no AMD framebuffers. The display engine (DCN 3.1) isn't supported yet, so
+ // WindowServer stays on the emulated display and the 680M is used as a display-less (Metal) GPU.
+ static bool gHeadless;
+@@ -205,22 +131,6 @@ static bool gFbStagedOk;
+ // and whose only caller is this enableController. So the refusal sends that one message itself,
+ // once, in the same context Apple sends it, and still does not run powerUp (no PowerPlay, no DAL).
+ // -rmbnomsg6: don't.
+-static void s3Sample(const char *when);  // stage 3 measurement, defined below
+-// What the two accelerator messages change. messageAccelerator: accelerator at [ctrl+0x7960];
+-// powerUpHW: hardware at [acc+0x1a38], skips everything when [hw+0x30f] is already set;
+-// AMDHardware::setMemoryAllocationsEnabled: VMM at [hw+0x380]; the VM pool's channel is
+-// acc[0x1a78 + 8 * [acc+0x1e7c]] (be8444c); AMDHardware::enableInterrupts sets [hw+0x319] (bea9558).
+-static void accelState4a(uint64_t ctrl, const char *what, const char *when) {
+-	auto rq = [](uint64_t p, uint32_t o) { return p ? *reinterpret_cast<const volatile uint64_t *>(p + o) : 0ULL; };
+-	auto rb = [](uint64_t p, uint32_t o) { return p ? uint32_t(*reinterpret_cast<const volatile uint8_t *>(p + o)) : 0xffU; };
+-	uint64_t acc = rq(ctrl, 0x7960), hw = rq(acc, 0x1a38), vmm = rq(hw, 0x380);
+-	uint32_t idx = acc ? *reinterpret_cast<const volatile uint32_t *>(acc + 0x1e7c) : 0;
+-	LOG("4a: %s %s: accel %s hw %s hw+30f %u hw+319 %u accel+1eb8 %u accel flags %x; vmm %s +20 %s +28 %s +30 %s; channel[%u] %s", what, when,
+-	    acc ? "set" : "NULL", hw ? "set" : "NULL", rb(hw, 0x30f), rb(hw, 0x319), rb(acc, 0x1eb8),
+-	    acc ? *reinterpret_cast<const volatile uint32_t *>(acc + 0xc78) : 0, vmm ? "set" : "NULL",
+-	    rq(vmm, 0x20) ? "set" : "NULL", rq(vmm, 0x28) ? "set" : "NULL", rq(vmm, 0x30) ? "set" : "NULL", idx,
+-	    idx >= 16 ? "index out of range, not read" : rq(acc, 0x1a78 + 8 * idx) ? "set" : "NULL");
+-}
+ static uint64_t gCtrl4a;
+ // Patch 0037. Measured at the boot of 26/11 19:30 (0035): WindowServer composites in software
+ // (CA::OGL::SWContext) because CoreDisplay finds no display pipes: IOPresentmentGetMap gets no entry,
+@@ -272,28 +182,21 @@ static uint64_t wrapFbEnableControllerRefused(uint64_t fb, uint64_t, uint64_t, u
+ 			if (!gIrqMgr)  // Apple's call was never reached: leave the NVRAM trigger usable
+ 				gIrqDone = gIrqLive = false;
+ 		}
+-		accelState4a(ctrl, "msg6", "before");
+-		s3Sample("before msg6");
+ 		uint32_t zero = 0;
+ 		auto r = wrapMessageAccelerator(reinterpret_cast<void *>(ctrl), 6, reinterpret_cast<uint64_t>(&zero), 0, 0, 0);
+ 		LOG("4a: msg6 sent, messageAccelerator(6) = %llx (lo32 %llx)", r, r & 0xFFFFFFFF);
+-		accelState4a(ctrl, "msg6", "after");
+-		s3Sample("after msg6");
+ 		if ((r & 0xFFFFFFFF) == 0 && checkKernelArgument("-rmbagdc"))
+ 			agdcCreate(ctrl);
+ 	}
+ 	uint32_t fbs = ctrl ? *reinterpret_cast<uint8_t *>(ctrl + 0xbd) : 0;
+ 	if (autoIrq && ctrl && sent && !gMsg1bDone && gIrqOk && gIrqLive && fbs && calls >= fbs) {
+ 		gMsg1bDone = true;
+-		LOG("4a: enableController call %u of %u framebuffers: sending message 0x1b, as Apple does on the last one", calls, fbs);
+ 		sendMsg1b(ctrl, "boot");
+ 	}
+ 	// Patch 0028: with -rmbgopfb every stub reports success (CoreDisplay needs all of them open);
+ 	// fb 0 serves the inherited mode, the others are offline (display.cpp gopfb). Apple's DAL still
+ 	// does not run and nothing is written. Without the argument, or with a route missing, as 0027.
+ 	if (displayGopFbOn() && displayGopFbEnable(reinterpret_cast<void *>(fb)) == kIOReturnSuccess) {
+-		LOG("gopfb: AmdRadeonFramebuffer::enableController -> success without Apple's DAL (call %u, %u framebuffers, location %s)",
+-		    calls, fbs, reinterpret_cast<IOService *>(fb)->getLocation() ? reinterpret_cast<IOService *>(fb)->getLocation() : "?");
+ 		return kIOReturnSuccess;
+ 	}
+ 	LOG("4a: AmdRadeonFramebuffer::enableController refused (kIOReturnUnsupported), Apple's DAL not run (call %u, %u framebuffers)", calls, fbs);
+@@ -332,9 +235,6 @@ static void ihSnap(const char *when) {
+ 	    when, mmioRead(0x1120), mmioRead(0x1121), mmioRead(0x1122), mmioRead(0x1123), mmioRead(0x1124), mmioRead(0x1125),
+ 	    mmioRead(0x1126), mmioRead(0x112c), mmioRead(0x112f), mmioRead(0x1130), mmioRead(0x1138), mmioRead(0x113b),
+ 	    mmioRead(0x113c), irq, c, e, st, gIrqWritePassed, gIrqWriteDropped);
+-	for (uint32_t o = 0xa0; o < 0xe0; o += 8)
+-		LOG("irq %s: osssys +%x: %x %x %x %x %x %x %x %x", when, o, mmioRead(0x10A0 + o), mmioRead(0x10A1 + o), mmioRead(0x10A2 + o),
+-		    mmioRead(0x10A3 + o), mmioRead(0x10A4 + o), mmioRead(0x10A5 + o), mmioRead(0x10A6 + o), mmioRead(0x10A7 + o));
+ 	// SOC15 client ids: 4 DCE, 8 SDMA0, 0x12 VMC, 0x14 GRBM_CP (timestamp / EOP), 0x1b UTCL2.
+ 	char cl[224];
+ 	int k = 0;
+@@ -353,8 +253,6 @@ static bool irqStart(uint64_t ctrl, bool dry) {
+ 		return false;
+ 	}
+ 	gIrqMgr = im;
+-	accelState4a(ctrl, "irq", "before");
+-	ihSnap("before");
+ 	LOG("irq: calling AmdInterruptManager::startInterrupts, register writes %s; manager flags %x, controller flags %x",
+ 	    dry ? "all DROPPED and logged (rmb-irq=d)" : "to OSSSYS and GC/SDMA0 PASS, the rest dropped", *reinterpret_cast<uint8_t *>(im + 0x78),
+ 	    *reinterpret_cast<uint8_t *>(ctrl + 0x5f18));
+@@ -364,32 +262,15 @@ static bool irqStart(uint64_t ctrl, bool dry) {
+ 	LOG("irq: startInterrupts = %llx; manager flags %x, MSI source index %d, controller flags %x", r & 0xFFFFFFFF,
+ 	    *reinterpret_cast<uint8_t *>(im + 0x78), *reinterpret_cast<int32_t *>(im + 0x58), *reinterpret_cast<uint8_t *>(ctrl + 0x5f18));
+ 	IOSleep(200);
+-	ihSnap("after");
+ 	return !(r & 0xFFFFFFFF);
+ }
+ // One step of the watchdog, every 100 ms: true once the ring had to be stopped.
+-// Patch 0060: by default the watchdog only measures and never stops the ring. Measured on the 82X5
+-// (macOS 15.8.5, series 0001 to 0059) 3707 s after boot, with a page of sixty 4000x3000 photos
+-// scrolling in Firefox: one sample of 2282 get-wptr calls with 2316 entries (clients 8 SDMA0 and
+-// 0x14 GRBM_CP) passed the limit of 2000 calls, the ring was stopped and the MSI disabled, and from
+-// then on every channel timed out ("Signaling hardware error", SDMA0, SDMA0_PAGE and GFX busy)
+-// until the restart. Now a sample over 2000 calls or 20000 entries, or with the overflow bit of
+-// IH_RB_WPTR, is logged, at most once every 10 s, and the ring keeps running (the accelerator's
+-// own handler owns the ring, the kext writes nothing to it); the line of each minute carries the
+-// peak of that minute.
+-// `-rmbirqwatch` = the watchdog stops the ring again, at 5000 get-wptr calls or 50000 entries in
+-// 100 ms, or on the overflow bit.
+ static bool irqWatch() {
+ 	static uint32_t lastCalls, lastEntries, quiet, samples, peakCalls, peakEntries, over, overLogged;
+ 	static int stops = -1;
+ 	static bool stopped;
+ 	if (stopped || !gIrqMgr)
+ 		return stopped;
+-	if (stops < 0) {
+-		stops = checkKernelArgument("-rmbirqwatch") ? 1 : 0;
+-		LOG("irq: watchdog: %s", stops ? "stops the ring at 5000 get-wptr calls or 50000 entries in 100 ms, or on overflow (-rmbirqwatch)"
+-		                               : "measures only, the ring is never stopped (-rmbirqwatch absent)");
+-	}
+ 	uint32_t c, e, st;
+ 	ihFlushStats(c, e, st);
+ 	uint32_t dc = c - lastCalls, de = e - lastEntries, wptr = mmioRead(0x1124);
+@@ -406,24 +287,6 @@ static bool irqWatch() {
+ 		if (pci && idx >= 0)
+ 			LOG("irq: WATCHDOG: disableInterrupt(%d) = %x", idx, pci->disableInterrupt(idx));
+ 		ihSnap("stopped");
+-		return stopped;
+-	}
+-	if (dc > peakCalls)
+-		peakCalls = dc;
+-	if (de > peakEntries)
+-		peakEntries = de;
+-	if (dc > 2000 || de > 20000 || overflow) {
+-		over++;
+-		if (!overLogged || samples - overLogged >= 100) {
+-			overLogged = samples;
+-			LOG("irq: watchdog: %s (in 100 ms: %u get-wptr calls, %u entries; wptr %x), %u s after the start: ring left running (sample %u of this kind)",
+-			    overflow ? "overflow bit" : "busy sample", dc, de, wptr, samples / 10, over);
+-		}
+-	}
+-	if (++quiet % 600 == 0) {
+-		LOG("irq: watchdog: peak of the last minute in 100 ms: %u get-wptr calls, %u entries; %u busy samples since the start", peakCalls, peakEntries, over);
+-		peakCalls = peakEntries = 0;
+-		ihSnap("alive");  // once a minute
+ 	}
+ 	return stopped;
+ }
+@@ -443,13 +306,8 @@ void irqStopForShutdown(const char *why) {
+ // messageAccelerator(0x1b) returns e00002c7 on its success path too (be418cf, right after
+ // AMDHardware::enableInterrupts); what tells success is [hw+0x319] going to 1.
+ static void sendMsg1b(uint64_t ctrl, const char *how) {
+-	accelState4a(ctrl, "msg1b", "before");
+-	s3Sample("before msg1b");
+ 	auto r = wrapMessageAccelerator(reinterpret_cast<void *>(ctrl), 0x1b, 0, 0, 0, 0);
+ 	LOG("4a: msg1b sent (%s), messageAccelerator(0x1b) = %llx (lo32 %llx; e00002c7 is the normal return)", how, r, r & 0xFFFFFFFF);
+-	accelState4a(ctrl, "msg1b", "after");
+-	s3Sample("after msg1b");
+-	ihSnap("after msg1b");
+ }
+ static void msg1bThread(void *, wait_result_t) {
+ 	// -1: absent; otherwise the first byte of the value.
+@@ -883,7 +741,6 @@ static void processFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_add
+ 		{"__ZN29AMDRadeonX6000_AmdGpuWrangler5startEP9IOService", wrap_WranglerStart, org_WranglerStart},
+ 		{"__ZN31AMDRadeonX6000_AmdAsicInfoNavi218populateDeviceInfoEv", wrapPopulateDeviceInfo, orgPopulateDeviceInfo},
+ 		{"__ZN31AMDRadeonX6000_AmdAsicInfoNavi218populateXGmiConfigEv", wrapPopulateXGmiConfig, orgPopulateXGmiConfig},
+-		{"__ZN29AMDRadeonX6000_AmdGpuWrangler24vendor_doDeviceAttributeEjPmmS0_S0_P25IOExternalMethodArguments", wrapVendorAttr, orgVendorAttr},
+ 	};
+ 	if (!s2)
+ 		displayRoute(patcher, index, address, size);
+@@ -969,27 +826,17 @@ static int64_t gSawCapEntry = -1, gSawPspInit = -1;
+ static uint32_t gSawPspMajor, gSawGcVersion;
+ uint32_t gcHwVersion() { return gRealGcVersion ? gRealGcVersion : gSawGcVersion; }
+ static uint64_t wrap_ttlSetDeviceCapabilityEntry(uint64_t ctx, uint64_t dev, uint64_t intRev, uint64_t extRev, uint64_t e, uint64_t f) {
+-	LOG("ttlSetDeviceCapabilityEntry(dev %llx, internal rev %llx, external rev %llx) -> using internal rev 0",
+-		dev & 0xFFFFFFFF, intRev & 0xFFFFFFFF, extRev & 0xFFFFFFFF);
+ 	auto r = reinterpret_cast<Fn6>(org_ttlSetDeviceCapabilityEntry)(ctx, dev, 0, extRev, e, f);
+ 	LOG("ttlSetDeviceCapabilityEntry = %llx", r & 0xFF);
+ 	gSawCapEntry = r & 0xFF;
+ 	return r;
+ }
+ 
+-// IP discovery entry (0x260 bytes): +0x0 hw id, +0x8 major, +0xC minor, +0x10 revision.
+-static mach_vm_address_t org_get_hw_revision;
+-static uint64_t wrap_get_hw_revision(uint64_t maj, uint64_t min, uint64_t rev, uint64_t d, uint64_t e, uint64_t f) {
+-	LOG("get_hw_revision(%llu.%llu.%llu)", maj & 0xFFFF, min & 0xFFFF, rev & 0xFFFF);
+-	return reinterpret_cast<Fn6>(org_get_hw_revision)(maj, min, rev, d, e, f);
+-}
+-
+ // HWLibs only implements PSP 3.1 and 11.0. Rembrandt's MP0 is 13.x; present it as Navi 23's
+ // 11.0.11 so the PSP 11 code paths get selected (the differing parts get routed separately).
+ static mach_vm_address_t org_psp_asic_type_init;
+ static uint64_t wrap_psp_asic_type_init(uint64_t psp, uint64_t info, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto ip = reinterpret_cast<uint32_t *>(info);
+-	LOG("psp_asic_type_init: MP0 %u.%u.%u", ip[2], ip[3], ip[4]);
+ 	gSawPspMajor = ip[2];
+ 	uint8_t copy[0x260];
+ 	if (ip[2] == 13) {
+@@ -997,7 +844,6 @@ static uint64_t wrap_psp_asic_type_init(uint64_t psp, uint64_t info, uint64_t c,
+ 		auto cp = reinterpret_cast<uint32_t *>(copy);
+ 		cp[2] = 11, cp[3] = 0, cp[4] = 11;
+ 		info = reinterpret_cast<uint64_t>(copy);
+-		LOG("psp_asic_type_init: presenting MP0 as 11.0.11");
+ 	}
+ 	auto r = reinterpret_cast<Fn6>(org_psp_asic_type_init)(psp, info, c, d, e, f);
+ 	LOG("psp_asic_type_init = %llx, psp type %u", r & 0xFFFFFFFF, *reinterpret_cast<uint32_t *>(psp + 0x7d94));
+@@ -1025,14 +871,6 @@ static uint64_t wrap_gc_get_hw_version(uint64_t a, uint64_t b, uint64_t c, uint6
+ 	return v == 0xa0303 || v == 0xa0307 ? 0xa0304 : v;  // 680M = 10.3.3, 610M = 10.3.7
+ }
+ 
+-// PSP mailbox dump around KM ring creation (MP0 seg0 0x16000; C2PMSG_n = 0x40 + n).
+-static void dumpPspMailbox(const char *when) {
+-	constexpr uint32_t mp0 = 0x16000;
+-	LOG("psp %s: C2PMSG_35 %08x 64 %08x 69 %08x 70 %08x 71 %08x 81 %08x", when,
+-		mmioRead(mp0 + 0x63), mmioRead(mp0 + 0x80), mmioRead(mp0 + 0x85), mmioRead(mp0 + 0x86),
+-		mmioRead(mp0 + 0x87), mmioRead(mp0 + 0x91));
+-}
+-
+ // The host's amdgpu (or an earlier VM run) leaves a KM ring / error status behind in the PSP,
+ // which keeps running across VM restarts. Destroy rings first, as Linux psp_v13_0_ring_stop does.
+ static void pspDestroyRings() {
+@@ -1044,27 +882,12 @@ static void pspDestroyRings() {
+ 	LOG("psp: destroy rings -> C2PMSG_64 %08x", mmioRead(c2pmsg64));
+ }
+ 
+-static void s3Sample(const char *when);  // stage 3 measurement, defined below
+-
+ static mach_vm_address_t org_psp_ring_create;
+ static uint64_t wrap_psp_ring_create(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	dumpPspMailbox("before ring create");
+-	// The command processor goes busy somewhere between "before hw init" (GRBM 3028) and the TOC
+-	// (GRBM a0003028); the ring teardown and creation are in that window. Sample around each.
+-	if (b == 2)
+-		s3Sample("before gart census");
+-	if (b == 2)
+-		gartCensus("before KM ring create");
+ 	// Only before the KM ring (type 2), which HWLibs creates first: DESTROY_RINGS tears down every
+ 	// ring, including the KM ring HWLibs created moments ago when it later creates the UM ring (type 1).
+ 	// Every time, not once per boot: the PSP keeps its rings across guest S3 + host S3, and the wake
+ 	// powerUp's KM ring create fails against the stale one.
+-	if (b == 2) {
+-		s3Sample("before destroy rings");
+-		pspDestroyRings();
+-		s3Sample("after destroy rings");
+-	}
+-	auto r = reinterpret_cast<Fn6>(org_psp_ring_create)(a, b, c, d, e, f);
+ 	if (b == 2)
+ 		s3Sample("after KM ring create");
+ 	dumpPspMailbox("after ring create");
+@@ -1133,89 +956,14 @@ static uint64_t wrap_PEM_ExcuteEventChain(uint64_t ctx, uint64_t chain, uint64_t
+ // register need the carve-out's system physical address: VRAM offset + (GCMC_VM_FB_OFFSET << 24),
+ // as Linux's amdgpu_gmc_vram_mc2pa does. HWLibs' vm_10_1 does this only when the device caps mark
+ // the ASIC as UMA (vm ctx +0xc, bits 0x18), and the Navi 23 capability row we use says dGPU.
+-// Stage 3 measurement (patch 0016), read-only: one line with the command processor, RLC and GC
+-// memory state at a named point. Names and offsets from Linux v6.12 gc_10_3_0_offset.h.
+-static void s3Sample(const char *when) {
+-	if (rmbStage() != 3 || !mmioAvailable())
+-		return;
+-	constexpr uint32_t G0 = 0x1260, G1 = 0xA000;
+-	LOG("s3 %s: GRBM %x STATUS2 %x CP_STAT %x CPC %x CPF %x RLC_CNTL %x RLC_STAT %x BOOTLOAD %x", when,
+-	    mmioRead(G0 + 0x0da4), mmioRead(G0 + 0x0da2), mmioRead(G0 + 0x0f40), mmioRead(G0 + 0x0e24),
+-	    mmioRead(G0 + 0x0e27), mmioRead(G1 + 0x4c00), mmioRead(G1 + 0x4c04), mmioRead(G1 + 0x4e8d));
+-	LOG("s3 %s: FB %x-%x off %x SYSAP %x-%x ctx0 cntl %x pt %x_%08x start %x_%08x end %x_%08x fault %x addr %x_%08x", when,
+-	    mmioRead(G0 + 0x16fc), mmioRead(G0 + 0x16fd), mmioRead(G0 + 0x16e7), mmioRead(G0 + 0x1701),
+-	    mmioRead(G0 + 0x1702), mmioRead(G0 + 0x15fc), mmioRead(G0 + 0x1668), mmioRead(G0 + 0x1667),
+-	    mmioRead(G0 + 0x1688), mmioRead(G0 + 0x1687), mmioRead(G0 + 0x16a8), mmioRead(G0 + 0x16a7),
+-	    mmioRead(G0 + 0x15c8), mmioRead(G0 + 0x15ca), mmioRead(G0 + 0x15c9));
+-	// Address translation (UTCL2 / GCVM L2) and shader-array harvest state (patch 0021).
+-	LOG("s3 %s: UTCL2_HARVEST_BYPASS yc(16f8) %x CC_SA_DIS %x USER_SA_DIS %x L2_CNTL %x %x %x %x L2_STATUS %x L1_TLB %x FAULT_CNTL %x GB_ADDR %x CC_SH_ARRAY %x USER_SH_ARRAY %x RLC_SAFE %x",
+-	    when, mmioRead(G0 + 0x16f8), mmioRead(G0 + 0x0fe9), mmioRead(G0 + 0x0fea),
+-	    mmioRead(G0 + 0x15bc), mmioRead(G0 + 0x15bd), mmioRead(G0 + 0x15be), mmioRead(G0 + 0x15d4),
+-	    mmioRead(G0 + 0x15bf), mmioRead(G0 + 0x1703), mmioRead(G0 + 0x15c4), mmioRead(G0 + 0x13de),
+-	    mmioRead(G0 + 0x100f), mmioRead(G0 + 0x1010), mmioRead(G1 + 0x4ca0));
+-	// Patch 0022, read-only: where the command processor is stalled, which DMA it holds and to
+-	// which address, and the system aperture (Linux gfxhub_v2_1_init_system_aperture_regs).
+-	// GCVM_INVALIDATE_ENG*_SEM (0x160d) is NOT read: reading it takes the semaphore.
+-	LOG("s3 %s: CP_STALLED 1 %x 2 %x 3 %x CP_BUSY %x CPF_STALLED %x CPF_BUSY %x CPC_STALLED %x CPC_BUSY %x; DMA_ME ctl %x src %x_%08x dst %x_%08x cmd %x; DMA_PFP ctl %x src %x_%08x dst %x_%08x cmd %x; DMA_CNTL %x TAGS %x",
+-	    when, mmioRead(G0 + 0x0f3d), mmioRead(G0 + 0x0f3e), mmioRead(G0 + 0x0f3c), mmioRead(G0 + 0x0f3f),
+-	    mmioRead(G0 + 0x0e29), mmioRead(G0 + 0x0e28), mmioRead(G0 + 0x0e26), mmioRead(G0 + 0x0e25),
+-	    mmioRead(G1 + 0x2078), mmioRead(G1 + 0x2081), mmioRead(G1 + 0x2080), mmioRead(G1 + 0x2083),
+-	    mmioRead(G1 + 0x2082), mmioRead(G1 + 0x2084), mmioRead(G1 + 0x2077), mmioRead(G1 + 0x2086),
+-	    mmioRead(G1 + 0x2085), mmioRead(G1 + 0x2088), mmioRead(G1 + 0x2087), mmioRead(G1 + 0x2089),
+-	    mmioRead(G1 + 0x208a), mmioRead(G1 + 0x208b));
+-	LOG("s3 %s: AGP bot %x top %x base %x SYSAP_DEFAULT %x_%08x FAULT_CNTL2 %x INVALIDATE_ENG0 req %x ack %x", when,
+-	    mmioRead(G0 + 0x16ff), mmioRead(G0 + 0x16fe), mmioRead(G0 + 0x1700), mmioRead(G0 + 0x16e9),
+-	    mmioRead(G0 + 0x16e8), mmioRead(G0 + 0x15c5), mmioRead(G0 + 0x161f), mmioRead(G0 + 0x1631));
+-}
+-
+ static mach_vm_address_t org_get_uma_physical_fb_offset;
+ static uint64_t wrap_get_uma_physical_fb_offset(uint64_t vm, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	s3Sample("before get_uma");
+-	if (rmbStage() == 3)
+-		LOG("s3 vm flags before get_uma: +0xc=%x +0x210=%llx", *reinterpret_cast<uint8_t *>(vm + 0xc),
+-		    *reinterpret_cast<uint64_t *>(vm + 0x210));
+ 	*reinterpret_cast<uint8_t *>(vm + 0xc) |= 0x8;
+ 	auto r = reinterpret_cast<Fn6>(org_get_uma_physical_fb_offset)(vm, b, c, d, e, f);
+ 	LOG("vm: UMA physical FB offset %llx", *reinterpret_cast<uint64_t *>(vm + 0x210));
+-	s3Sample("after get_uma");
+-	return r;
+-}
+-
+-// Stage 3 measurement (patch 0016): every HWLibs wait goes through AmdTtlServices::cosWaitForFunc
+-// (cos_wait_for_input: +0 callback, +8 context, +0x10 timeout in ms). Apple's own timeout message
+-// prints the callback as <ptr>; print it as an offset from the HWLibs load address instead, so the
+-// function that waits has a name. Only waits of 20 ms or more are logged.
+-static mach_vm_address_t org_cosWaitForFunc;
+-static uint64_t wrap_cosWaitForFunc(uint64_t self, uint64_t in, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	uint64_t cb = in ? *reinterpret_cast<const uint64_t *>(in) : 0;
+-	uint32_t tmo = in ? *reinterpret_cast<const uint32_t *>(in + 0x10) : 0;
+-	// The caller is the per-IP wrapper (_gvm_cos_wait_for, _psp_cos_wait_for, ...): it says which IP waits.
+-	uint64_t caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+-	uint64_t t0 = mach_absolute_time(), ns;
+-	auto r = reinterpret_cast<Fn6>(org_cosWaitForFunc)(self, in, c, d, e, f);
+-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	vcnWaitSeen(cb, tmo, ns / 1000000, r & 0xFFFFFFFF);
+-	if (ns >= 20000000) {
+-		LOG("s3 wait: callback +%llx caller +%llx timeout %u ms took %llu ms ret %llx", cb ? cb - gHWLibsBase : 0,
+-		    caller - gHWLibsBase, tmo, ns / 1000000, r & 0xFFFFFFFF);
+-		s3Sample("after long wait");
+-	}
+ 	return r;
+ }
+ 
+-// Stage 3 measurement (patch 0016): the GC and GVM step/event index handed to the Apple logger
+-// (index into _gc_log_event_map / _gvm_log_event_map). Index 7 of the GC map is the normal
+-// "firmware list built" mark (0xc00c0401).
+-static mach_vm_address_t org_gc_cos_write_amdlog, org_gvm_cos_write_amdlog;
+-static uint64_t wrap_gc_cos_write_amdlog(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	LOG("s3 gc amdlog: index %#llx", b & 0xFFFFFFFF);
+-	return reinterpret_cast<Fn6>(org_gc_cos_write_amdlog)(a, b, c, d, e, f);
+-}
+-static uint64_t wrap_gvm_cos_write_amdlog(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	LOG("s3 gvm amdlog: index %#llx", b & 0xFFFFFFFF);
+-	return reinterpret_cast<Fn6>(org_gvm_cos_write_amdlog)(a, b, c, d, e, f);
+-}
+-
+ // Clamps a power state's clocks to the PowerPlay table's limits and divides by them; with no
+ // pptable on Rembrandt they are all zero (divide error). PMFW owns DPM, so leave states as-is.
+ static uint64_t wrap_ApplyClocksAdjustRules(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+@@ -1226,14 +974,6 @@ static uint64_t wrap_ApplyClocksAdjustRules(uint64_t, uint64_t, uint64_t, uint64
+ // and vm_10_3_hw_init programs more GC registers; after each, put Rembrandt's golden values back.
+ static mach_vm_address_t org_execute_register_golden_settings, org_gc_10_3_initialize_registers, org_gc_check_ucode_loaded_10_1;
+ static uint64_t wrap_gc_check_ucode_loaded_10_1(uint64_t gc, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	auto g = reinterpret_cast<const uint8_t *>(gc);
+-	uint32_t regStat = g ? *reinterpret_cast<const uint32_t *>(g + 0xb38) : 0;
+-	uint32_t regBoot = g ? *reinterpret_cast<const uint32_t *>(g + 0xb3c) : 0;
+-	uint32_t f322 = g ? g[0x322] : 0, f326 = g ? g[0x326] : 0, f329 = g ? g[0x329] : 0;
+-	LOG("gc_check_ucode_loaded: enter flags 322=%u 326=%u 329=%u regStat=%x regBoot=%x; RLC_CNTL=%x RLC_STAT=%x BOOTLOAD=%x CP_STAT=%x GRBM=%x",
+-	    f322, f326, f329, regStat, regBoot,
+-	    mmioRead(0xA000 + 0x4c00), mmioRead(0xA000 + 0x4c04), mmioRead(0xA000 + 0x4e8d),
+-	    mmioRead(0x1260 + 0x0f40), mmioRead(0x1260 + 0x0da4));
+ 	auto r = reinterpret_cast<Fn6>(org_gc_check_ucode_loaded_10_1)(gc, b, c, d, e, f);
+ 	uint32_t rlcCntl = mmioRead(0xA000 + 0x4c00), rlcStat = mmioRead(0xA000 + 0x4c04);
+ 	uint32_t bootload = mmioRead(0xA000 + 0x4e8d), cpStat = mmioRead(0x1260 + 0x0f40);
+@@ -1288,13 +1028,11 @@ static uint64_t wrap_gc_check_ucode_loaded_10_1(uint64_t gc, uint64_t b, uint64_
+ }
+ static uint64_t wrap_execute_register_golden_settings(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto r = reinterpret_cast<Fn6>(org_execute_register_golden_settings)(a, b, c, d, e, f);
+-	LOG("golden: after execute_register_golden_settings (%llx)", r);
+ 	applyGcGolden();
+ 	return r;
+ }
+ static uint64_t wrap_gc_10_3_initialize_registers(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto r = reinterpret_cast<Fn6>(org_gc_10_3_initialize_registers)(a, b, c, d, e, f);
+-	LOG("golden: after gc_10_3_initialize_registers (%llx)", r);
+ 	applyGcGolden();
+ 	return r;
+ }
+@@ -1376,12 +1114,9 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	LOG(">> ttl_hw_init(%llx, %llx)", a, b);
+ 	auto r = reinterpret_cast<Fn6>(org_ttl_hw_init_s3)(a, b, c, d, e, f);
+ 	LOG("<< ttl_hw_init = %llx (bool: %u)", r, static_cast<unsigned>(r & 0xFF));
+-	s3Sample("after ttl_hw_init");
+ 	return r;
+ }
+ 
+-// -rmbpsponly: let Apple's psp_hw_init run (rings, TMR, firmware load), then report failure so
+-// ttl_hw_init stops before the GC is brought up, and go back to stage 2's write rules.
+ static uint64_t stage3_psp_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	if (!gStage3Armed) {
+ 		LOG("stage 3: psp_hw_init BLOCKED (the preflight has not passed), returning 1 without running Apple's code");
+@@ -1400,7 +1135,6 @@ static uint64_t stage3_psp_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ }
+ 
+ // 610M fixes that follow what Linux v6.12 does for GC 10.3.7 / MP0 13.0.8 (patch 0017).
+-// Each has a boot-arg that restores Apple's Navi 23 behaviour.
+ 
+ // (a) _psp_asd_load sends the Navi 23 ASD embedded in HWLibs (_psp_asd_bin, command 0x4). The
+ // 13.0.8 TOS refuses it in every stage 3 boot (event 0x140402, tag 0x7), and HWLibs carries on as
+@@ -1452,7 +1186,6 @@ static uint64_t wrap_gc_check_grbm_cam_remap_10_3(uint64_t a, uint64_t b, uint64
+ static mach_vm_address_t org_gc_golden_settings_execution;
+ static uint64_t wrap_gc_golden_settings_execution(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto r = reinterpret_cast<Fn6>(org_gc_golden_settings_execution)(a, b, c, d, e, f);
+-	LOG("golden: after gc_golden_settings_execution");  // the function sets no return value
+ 	applyGcGolden();
+ 	return r;
+ }
+@@ -1492,7 +1225,6 @@ static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64
+ 	LOG("s3 clean_pt: [gvm]+0xe70 %u -> 1 for this call; ctx0 cntl %x; table cpu ptr %s (low %08x), mc %x_%08x, first %#llx + rest %#llx = %#llx bytes",
+ 	    old, ctx0, cpu ? "set" : "NULL", static_cast<uint32_t>(cpu), static_cast<uint32_t>(mc >> 32),
+ 	    static_cast<uint32_t>(mc), first, rest, first + rest);
+-	s3Sample("before clean_pt");
+ 	*e70 = 1;
+ 	auto r = reinterpret_cast<Fn6>(org_vm_clean_primary_page_table)(vm, b, c, d, e, f);
+ 	*e70 = old;
+@@ -1504,11 +1236,9 @@ static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64
+ 		for (uint64_t p = cpu & ~63ull; p < cpu + first + rest; p += 64)
+ 			asm volatile("clflush (%0)" : : "r"(p) : "memory");
+ 		asm volatile("mfence" : : : "memory");
+-		LOG("s3 clean_pt: CPU cache flushed over %#llx bytes", first + rest);
+ 	} else {
+ 		LOG("s3 clean_pt: CPU cache flush skipped (cpu ptr %s, size %#llx)", cpu ? "set" : "NULL", first + rest);
+ 	}
+-	s3Sample("after clean_pt");
+ 	return r;
+ }
+ 
+@@ -1547,28 +1277,6 @@ static uint64_t wrap_gc_10_3_1_initialize_utcl2_bypass_groups(uint64_t a, uint64
+ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	bool s2 = rmbStage() == 2, s3 = rmbStage() == 3;
+ 	KernelPatcher::RouteRequest requests[] {
+-		{"_ttl_sw_init", wrap_ttl_sw_init, org_ttl_sw_init},
+-		{"_ttl_hw_init", s3 ? stage3_ttl_hw_init : s2 ? block_ttl_hw_init : wrap_ttl_hw_init, s3 ? org_ttl_hw_init_s3 : org_ttl_hw_init},
+-		{"_IpiSwInit", wrap_IpiSwInit, org_IpiSwInit},
+-		{"_IpiHwInit", wrap_IpiHwInit, org_IpiHwInit},
+-		{"_TlsSwInit", wrap_TlsSwInit, org_TlsSwInit},
+-		{"_TlsHwInit", wrap_TlsHwInit, org_TlsHwInit},
+-		{"_psp_sw_init", wrap_psp_sw_init, org_psp_sw_init},
+-		{"_PP_Initialize_internal", wrap_PP_Initialize_internal, org_PP_Initialize_internal},
+-		{"_PHM_Initialize", wrap_PHM_Initialize, org_PHM_Initialize},
+-		{"_PEM_Initialize", wrap_PEM_Initialize, org_PEM_Initialize},
+-		{"_PSM_Initialize", wrap_PSM_Initialize, org_PSM_Initialize},
+-		{"_PECI_Initialize", wrap_PECI_Initialize, org_PECI_Initialize},
+-		{"_PhwNavi21_Initialize", wrap_PhwNavi21_Initialize, org_PhwNavi21_Initialize},
+-		{"_PP_Tables_Initialize", wrap_PP_Tables_Initialize, org_PP_Tables_Initialize},
+-		{"_PP_ThermalController_Initialize", wrap_PP_ThermalController_Initialize, org_PP_ThermalController_Initialize},
+-		{"_PHM_RegAccessInitialize", wrap_PHM_RegAccessInitialize, org_PHM_RegAccessInitialize},
+-		{"_PP_Navi21_Thermal_Initialize", wrap_PP_Navi21_Thermal_Initialize, org_PP_Navi21_Thermal_Initialize},
+-		{"_psp_allocate_private_mem", wrap_psp_allocate_private_mem, org_psp_allocate_private_mem},
+-		{"_psp_ring_init", wrap_psp_ring_init, org_psp_ring_init},
+-		{"_psp_cmd_km_init", wrap_psp_cmd_km_init, org_psp_cmd_km_init},
+-		{"_psp_dtm_init", wrap_psp_dtm_init, org_psp_dtm_init},
+-		{"_psp_np_fw_init", wrap_psp_np_fw_init, org_psp_np_fw_init},
+ 		{"_psp_ring_create", wrap_psp_ring_create, org_psp_ring_create},
+ 		{"_psp_cmd_km_reset", wrap_psp_cmd_km_reset, org_psp_cmd_km_reset},
+ 		{"_psp_tmr_load", wrap_psp_tmr_load, org_psp_tmr_load},
+@@ -1578,14 +1286,6 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 		{"_execute_register_golden_settings", wrap_execute_register_golden_settings, org_execute_register_golden_settings},
+ 		{"_gc_10_3_initialize_registers", wrap_gc_10_3_initialize_registers, org_gc_10_3_initialize_registers},
+ 		{"_gc_check_ucode_loaded_10_1", wrap_gc_check_ucode_loaded_10_1, org_gc_check_ucode_loaded_10_1},
+-		{"_gc_set_fw_entry_info", wrap_gc_set_fw_entry_info, org_gc_set_fw_entry_info},
+-		{"_gc_init_fcn_ptr_list", wrap_gc_init_fcn_ptr_list, org_gc_init_fcn_ptr_list},
+-		{"_gc_validate_hw_config_tbl_version", wrap_gc_validate_hw_config_tbl_version, org_gc_validate_hw_config_tbl_version},
+-		{"_psp_hw_init", s3 ? stage3_psp_hw_init : s2 ? block_psp_hw_init : wrap_psp_hw_init, s3 ? org_psp_hw_init_s3 : org_psp_hw_init},
+-		{"_psp_init_pfn_ptr", wrap_psp_init_pfn_ptr, org_psp_init_pfn_ptr},
+-		{"_ttlDevCreateInstance", wrap_ttlDevCreateInstance, org_ttlDevCreateInstance},
+-		{"_ttl_cgs_initialize", wrap_ttl_cgs_initialize, org_ttl_cgs_initialize},
+-		{"_validateCosInfo", wrap_validateCosInfo, org_validateCosInfo},
+ 		{"_bcs_log", wrap_bcs_log, org_bcs_log},
+ 		{"_vbs_hw_init", wrap_vbs_hw_init, org_vbs_hw_init},
+ 		{"_psp_power_up_event", wrap_psp_power_up_event, org_psp_power_up_event},
+@@ -1593,17 +1293,9 @@ static void processHWLibs(KernelPatcher &patcher, size_t index, mach_vm_address_
+ 		{"_parse_ip_discovery_v2_tbl", wrap_parse_ip_discovery_v2_tbl, org_parse_ip_discovery_v2_tbl},
+ 		{"_PEM_ExcuteEventChain", wrap_PEM_ExcuteEventChain},
+ 		{"_Phw_CommonDynamicState_ApplyClocksAdjustRules", wrap_ApplyClocksAdjustRules},
+-		{"_get_hw_revision", wrap_get_hw_revision, org_get_hw_revision},
+ 		{"_psp_asic_type_init", wrap_psp_asic_type_init, org_psp_asic_type_init},
+ 		{"_ttlSetDeviceCapabilityEntry", wrap_ttlSetDeviceCapabilityEntry, org_ttlSetDeviceCapabilityEntry},
+ 		{"_vm_10_1_get_uma_physical_fb_offset", wrap_get_uma_physical_fb_offset, org_get_uma_physical_fb_offset},
+-		{"_ttl_initialize", wrap_ttl_initialize, org_ttl_initialize},
+-		{"__ZN14AmdTtlServices10initializeEP30_TtlLibraryInitializationInput", wrap_TtlInitialize, org_TtlInitialize},
+-		{"__ZN14AmdTtlServices10initializeEv", wrap_TtlServicesInitialize, org_TtlServicesInitialize},
+-		{"__ZN14AmdTtlServices13initializeCosEv", wrap_TtlInitializeCos, org_TtlInitializeCos},
+-		{"__ZN14AmdTtlServices13initializeGmmEv", wrap_TtlInitializeGmm, org_TtlInitializeGmm},
+-		{"__ZN14AmdTtlServices13initializeIcmEv", wrap_TtlInitializeIcm, org_TtlInitializeIcm},
+-		{"__ZN14AmdTtlServices13initializePrmEv", wrap_TtlInitializePrm, org_TtlInitializePrm},
+ 	};
+ 	for (auto &r : requests) {
+ 		if ((s2 || s3) && stage2Skips(r.symbol, s3))
+@@ -1896,7 +1588,6 @@ static void pluginStart() {
+ 		patcher.clearError();
+ 		umdRoute(patcher);
+ 		diskLogStart(patcher);
+-		ptScanInit(patcher);
+ 	});
+ }
+ 
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 42b76e1..e86dd70 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -169,14 +169,6 @@ static volatile uint8_t *vramPtr(uint64_t off) {
+ 	return reinterpret_cast<volatile uint8_t *>(gVramPage->getVirtualAddress() + (off & 0xFFF));
+ }
+ 
+-// Patch 0033 (-rmbhdpwatch): offsets past the BAR window read the carve-out at its physical address
+-// (FB_OFFSET << 24, 0x3c0000000 here), one uncached page at a time, without MM_INDEX (barred under the
+-// probe) and without the BAR/HDP. Read only. Linux on an APU reaches the whole carve-out this way.
+-bool gCarveRead;
+-static IOMemoryDescriptor *gCarveMd;
+-static IOMemoryMap *gCarvePage;
+-static uint64_t gCarvePageOff = ~0ULL;
+-
+ uint64_t carvePhysBase() {
+ 	return (uint64_t)(mmioRead(0x1260 + 0x16e7) & 0xFFFFFF) << 24;
+ }
+@@ -305,17 +297,9 @@ static IOPCIAddressSpace gGpuSpace;
+ // At publish macOS has not enabled memory decode yet: turn it on for the quiesce, then restore
+ // COMMAND. If INTx is still pending afterwards, set Interrupt Disable (Apple's driver uses MSI).
+ // Virtual calls only (no IOPCIFamily symbol imports); the nub was identified by its properties.
+-static struct { IOPCIDevice *pci; IOPCIAddressSpace sp; const char *name; } gIrqDevs[8];
+-static int gIrqDevCount;
+ 
+ static bool pciPublished(void *, void *, IOService *svc, IONotifier *) {
+ 	uint32_t cls = dataU32(svc, "class-code");
+-	if ((cls == 0x010802 || cls == 0x0c0330) && gIrqDevCount < static_cast<int>(arrsize(gIrqDevs))) {
+-		auto &d = gIrqDevs[gIrqDevCount++];
+-		d.pci = static_cast<IOPCIDevice *>(svc);
+-		d.sp.bits = dataU32(svc, "reg") & 0x00FFFF00;
+-		d.name = cls == 0x010802 ? "nvme" : "xhci";
+-	}
+ 	if (dataU32(svc, "vendor-id") != 0x1002 || (cls >> 16) != 0x03)
+ 		return true;
+ 	if (rmbProbe()) {
+@@ -363,57 +347,6 @@ int gpuIrqState(char *buf, int n) {
+ 	return k;
+ }
+ 
+-// Where NVMe / xHCI send their interrupts: "<name> bb:dd.f st <status> msi d<dest APIC> v<vector>" or
+-// "msix <ctl> [i:d<dest> v<vector>(m = masked)]" for the first 4 table entries (table read through an
+-// uncached map of its BAR). Matched against the CPU 0 LAPIC IRR/ISR at the stall.
+-int pciIrqTargets(char *buf, int n) {
+-	int k = 0;
+-	for (int i = 0; i < gIrqDevCount && k < n; i++) {
+-		auto pci = gIrqDevs[i].pci;
+-		auto sp = gIrqDevs[i].sp;
+-		auto r8 = [&](uint8_t o) { return pci->configRead8(sp, o); };
+-		auto r16 = [&](uint8_t o) { return pci->configRead16(sp, o); };
+-		auto r32 = [&](uint8_t o) { return pci->configRead32(sp, o); };
+-		k += snprintf(buf + k, n - k, "%s%s %02x:%02x.%x st %04x", k ? "; " : "", gIrqDevs[i].name, (sp.bits >> 16) & 0xFF,
+-		              (sp.bits >> 11) & 0x1F, (sp.bits >> 8) & 7, r16(kIOPCIConfigStatus));
+-		for (uint8_t c = r8(0x34) & 0xFC, j = 0; c && j < 48 && k < n; c = r8(c + 1) & 0xFC, j++) {
+-			if (r8(c) == 0x05) {
+-				uint16_t ctl = r16(c + 2);
+-				uint32_t addr = r32(c + 4);
+-				uint16_t data = r16(ctl & 0x80 ? c + 12 : c + 8);
+-				k += snprintf(buf + k, n - k, " msi %04x d%x v%x", ctl, (addr >> 12) & 0xFF, data & 0xFF);
+-			} else if (r8(c) == 0x11) {
+-				uint16_t ctl = r16(c + 2);
+-				uint32_t tbl = r32(c + 4), bir = tbl & 7;
+-				k += snprintf(buf + k, n - k, " msix %04x", ctl);
+-				if (!(ctl & 0x8000) || bir > 5)
+-					continue;
+-				uint8_t barReg = static_cast<uint8_t>(0x10 + 4 * bir);
+-				uint32_t lo = r32(barReg);
+-				uint64_t pa = lo & ~0xFULL;
+-				if ((lo & 6) == 4)
+-					pa |= static_cast<uint64_t>(r32(barReg + 4)) << 32;
+-				pa += tbl & ~7U;
+-				uint32_t entries = (ctl & 0x7FF) + 1;
+-				entries = entries < 4 ? entries : 4;
+-				auto md = IODeviceMemory::withRange(pa, entries * 16);
+-				auto map = md ? md->map(kIOMapInhibitCache) : nullptr;
+-				if (map) {
+-					auto t = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+-					for (uint32_t e = 0; e < entries && k < n; e++)
+-						k += snprintf(buf + k, n - k, " [%u:d%x v%x%s]", e, (t[e * 4] >> 12) & 0xFF, t[e * 4 + 2] & 0xFF,
+-						              t[e * 4 + 3] & 1 ? "m" : "");
+-					map->release();
+-				}
+-				if (md)
+-					md->release();
+-			}
+-		}
+-	}
+-	return k;
+-}
+-
+-
+ void ihQuiesceAtBoot() {
+ 	auto matching = IOService::serviceMatching("IOPCIDevice");
+ 	if (!matching)
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index 2c2e800..8b76f83 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -21,47 +21,6 @@ mach_vm_address_t orgPopulateMemorySize, orgHWMemInit, orgInitVRAMInfo, orgEnabl
+ 
+ uint64_t q(uint64_t obj, uint32_t off) { return *reinterpret_cast<uint64_t *>(obj + off); }
+ 
+-// AmdAsicInfoNavi2: +0x120 RCC_CONFIG_MEMSIZE << 20, +0x128 CONFIG_APER_SIZE << 20,
+-// +0x12c CONFIG_REG_APER_SIZE.
+-uint64_t wrapPopulateMemorySize(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	auto r = reinterpret_cast<Fn6>(orgPopulateMemorySize)(self, b, c, d, e, f);
+-	LOG("populateMemorySize: memsize %llx aper %x reg aper %x; fb loc base %llx top %llx offset %llx",
+-		q(self, 0x120), *reinterpret_cast<uint32_t *>(self + 0x128), *reinterpret_cast<uint32_t *>(self + 0x12c),
+-		q(self, 0x110), q(self, 0x118), q(self, 0x120));
+-	return r;
+-}
+-
+-void dumpHWMem(const char *when, uint64_t self) {
+-	LOG("hwmem %s: +28 %llx +38 %llx +40 %llx +48 %llx +50 %llx +58 %llx +60 %llx +68 %llx +70 %llx", when,
+-		q(self, 0x28), q(self, 0x38), q(self, 0x40), q(self, 0x48), q(self, 0x50), q(self, 0x58),
+-		q(self, 0x60), q(self, 0x68), q(self, 0x70));
+-}
+-
+-uint64_t wrapHWMemInit(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	auto r = reinterpret_cast<Fn6>(orgHWMemInit)(self, b, c, d, e, f);
+-	dumpHWMem(r & 0xFF ? "init ok" : "init FAILED", self);
+-	return r;
+-}
+-
+-uint64_t wrapInitVRAMInfo(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	auto r = reinterpret_cast<Fn6>(orgInitVRAMInfo)(self, b, c, d, e, f);
+-	dumpHWMem(r & 0xFF ? "initVRAMInfo ok" : "initVRAMInfo FAILED", self);
+-	return r;
+-}
+-
+-uint64_t wrapEnableAllocations(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	dumpHWMem("enableAllocations", self);
+-	auto r = reinterpret_cast<Fn6>(orgEnableAllocations)(self, b, c, d, e, f);
+-	LOG("enableAllocations = %llx", r & 0xFF);
+-	vmWatchStart();
+-	return r;
+-}
+-
+-uint64_t wrapSetReservedVRAMOffset(uint64_t self, uint64_t off, uint64_t size, uint64_t d, uint64_t e, uint64_t f) {
+-	LOG("setReservedVRAMOffset(%llx, %llx)", off, size);
+-	return reinterpret_cast<Fn6>(orgSetReservedVRAMOffset)(self, off, size, d, e, f);
+-}
+-
+ // AMDHardware::updateHWInfoClocks asks PowerPlay (stubbed) for current clocks and stores
+ // sysClk/memClk (10 kHz units) at +0x198/+0x1a0 -> both 0. AMDAccelDevice::getHardwareInfo
+ // then rejects every userspace HW-info query (0xe00002bc), so the GL driver's compute device
+@@ -87,186 +46,13 @@ uint64_t wrapSdmaReset(uint64_t self, uint64_t ring, uint64_t c, uint64_t d, uin
+ 	return r;
+ }
+ 
+-// Patch 0033 (-rmbhdpwatch), measurement only. AMDGFX10HWMemory::programOrClearHDPRegisters(win,
+-// bar, vramOff, size, clear) (be9a91e) points HDP window win (registers [mem+0x80] + 0x44..0x48 + 6*win,
+-// undocumented in Linux hdp 5.0/5.2) so a block inside the 256 MB BAR reaches a carve-out offset above
+-// it. After Apple's call: read the registers back, then (on a thread, 300 ms later, after the CPU wrote)
+-// compare BAR[bar] with carve[vramOff] and carve[bar] by physical address. Window works: BAR = carve
+-// at vramOff. Window ignored by the 610M's HDP: BAR = carve at bar (the CPU's data lands in the
+-// reserved block, the resource stays stale). Nothing is written.
+-static uint64_t orgProgramHDP, orgMemPrepare, orgMemComplete;
+-// One slot per HDP window: what was programmed, to compare when the window is taken down.
+-struct HdpWin { bool valid; uint32_t call, reg46; uint64_t bar, voff, size; const char *who; };
+-static HdpWin gHdpWin[32];
+-static uint32_t gHdpCalls, gHdpCompares, gHdpStraddles;
+-
+-static uint64_t hdpLocal(uint64_t hwmem, uint64_t a) {
+-	uint64_t mc = q(hwmem, 0x50);
+-	return a >= mc && a < mc + q(hwmem, 0x40) ? a - mc : a;
+-}
+-
+-// First window: does the physical carve-out read agree with the BAR where both reach (offset 0x1000)?
+-// If not, no verdict below is worth anything.
+-static void hdpFirst(uint64_t self) {
+-	uint64_t b = vramRead64(0x1000), c = carveRead64(0x1000), b2 = vramRead64(0x8000000), c2 = carveRead64(0x8000000);
+-	LOG("hdp: first window; HDP base %x, windows %u; HDP flush remap mem %x reg %x; self-check BAR/carve at 1000: %016llx %016llx, "
+-		"at 8000000: %016llx %016llx -> %s", *reinterpret_cast<uint32_t *>(self + 0x80), *reinterpret_cast<uint32_t *>(self + 0x2c),
+-		mmioRead(0xD20 + 0x12d), mmioRead(0xD20 + 0x12e), b, c, b2, c2,
+-		b == c && b2 == c2 && c != ~0ULL ? "physical path OK" : "PHYSICAL PATH DISAGREES, verdicts invalid");
+-}
+-
+-static void hdpNote(uint64_t self, const char *who, uint32_t w, uint64_t bar, uint64_t voff, uint64_t size) {
+-	uint32_t call = ++gHdpCalls, base = *reinterpret_cast<uint32_t *>(self + 0x80);
+-	if (call == 1)
+-		hdpFirst(self);
+-	uint32_t regs[5];
+-	for (uint32_t k = 0; k < 5; k++)
+-		regs[k] = mmioRead(base + 0x44 + k + 6 * w);
+-	if (call <= 48 || !(call & 63))
+-		LOG("hdp: #%u %s win %u bar %llx vram %llx size %llx; regs 44..48 = %x %x %x %x %x", call, who, w, bar, voff, size,
+-			regs[0], regs[1], regs[2], regs[3], regs[4]);
+-	if (w < arrsize(gHdpWin))
+-		gHdpWin[w] = {true, call, regs[2], hdpLocal(self, bar), hdpLocal(self, voff), size, who};
+-}
+-
+-// Window w is being cleared. Before Apple's call (window still live, the CPU has written through it):
+-// BAR[bar] and register 0x46. After it (Apple flushed the HDP, hw->0x1f0, then took the window down):
+-// carve[voff] and carve[bar] by physical address. Window works: BAR_before = carve[voff] != carve[bar].
+-// Window ignored by the 610M's HDP: BAR_before = carve[bar] != carve[voff] (the CPU's data sits in the
+-// reserved block, the resource stays stale). Verdict only if 0x46 still held what was programmed.
+-struct HdpPre { bool on; uint32_t w, now; HdpWin n; uint64_t b[2]; };
+-static HdpPre hdpBefore(uint64_t self, uint32_t w) {
+-	HdpPre p {};
+-	if (w >= arrsize(gHdpWin) || !gHdpWin[w].valid)
+-		return p;
+-	p.n = gHdpWin[w];
+-	gHdpWin[w].valid = false;
+-	if (gHdpCompares >= 48)
+-		return p;
+-	gHdpCompares++;
+-	p.on = true;
+-	p.w = w;
+-	p.now = mmioRead(*reinterpret_cast<uint32_t *>(self + 0x80) + 0x46 + 6 * w);
+-	p.b[0] = vramRead64(p.n.bar);
+-	p.b[1] = p.n.size > 0x1000 ? vramRead64(p.n.bar + 0x1000) : 0;
+-	return p;
+-}
+-
+-static void hdpAfter(const HdpPre &p) {
+-	if (!p.on)
+-		return;
+-	for (uint32_t k = 0; k < 2; k++) {
+-		uint64_t o = k ? 0x1000 : 0;
+-		if (k && p.n.size <= 0x1000)
+-			break;
+-		uint64_t b = p.b[k], cv = carveRead64(p.n.voff + o), cb = carveRead64(p.n.bar + o);
+-		LOG("hdp: #%u %s win %u +%llx: BAR[bar] before clear %016llx, after: carve[voff] %016llx carve[bar] %016llx -> %s", p.n.call,
+-			p.n.who, p.w, o, b, cv, cb, p.now != p.n.reg46 ? "undecided (window changed)" : b == cv && b != cb ? "WINDOW WORKS" :
+-			b == cb && b != cv ? "WINDOW IGNORED (BAR shows its own block)" : b == cv ? "same data, undecided" : "neither");
+-	}
+-}
+-
+-// Kernel-internal CPU access path (prepareForCPUAccess / completeForCPUAccess).
+-uint64_t wrapProgramHDP(uint64_t self, uint64_t win, uint64_t bar, uint64_t voff, uint64_t size, uint64_t clear) {
+-	uint32_t w = win & 0xFF;
+-	HdpPre p {};
+-	if (clear & 0xFF)
+-		p = hdpBefore(self, w);
+-	auto r = reinterpret_cast<Fn6>(orgProgramHDP)(self, win, bar, voff, size, clear);
+-	if (clear & 0xFF)
+-		hdpAfter(p);
+-	else
+-		hdpNote(self, "cpu-access", w, bar, voff, size);
+-	return r;
+-}
+-
+-// Resource path (AMDAccelResource: shaders, IBs): prepare (be9a6ac) programs the window itself and keeps
+-// it in [res+0x1bd] (0xff = direct BAR access); it only checks the START against the visible 256 MB
+-// (+0x5d..+0x6a), so a resource that starts below and ends above goes direct past the BAR's end.
+-uint64_t wrapMemPrepare(uint64_t self, uint64_t res, uint64_t off, uint64_t size, uint64_t ap, uint64_t f) {
+-	auto r = reinterpret_cast<Fn6>(orgMemPrepare)(self, res, off, size, ap, f);
+-	if (!res || !(r & 0xFF))  // failed prepare (+0x52/+0x55) leaves 0x1bd and *ap untouched
+-		return r;
+-	uint32_t w = *reinterpret_cast<uint8_t *>(res + 0x1bd);
+-	uint64_t vis = q(self, 0x48);
+-	if (w == 0xff) {
+-		if (off < vis && off + size > vis && gHdpStraddles++ < 10)
+-			LOG("hdp: resource %llx off %llx size %llx crosses the visible %llx: direct BAR access past its end (#%u)", res, off, size,
+-				vis, gHdpStraddles);
+-	} else if (ap)
+-		hdpNote(self, "resource", w, *reinterpret_cast<uint64_t *>(ap), off, size);
+-	return r;
+-}
+-
+-uint64_t wrapMemComplete(uint64_t self, uint64_t res, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	HdpPre p {};
+-	if (res && *reinterpret_cast<uint8_t *>(res + 0x1bd) != 0xff)
+-		p = hdpBefore(self, *reinterpret_cast<uint8_t *>(res + 0x1bd));
+-	auto r = reinterpret_cast<Fn6>(orgMemComplete)(self, res, c, d, e, f);
+-	hdpAfter(p);
+-	return r;
+-}
+-
+ uint64_t wrapResetHardware(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	LOG("hw-reset: resetHardware(%llx)", b);
+-	static uint32_t dumps;
+-	if ((gCarveRead || gWaveDump || checkKernelArgument("-rmbsmuclk")) && dumps++ < 3) {
+-		if (gWaveDump)
+-			waveDump("hang");  // first: before anything else touches the chip
+-		if (gCarveRead)
+-			shaderDump("hang");
+-		smuClockLog("hang");  // patch 0035, no-op without -rmbsmuclk
+-	}
+ 	auto r = reinterpret_cast<Fn6>(orgResetHardware)(self, b, c, d, e, f);
+ 	syncSdmaAddrConfig("after resetHardware");
+ 	return r;
+ }
+ 
+-// Managed-texture uploads (CPU copy -> GPU) go through pageOnOffBuffer as a UBM blit. Dump the
+-// src/dst _UBM_SURFINFO (0x2c8 bytes; +0x5c width, +0x60 height) of square 64/96 px surfaces to
+-// compare a working (no DCC) and a stale (DCC-able RT) upload.
+-using FnPageOnOff = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+-static void dumpSurf(const char *tag, uint64_t si) {
+-	auto d = reinterpret_cast<const uint32_t *>(si);
+-	for (uint32_t i = 0; i < 0x2c8 / 4; i += 8)
+-		LOG("pageon: %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", tag, i * 4, d[i], d[i + 1], d[i + 2], d[i + 3],
+-			i + 4 < 0x2c8 / 4 ? d[i + 4] : 0, i + 5 < 0x2c8 / 4 ? d[i + 5] : 0, i + 6 < 0x2c8 / 4 ? d[i + 6] : 0,
+-			i + 7 < 0x2c8 / 4 ? d[i + 7] : 0);
+-}
+-
+-static thread_t gPageOnThread;
+-
+-// UBM ops issued from inside a dumped pageOnOffBuffer call (same thread).
+-template <uint64_t *Org, char Op>
+-uint64_t wrapUbmOp(uint64_t self, uint64_t info, uint64_t opts, uint64_t d, uint64_t e, uint64_t f) {
+-	auto r = reinterpret_cast<Fn6>(*Org)(self, info, opts, d, e, f);
+-	if (gPageOnThread == current_thread()) {
+-		auto o = reinterpret_cast<const uint32_t *>(opts);
+-		LOG("pageon:  ubm %c -> %llx, opts %08x %08x %08x %08x", Op, r & 0xffffffff, o ? o[0] : 0, o ? o[1] : 0,
+-			o ? o[2] : 0, o ? o[3] : 0);
+-	}
+-	return r;
+-}
+-
+-uint64_t wrapPageOnOff(uint64_t self, uint64_t src, uint64_t dst, uint64_t srcMap, uint64_t dstMap, uint64_t dir,
+-	uint64_t srcRect, uint64_t dstRect) {
+-	static uint32_t dumps;
+-	uint32_t w = *reinterpret_cast<uint32_t *>(dst + 0x5c), h = *reinterpret_cast<uint32_t *>(dst + 0x60);
+-	bool dump = w == h && (w == 64 || w == 72 || w == 96) && dumps < 12;
+-	if (dump)
+-		gPageOnThread = current_thread();
+-	auto r = reinterpret_cast<FnPageOnOff>(orgPageOnOff)(self, src, dst, srcMap, dstMap, dir, srcRect, dstRect);
+-	gPageOnThread = nullptr;
+-	if (dump) {
+-		dumps++;
+-		LOG("pageon: %ux%u dir %llu -> %llu, blt flags %x", w, h, dir, r & 0xff,
+-			*reinterpret_cast<uint32_t *>(q(self, 0x18) + 0xdd8));
+-		dumpSurf("src", src);
+-		dumpSurf("dst", dst);
+-	}
+-	return r;
+-}
+-
+ // Scanout-capable surfaces (window layers, decoded images, WebGL canvases) get DCC when the
+ // accelerator's GPUDCCDisplayable flag is set. Our DCN path strips DCC from HUBP (its meta
+ // addressing is wrong on 3.1.2), and CPU/scanout readers then see raw compressed blocks:
+@@ -275,40 +61,9 @@ uint64_t wrapPageOnOff(uint64_t self, uint64_t src, uint64_t dst, uint64_t srcMa
+ bool gKeepScanoutDcc;
+ uint64_t wrapShouldAllocScanoutDcc(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	if (gKeepScanoutDcc) return reinterpret_cast<Fn6>(orgShouldAllocScanoutDcc)(self, b, c, d, e, f);
+-	static int n;
+-	if (n++ < 3) LOG("scandcc: shouldAllocScanoutDcc(%llx, %llx, %llx, %llx) -> 0", b, c, d, e);
+ 	return 0;
+ }
+ 
+-#define PROBE_TRACE(name)                                                                     \
+-	mach_vm_address_t org_##name;                                                            \
+-	uint64_t wrap_##name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { \
+-		LOG(">> " #name "(%llx, %llx)", b, c);                                                                    \
+-		auto r = reinterpret_cast<Fn6>(org_##name)(a, b, c, d, e, f);                       \
+-		LOG("<< " #name " = %llx", r);                                                       \
+-		return r;                                                                            \
+-	}
+-
+-PROBE_TRACE(AccelPowerUpHW)
+-// AMDGFX10Hardware::initHWInfo (run before powerUp) builds the chip description user space gets:
+-// +0x40, +0x64 SE count, +0x68, +0x6c SH per SE, +0x70 u32 CU masks [se][2], +0xa8, +0xf8 u64
+-// masks, +0x158.. copies. Dump it to see what the Metal driver is told about Rembrandt.
+-mach_vm_address_t org_Navi23HwPowerUp;
+-uint64_t wrap_Navi23HwPowerUp(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	LOG(">> Navi23HwPowerUp");
+-	auto u = [&](uint32_t off) { return *reinterpret_cast<uint32_t *>(a + off); };
+-	for (uint32_t off = 0x40; rmbVerbose() && off < 0x1f0; off += 0x20)
+-		LOG("hwinfo +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", off, u(off), u(off + 4), u(off + 8), u(off + 12),
+-			u(off + 16), u(off + 20), u(off + 24), u(off + 28));
+-	auto r = reinterpret_cast<Fn6>(org_Navi23HwPowerUp)(a, b, c, d, e, f);
+-	LOG("<< Navi23HwPowerUp = %llx", r);
+-	return r;
+-}
+-PROBE_TRACE(HWMemSetVirtualSpace)
+-PROBE_TRACE(PM4DoStart)
+-PROBE_TRACE(PM4InitComputeMQD)
+-PROBE_TRACE(PM4InitGraphicsMQD)
+-
+ const char *className(uint64_t obj) {
+ 	return obj ? reinterpret_cast<OSObject *>(obj)->getMetaClass()->getClassName() : "(null)";
+ }
+@@ -396,7 +151,6 @@ void cpResetQueues() {
+ 	constexpr uint32_t MecHalt = (1u << 30) | (1u << 28);              // MEC_ME1_HALT | MEC_ME2_HALT
+ 	constexpr uint32_t MeHalt = (1u << 28) | (1u << 26) | (1u << 24);  // ME | PFP | CE
+ 	auto old = gc(0x0dc2);
+-	LOG("cp reset: MEC_CNTL %x ME_CNTL %x CP_STAT %x", gc(0x0f55), gc(0x0f56), gc(0x0f40));
+ 	mmioWrite(GC0 + 0x0f55, MecHalt);
+ 	mmioWrite(GC0 + 0x0f56, gc(0x0f56) | MeHalt);
+ 	IODelay(100);
+@@ -445,12 +199,9 @@ uint64_t wrapStartKIQ(uint64_t self, uint64_t a1, uint64_t a2, uint64_t spec, ui
+ 	mmioWrite(GC0 + 0x15c4, gc(0x15c4) | 1);
+ 	IODelay(10);
+ 	mmioWrite(GC0 + 0x15c4, gc(0x15c4) & ~1u);
+-	LOG("startKIQ: fault status cleared -> %x", gc(0x15c8));
+ 	auto owner = q(self, 0x20);
+ 	auto svc = reinterpret_cast<uint64_t (*)(uint64_t)>((*reinterpret_cast<uint64_t **>(owner))[0x2c0 / 8])(owner);
+ 	auto fn = (*reinterpret_cast<uint64_t **>(svc))[0x120 / 8];
+-	LOG("startKIQ: svc vtable %llx fn %llx (accel base %llx); in %x %x %llx %llx %llx %llx %llx", q(svc, 0), fn, gAccelBase,
+-		in.r0, in.r4, in.r8, in.r10, in.r18, in.r20, in.r28);
+ 	auto r = static_cast<uint32_t>(reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, void *, void *)>(fn)(svc, 8, 0, &in, out));
+ 	auto sp = reinterpret_cast<uint32_t *>(spec);
+ 	LOG("startKIQ: r %x out %x %x %x (spec %x %x %x) %x%08x", r, out[0], out[1], out[2], sp[0], sp[1], sp[2], out[5], out[4]);
+@@ -470,11 +221,8 @@ uint64_t wrapStartKIQ(uint64_t self, uint64_t a1, uint64_t a2, uint64_t spec, ui
+ 		LOG("startKIQ: HQD error %x -> %x", err, gc(0x1fdc));
+ 		mmioWrite(GC0 + 0x0dc2, old);
+ 	}
+-	dumpCP("after startKIQ");
+ 	return r;
+ }
+-PROBE_TRACE(KIQMapQueues)
+-PROBE_TRACE(PM4WaitForActive)
+ 
+ // AMDHardware status word (this+0x18 -> vfunc 0x178, +0x8): bit 0x100 = engines powered,
+ // 0x200 = engines started. Kept as the originals set them.
+@@ -512,7 +260,6 @@ uint64_t wrapStartHWEngines(uint64_t hw, uint64_t, uint64_t, uint64_t, uint64_t,
+ 		auto e = *reinterpret_cast<uint64_t *>(hw + 0x3b8 + i * 8);
+ 		ok = e && (callSlot(e, 0x148) & 0xFF);
+ 		syncSdmaAddrConfig("after engine start");
+-		LOG("engine slot %u %s start = %d", i + 1, className(e), ok);
+ 		// Rembrandt has a single SDMA instance; Navi 23's SDMA1 slot (start slot 2) has no hardware.
+ 		if (!ok && i + 1 == 2) {
+ 			LOG("engine slot 2: no SDMA1 on Rembrandt, ignoring");
+@@ -575,546 +322,6 @@ void route(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size
+ 
+ }  // namespace
+ 
+-bool gWaveDump;  // patch 0034 (-rmbwavedump); global, outside the anonymous namespace (see 0025)
+-
+-void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	KernelPatcher::RouteRequest reqs[] {
+-		{"__ZN31AMDRadeonX6000_AmdAsicInfoNavi218populateMemorySizeEv", wrapPopulateMemorySize, orgPopulateMemorySize},
+-	};
+-	route(patcher, index, address, size, reqs, arrsize(reqs));
+-}
+-
+-// -rmbnosubmit: bare-metal diagnostic. Drop every user (Metal/WindowServer) command buffer so the
+-// GPU never runs client work; kernel-internal rings (KIQ, SDMA page tables, blits) are untouched.
+-// Tells whether the NVMe/xHCI death right after login is caused by GPU command execution.
+-void wrapAccelSubmitCommands(uint64_t self, uint64_t desc) {
+-	static uint32_t drops;
+-	if (++drops <= 5 || drops % 1000 == 0)
+-		LOG("nosubmit: dropped user command buffer #%u (chan %llx)", drops, self);
+-	if (drops == 1)
+-		ptScan("first user command buffer");
+-}
+-
+-// Local APIC of every CPU, read on that CPU by an xnu cross-call through xnu's own lapic_ops (xAPIC
+-// or x2APIC). Registers are lapic_register_t numbers (MMIO offset >> 4): ID 0x02, TPR 0x08,
+-// PPR 0x0A, ISR 0x10-0x17, IRR 0x20-0x27. The GPU MSI (vector 0x78) goes to APIC 0 like NVMe and
+-// xHCI; a vector stuck in-service (no EOI) blocks every vector of its priority class and below on
+-// that CPU while IPIs/timer (0xD0+) still run. A CPU spinning with interrupts off never answers:
+-// then mp_cpus_call_wait NMIs it and the panic carries its backtrace.
+-struct LapicOps {
+-	void (*init)();
+-	uint32_t (*read)(uint32_t);
+-	void (*write)(uint32_t, uint32_t);
+-};
+-LapicOps **gLapicOps;
+-int *gIsX2apic;
+-bool gIerFix;
+-uint32_t (*gMpCpusCall)(uint64_t, int, void (*)(void *), void *);
+-int (*gCpuNumber)();
+-
+-struct LapicSnap {
+-	uint32_t id, tpr, ppr, isr[8], irr[8];
+-	uint32_t svr, esr, tmr3, ef, ec, ier[8];
+-	bool done, ext, ierFixed;
+-} gLapic[64];
+-
+-// 10-25 15:55 bt0: CPU 0 sits IDLE in hlt (idle_thread → processor_idle → machine_idle), takes the
+-// IPI/timer, yet 0x71-0x78 stay in IRR for 10 s with TPR 0 and nothing else in service. The one
+-// mechanism that holds vectors pending in IRR like that is AMD's extended APIC Interrupt Enable
+-// Registers (ext-feature 0x400 bit 0 = IER present, ext-control 0x410 bit 0 = IER on, IER 0x480-0x4F0
+-// one bit per vector, clear = never dispatched). xAPIC MMIO only. If IER is on with the class-7 word
+-// not all set, set it (-rmbnoierfix off) and read IRR again a moment later.
+-
+-// CPU 0 sat in class-D service (ppr d0, 10-25 15:40 boot) with every device vector pending: it answers
+-// the cross-call from inside whatever loop it spins in, so its frame-pointer chain names the loop.
+-struct Int0 {
+-	uint64_t thread, rip, cs, rflags, rsp, bt[16];
+-	int32_t intLevel, preempt;
+-	uint32_t flavor, btLen;
+-	uint16_t trapno;
+-	bool ok;
+-} gInt0;
+-
+-// 10-25 16:45 int0: CPU 0 really is in machine_idle's sti;hlt (IF 1), wakes for our IPI, yet 71-78
+-// stay in IRR. Every read so far was inside the 0xDE handler (ppr d0). At stall dumps the CPU 0 action
+-// EOIs 0xDE itself (A = ppr/isr/irr with nothing in service), then runs 1 ms with interrupts ON in
+-// non-hlt code (B). B irr empty + ih rptr moves = the core takes them when awake, only the hlt wake
+-// fails; still pending with ppr 0 = the core refuses class-7 fixed vectors. xnu's own EOI at the
+-// end of the handler then finds ISR empty (harmless). -rmbnoeoi0 off.
+-bool gEoi0Off;
+-struct Eoi0 {
+-	LapicSnap a, b;
+-	uint32_t ppr0, rp0, rp1;
+-	uint64_t t0, t1;
+-	volatile bool ok;
+-} gEoi0;
+-void lapicRead(LapicSnap &s);
+-
+-// 10-25 17:00 eoi0 RESULT: in the IF=1 window CPU 0 took the GPU MSI and then stayed >= 250 ms in the
+-// fb interrupt path (IH ring check → re-arm write → our wrapRawWrite), so the caller's SYNC cross-call
+-// NMI-panicked first and our line was lost. Long handler or interrupt storm? Every register write CPU
+-// 0 makes inside the window is recorded (count, first 12, last 12 with time since the window opened).
+-volatile bool gEoi0Window;
+-struct Eoi0Write {
+-	uint32_t reg, val;
+-	uint64_t t;
+-};
+-struct Eoi0Rec {
+-	Eoi0Write first[12], last[12];
+-	volatile uint32_t n;
+-} gEoi0Rec;
+-
+-void eoi0Note(uint32_t reg, uint32_t val) {
+-	if (!gEoi0Window || gCpuNumber() != 0)
+-		return;
+-	uint32_t i = gEoi0Rec.n++;
+-	Eoi0Write w {reg, val, mach_absolute_time()};
+-	if (i < arrsize(gEoi0Rec.first))
+-		gEoi0Rec.first[i] = w;
+-	gEoi0Rec.last[i % arrsize(gEoi0Rec.last)] = w;
+-}
+-
+-struct KextSummaryHeader {
+-	uint32_t version, entrySize, num, reserved;
+-};
+-KextSummaryHeader **gKextSummaries;
+-
+-// "Kext+off" from OSKext's loaded-kext summaries (name[64] uuid[16] address size ...), else the
+-// unslid-looking kernel address.
+-int frameName(char *buf, int n, uint64_t a) {
+-	if (gKextSummaries && *gKextSummaries) {
+-		auto h = *gKextSummaries;
+-		auto base = reinterpret_cast<const uint8_t *>(h + 1);
+-		for (uint32_t i = 0; i < h->num; i++) {
+-			auto e = base + i * h->entrySize;
+-			uint64_t addr = *reinterpret_cast<const uint64_t *>(e + 80), size = *reinterpret_cast<const uint64_t *>(e + 88);
+-			if (a >= addr && a < addr + size) {
+-				auto name = reinterpret_cast<const char *>(e);
+-				auto dot = strrchr(name, '.');
+-				return snprintf(buf, n, " %s+%llx", dot ? dot + 1 : name, a - addr);
+-			}
+-		}
+-	}
+-	return snprintf(buf, n, " %llx", a);
+-}
+-
+-void lapicSnapAction(void *) {
+-	int c = gCpuNumber();
+-	if (c < 0 || c >= 64)
+-		return;
+-	auto rd = (*gLapicOps)->read;
+-	auto &s = gLapic[c];
+-	s.id = rd(0x02), s.tpr = rd(0x08), s.ppr = rd(0x0A);
+-	for (uint32_t i = 0; i < 8; i++)
+-		s.isr[i] = rd(0x10 + i), s.irr[i] = rd(0x20 + i);
+-	s.ef = s.ec = 0, s.ierFixed = false;
+-	for (auto &w : s.ier)
+-		w = 0;
+-	s.svr = rd(0x0F), s.tmr3 = rd(0x18 + 3);
+-	(*gLapicOps)->write(0x28, 0), s.esr = rd(0x28);  // ESR latches on write
+-	s.ext = gIsX2apic && !*gIsX2apic;
+-	if (s.ext) {
+-		s.ef = rd(0x40), s.ec = rd(0x41);
+-		if (s.ef & 1)
+-			for (uint32_t i = 0; i < 8; i++)
+-				s.ier[i] = rd(0x48 + i);
+-		if ((s.ef & 1) && (s.ec & 1) && s.ier[3] != ~0U && gIerFix) {
+-			for (uint32_t i = 0; i < 8; i++)
+-				(*gLapicOps)->write(0x48 + i, ~0U);
+-			s.ierFixed = true;
+-		}
+-	}
+-	if (c == 0) {
+-		// 10-25 16:40: the fp walk from here stops at hndl_allintrs → call_continuation (interrupt
+-		// frame), so "idle in hlt" was never proven. cpu_int_state (cpu_data +0x28, set by
+-		// hndl_allintrs) = the code our IPI interrupted: x86_saved_state_t flavor @0, ss_64 @0x10
+-		// (rbp +0x60, isf +0x90: trapno +0, rip +0x18, cs +0x20, rflags +0x28, rsp +0x30).
+-		auto &q = gInt0;
+-		q = {};
+-		uint64_t cd;
+-		asm volatile("mov %%gs:0, %0" : "=r"(cd));  // cpu_data.cpu_this
+-		auto cdp = reinterpret_cast<const uint8_t *>(cd);
+-		q.thread = *reinterpret_cast<const uint64_t *>(cdp + 0x10);
+-		q.intLevel = *reinterpret_cast<const int32_t *>(cdp + 0x54);
+-		q.preempt = *reinterpret_cast<const int32_t *>(cdp + 0x58);
+-		auto st = *reinterpret_cast<const uint8_t *const *>(cdp + 0x28);
+-		if (st && reinterpret_cast<uint64_t>(st) >= 0xffffff8000000000ULL) {
+-			auto ss = st + 0x10, isf = ss + 0x90;
+-			q.flavor = *reinterpret_cast<const uint32_t *>(st);
+-			q.trapno = *reinterpret_cast<const uint16_t *>(isf);
+-			q.rip = *reinterpret_cast<const uint64_t *>(isf + 0x18);
+-			q.cs = *reinterpret_cast<const uint64_t *>(isf + 0x20);
+-			q.rflags = *reinterpret_cast<const uint64_t *>(isf + 0x28);
+-			q.rsp = *reinterpret_cast<const uint64_t *>(isf + 0x30);
+-			uint64_t rbp = *reinterpret_cast<const uint64_t *>(ss + 0x60);
+-			q.ok = true;
+-			// Interrupted kernel stack: frames must stay inside [rsp, rsp + 64K) and grow upward.
+-			uint64_t lo = q.rsp;
+-			while ((q.cs & 3) == 0 && q.btLen < arrsize(q.bt) && !(rbp & 7) && rbp >= lo &&
+-			       rbp < q.rsp + 0x10000 && rbp >= 0xffffff8000000000ULL) {
+-				auto fp = reinterpret_cast<const uint64_t *>(rbp);
+-				if (fp[1] < 0xffffff8000000000ULL)
+-					break;
+-				q.bt[q.btLen++] = fp[1];
+-				lo = rbp + 16, rbp = fp[0];
+-			}
+-		}
+-	}
+-	s.done = true;
+-}
+-
+-// Vector numbers set in a 256-bit ISR/IRR image, minus `skip` (the cross-call IPI 0xDE itself is
+-// always in service while the snapshot runs).
+-int vectorList(char *buf, int n, const uint32_t *bits, uint32_t skip = 0x100) {
+-	int k = 0;
+-	for (uint32_t v = 0; v < 256; v++)
+-		if (v != skip && (bits[v / 32] & (1U << (v % 32))))
+-			k += snprintf(buf + k, n - k, " %02x", v);
+-	return k ? k : snprintf(buf, n, " -");
+-}
+-
+-// CPU 0 only, sent NOSYNC: EOI our 0xDE, 1 ms with interrupts on, record what it writes meanwhile.
+-void eoi0Action(void *) {
+-	if (gCpuNumber() != 0)
+-		return;
+-	auto &e = gEoi0;
+-	e.ppr0 = (*gLapicOps)->read(0x0A);
+-	(*gLapicOps)->write(0x0B, 0);  // EOI our 0xDE
+-	lapicRead(e.a);
+-	e.rp0 = mmioRead(0x10A0 + 0x83);
+-	e.t0 = mach_absolute_time();
+-	gEoi0Window = true;
+-	ml_set_interrupts_enabled(true);
+-	IODelay(1000);
+-	ml_set_interrupts_enabled(false);
+-	gEoi0Window = false;
+-	e.t1 = mach_absolute_time();
+-	lapicRead(e.b);
+-	e.rp1 = mmioRead(0x10A0 + 0x83);
+-	__atomic_store_n(&e.ok, true, __ATOMIC_RELEASE);
+-}
+-
+-uint32_t eoi0Us(uint64_t t) {
+-	uint64_t ns = 0;
+-	if (t > gEoi0.t0)
+-		absolutetime_to_nanoseconds(t - gEoi0.t0, &ns);
+-	return static_cast<uint32_t>(ns / 1000);
+-}
+-
+-// The caller does not wait in xnu (NOSYNC, so no NMIPI 250 ms later); it polls 50 ms itself. CPU 0
+-// still inside then → keep the record and panic at once (our stall panic prints the kept lines).
+-void eoi0Probe(const char *why) {
+-	static bool busy;
+-	if (busy)
+-		return;
+-	busy = true;
+-	gEoi0 = {};
+-	gEoi0Rec.n = 0;
+-	gMpCpusCall(1ULL, 2 /* NOSYNC */, eoi0Action, nullptr);
+-	uint32_t ms = 0;
+-	while (!__atomic_load_n(&gEoi0.ok, __ATOMIC_ACQUIRE) && ms < 50) {
+-		IODelay(1000);
+-		ms++;
+-	}
+-	auto &e = gEoi0;
+-	bool ok = __atomic_load_n(&e.ok, __ATOMIC_ACQUIRE);
+-	uint32_t n = gEoi0Rec.n;
+-	char line[800], ar[120], br[120];
+-	vectorList(ar, sizeof(ar), e.a.irr), vectorList(br, sizeof(br), e.b.irr);
+-	int k;
+-	if (ok)
+-		k = snprintf(line, sizeof(line), "eoi0 %s: in ipi ppr %x; after eoi ppr %x r%s; window %u us: ppr %x r%s; ih rptr %x -> %x; %u wr",
+-		             why, e.ppr0, e.a.ppr, ar, eoi0Us(e.t1), e.b.ppr, br, e.rp0, e.rp1, n);
+-	else
+-		k = snprintf(line, sizeof(line), "eoi0 %s: CPU 0 STILL IN after %u ms (t0 %s); after eoi ppr %x r%s; ih rptr %x now %x wptr %x; %u wr",
+-		             why, ms, e.t0 ? "set" : "NOT set", e.a.ppr, ar, e.rp0, mmioRead(0x10A0 + 0x83), mmioRead(0x10A0 + 0x84), n);
+-	uint32_t nf = n < arrsize(gEoi0Rec.first) ? n : arrsize(gEoi0Rec.first);
+-	k += snprintf(line + k, sizeof(line) - k, "; first");
+-	for (uint32_t i = 0; i < nf && k < static_cast<int>(sizeof(line)); i++)
+-		k += snprintf(line + k, sizeof(line) - k, " %x=%x@%u", gEoi0Rec.first[i].reg, gEoi0Rec.first[i].val, eoi0Us(gEoi0Rec.first[i].t));
+-	if (n > nf) {
+-		k += snprintf(line + k, sizeof(line) - k, "; last");
+-		uint32_t nl = n - nf < arrsize(gEoi0Rec.last) ? n - nf : arrsize(gEoi0Rec.last);
+-		for (uint32_t j = n - nl; j < n && k < static_cast<int>(sizeof(line)); j++) {
+-			auto &w = gEoi0Rec.last[j % arrsize(gEoi0Rec.last)];
+-			k += snprintf(line + k, sizeof(line) - k, " %x=%x@%u", w.reg, w.val, eoi0Us(w.t));
+-		}
+-	}
+-	panicKeep("%s", line);
+-	if (!ok && !rmbProbe())
+-		keepPanic();
+-	busy = false;
+-}
+-
+-// One line per CPU that has anything besides the IPI in service or pending (CPU 0 always); with
+-// `keep` a compact copy goes to the panic text.
+-void lapicDump(const char *why, bool keep = false) {
+-	if (!gLapicOps || !*gLapicOps || !gMpCpusCall || !gCpuNumber) {
+-		LOG("lapic: %s: symbols missing", why);
+-		return;
+-	}
+-	for (auto &s : gLapic)
+-		s.done = false;
+-	uint64_t t0 = mach_absolute_time();
+-	uint32_t n = gMpCpusCall(~0ULL, 0 /* SYNC */, lapicSnapAction, nullptr);
+-	uint64_t ns;
+-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	LOG("lapic: %s: %u cpus answered in %llu us (caller cpu %d)", why, n, ns / 1000, gCpuNumber());
+-	char sum[600];
+-	int k = snprintf(sum, sizeof(sum), "lapic %s: %u cpus%s", why, n, gLapic[0].done ? "" : ", cpu 0 NO ANSWER");
+-	for (int c = 0; c < 64; c++) {
+-		auto &s = gLapic[c];
+-		if (!s.done)
+-			continue;
+-		bool any = false;
+-		for (uint32_t i = 0; i < 8; i++)
+-			any |= s.irr[i] || (s.isr[i] & ~(i == 6 ? 1U << 30 : 0U));  // 0xDE = isr[6] bit 30
+-		if (c && !any)
+-			continue;
+-		char isr[200], irr[200];
+-		vectorList(isr, sizeof(isr), s.isr, 0xDE);
+-		vectorList(irr, sizeof(irr), s.irr);
+-		LOG("lapic: cpu %d id %x tpr %x ppr %x isr%s irr%s", c, s.id, s.tpr, s.ppr, isr, irr);
+-		if (k < static_cast<int>(sizeof(sum)))
+-			k += snprintf(sum + k, sizeof(sum) - k, "; c%d t%x i%s r%s", c, s.tpr, isr, irr);
+-		if (c == 0 && k < static_cast<int>(sizeof(sum)))  // 10-25 16:20: ec 0 = IER off, ier all ffffffff
+-			k += snprintf(sum + k, sizeof(sum) - k, " svr %x esr %x tmr7 %x %s ef %x ec %x%s",
+-			              s.svr, s.esr, s.tmr3, s.ext ? "xapic" : "x2apic/unk", s.ef, s.ec, s.ierFixed ? " IER FIXED" : "");
+-
+-	}
+-	if (keep)
+-		panicKeep("%s", sum);
+-	else
+-		LOG("lapic sum %s", sum);
+-	// After an IER fix: does CPU 0 now drain the stuck device vectors?
+-	if (gLapic[0].ierFixed) {
+-		IOSleep(50);
+-		for (auto &s : gLapic)
+-			s.done = false;
+-		gMpCpusCall(1ULL, 0, lapicSnapAction, nullptr);
+-		char irr[200];
+-		vectorList(irr, sizeof(irr), gLapic[0].irr);
+-		panicKeep("ierfix %s: cpu 0 irr 50 ms after:%s", why, irr);
+-	}
+-	if (gLapic[0].done) {
+-		auto &q = gInt0;
+-		char rip[100] = " ?", bt[700] = "";
+-		int b = 0;
+-		if (q.ok)
+-			frameName(rip, sizeof(rip), q.rip);
+-		for (uint32_t i = 0; i < q.btLen && b < static_cast<int>(sizeof(bt)); i++)
+-			b += frameName(bt + b, sizeof(bt) - b, q.bt[i]);
+-		char line[900];
+-		snprintf(line, sizeof(line), "int0 %s:%s rip%s cs %llx fl %llx IF %d trap %x rsp %llx; il %d pl %d thr %llx; bt%s",
+-		         why, q.ok ? "" : " NO int_state", rip, q.cs, q.rflags, static_cast<int>((q.rflags >> 9) & 1), q.trapno,
+-		         q.rsp, q.intLevel, q.preempt, q.thread, b ? bt : " -");
+-		LOG("lapic: %s (flavor %x)", line, q.flavor);  // 10-25 16:45: answered (idle hlt), log only
+-	}
+-	if (keep && !gEoi0Off)
+-		eoi0Probe(why);
+-}
+-
+-// 10-25 16:20: every snapshot so far ran INSIDE our 0xDE IPI handler, so CPU 0's PPR outside a
+-// handler was never seen, and CPU 0 was always idle in hlt. A thread bound to CPU 0 reads the LAPIC
+-// with interrupts off (A = real PPR/ISR), then runs 1 ms with interrupts ON (B: does the core take
+-// 71-78 while running code?), and if they are still pending writes one EOI and runs 1 ms more (C).
+-void *(*gCpuToProcessor)(int);
+-void *(*gThreadBind)(void *);
+-int (*gThreadBlock)(void *);
+-
+-struct Cpu0Probe {
+-	LapicSnap a, b, c;
+-	uint64_t cr8;
+-	int cpu;
+-	bool ifWas, eoi;
+-	volatile bool done;
+-} gCpu0;
+-
+-void lapicRead(LapicSnap &s) {
+-	auto rd = (*gLapicOps)->read;
+-	s.tpr = rd(0x08), s.ppr = rd(0x0A);
+-	for (uint32_t i = 0; i < 8; i++)
+-		s.isr[i] = rd(0x10 + i), s.irr[i] = rd(0x20 + i);
+-}
+-
+-bool devicePending(const LapicSnap &s) {
+-	for (uint32_t i = 1; i < 6; i++)  // vectors 0x20-0xBF
+-		if (s.irr[i])
+-			return true;
+-	return false;
+-}
+-
+-void cpu0ProbeThread(void *, wait_result_t) {
+-	auto &p = gCpu0;
+-	gThreadBind(gCpuToProcessor(0));
+-	gThreadBlock(nullptr);  // THREAD_CONTINUE_NULL: come back on CPU 0
+-	p.cpu = gCpuNumber();
+-	if (p.cpu == 0) {
+-		p.ifWas = ml_set_interrupts_enabled(false);
+-		uint64_t cr8;
+-		asm volatile("mov %%cr8, %0" : "=r"(cr8));
+-		p.cr8 = cr8;
+-		lapicRead(p.a);
+-		ml_set_interrupts_enabled(true);
+-		IODelay(1000);
+-		ml_set_interrupts_enabled(false);
+-		lapicRead(p.b);
+-		if (devicePending(p.b)) {
+-			(*gLapicOps)->write(0x0B, 0);
+-			p.eoi = true;
+-			ml_set_interrupts_enabled(true);
+-			IODelay(1000);
+-			ml_set_interrupts_enabled(false);
+-			lapicRead(p.c);
+-		}
+-		ml_set_interrupts_enabled(p.ifWas);
+-	}
+-	gThreadBind(nullptr);
+-	p.done = true;
+-}
+-
+-void cpu0Probe(const char *why) {
+-	if (!gCpuToProcessor || !gThreadBind || !gThreadBlock || !gLapicOps || !*gLapicOps) {
+-		LOG("t0: %s: symbols missing", why);
+-		return;
+-	}
+-	static bool busy;
+-	if (busy) {  // last probe thread still not back: keep its result slot
+-		panicKeep("t0 %s: previous probe thread never returned", why);
+-		return;
+-	}
+-	busy = true;
+-	gCpu0 = {};
+-	uint32_t rp0 = mmioRead(0x10A0 + 0x83);
+-	thread_t t;
+-	if (kernel_thread_start(cpu0ProbeThread, nullptr, &t) != KERN_SUCCESS) {
+-		busy = false;
+-		return;
+-	}
+-	thread_deallocate(t);
+-	uint32_t ms = 0;
+-	while (!gCpu0.done && ms < 2000)
+-		IOSleep(10), ms += 10;
+-	uint32_t rp1 = mmioRead(0x10A0 + 0x83);
+-	if (!gCpu0.done) {
+-		panicKeep("t0 %s: thread bound to cpu 0 did NOT run in 2 s; ih rptr %x -> %x", why, rp0, rp1);
+-		return;
+-	}
+-	busy = false;
+-	auto &p = gCpu0;
+-	char ai[120], ar[120], bi[120], br[120], ci[120], cr[120], c[300] = "";
+-	vectorList(ai, sizeof(ai), p.a.isr), vectorList(ar, sizeof(ar), p.a.irr);
+-	vectorList(bi, sizeof(bi), p.b.isr), vectorList(br, sizeof(br), p.b.irr);
+-	if (p.eoi) {
+-		vectorList(ci, sizeof(ci), p.c.isr), vectorList(cr, sizeof(cr), p.c.irr);
+-		snprintf(c, sizeof(c), " eoi+1ms: ppr %x i%s r%s;", p.c.ppr, ci, cr);
+-	}
+-	panicKeep("t0 %s: cpu %d in %u ms if %d cr8 %llx; A tpr %x ppr %x i%s r%s; 1ms IF=1: ppr %x i%s r%s;%s ih rptr %x -> %x",
+-	          why, p.cpu, ms, p.ifWas, p.cr8, p.a.tpr, p.a.ppr, ai, ar, p.b.ppr, bi, br, c, rp0, rp1);
+-}
+-
+-// IH ring 0 as the driver sees it: MMIO rptr/wptr vs the wptr WRITEBACK in RAM (what Apple's IRQ
+-// manager reads to find new entries; stale writeback = rptr stuck with no IRQ problem at all), and
+-// the pending entries decoded (client, src id, ring, vmid, src data).
+-void ihSnapshot(const char *why) {
+-	constexpr uint32_t Oss = 0x10A0;
+-	uint32_t cntl = mmioRead(Oss + 0x80), rp = mmioRead(Oss + 0x83), wp = mmioRead(Oss + 0x84);
+-	uint64_t rb = (static_cast<uint64_t>(mmioRead(Oss + 0x82)) << 32 | mmioRead(Oss + 0x81)) << 8;
+-	uint64_t wb = static_cast<uint64_t>(mmioRead(Oss + 0x85)) << 32 | mmioRead(Oss + 0x86);
+-	bool sane = [](uint64_t a) { return a && a < (64ULL << 30); }(rb);
+-	uint32_t wbVal = wb && wb < (64ULL << 30) ? ml_phys_read_64(wb & ~3ULL) : 0xFFFFFFFF;
+-	uint32_t mask = (4U << ((cntl >> 1) & 0x1F)) - 1;  // RB_SIZE = log2(dwords)
+-	char ent[700];
+-	int k = 0;
+-	for (uint32_t off = rp & ~0x1FU, i = 0; sane && off != (wp & mask & ~0x1FU) && i < 8; off = (off + 32) & mask, i++) {
+-		uint32_t d[8];
+-		for (uint32_t j = 0; j < 8; j++)
+-			d[j] = ml_phys_read_64(rb + off + 4 * j);
+-		k += snprintf(ent + k, sizeof(ent) - k, " %x:c%x s%x r%x v%x d%x,%x", off, d[0] & 0xFF, (d[0] >> 8) & 0xFF,
+-		              (d[0] >> 16) & 0xFF, (d[0] >> 24) & 0xF, d[4], d[5]);
+-	}
+-	panicKeep("ih %s: cntl %x rptr %x wptr %x wb@%llx=%x;%s", why, cntl, rp, wp, wb, wbVal, k ? ent : " none");
+-}
+-
+-// -rmbsubmitscan: same census, but user command buffers DO reach the GPU. User VMIDs get their page
+-// tables only when the first Metal client (login window) starts, ~5 s after the first WindowServer
+-// buffer, and the NVMe/xHCI die ~2 s later: so poll the user contexts every 50 ms for 90 s, scan a
+-// VMID the moment its base changes, and rescan the live ones every second.
+-void submitScanThread(void *, wait_result_t) {
+-	IOSleep(300);
+-	ptScan("+0.3 s after first submit");
+-	mmhubDump("+0.3 s");
+-	char irq[160];
+-	gpuIrqState(irq, sizeof(irq));
+-	LOG("irq: +0.3 s: %s", irq);
+-	lapicDump("+0.3 s baseline");
+-	char tg[600];
+-	pciIrqTargets(tg, sizeof(tg));
+-	LOG("targets: gpu %s; %s", irq, tg);  // 10-25 15:40: all MSIs → APIC 0, vectors 71-78
+-	ihSnapshot("+0.3 s");
+-	uint64_t seen[16] {};
+-	uint32_t lastRp = ~0U, lastWp = ~0U, stuck = 0, lapicDumps = 0, firstStuck = ~0U;
+-	for (uint32_t tick = 0; tick < 1800; tick++) {
+-		IOSleep(50);
+-		// Once a second: IH ring0 read/write pointers (does the GPU still post interrupts, does the
+-		// driver still consume them) + the GPU's INTx/MSI state.
+-		if (tick % 20 == 0) {
+-			uint32_t rp = mmioRead(0x10A0 + 0x83), wp = mmioRead(0x10A0 + 0x84);
+-			if (rp != lastRp && stuck >= 2)
+-				panicKeep("irq: rptr moved %x -> %x (wptr %x) after %u s stuck", lastRp, rp, wp, stuck);
+-			if (rp != lastRp || wp != lastWp || tick % 100 == 0) {
+-				char irq[160];
+-				gpuIrqState(irq, sizeof(irq));
+-				uint32_t fc, fe, fs;
+-				ihFlushStats(fc, fe, fs);
+-				LOG("irq: tick %u IH ring0 rptr %x wptr %x%s; flush %u calls %u entries %u stale; %s", tick, rp, wp,
+-				    wp & 1 ? " OVERFLOW" : "", fc, fe, fs, irq);
+-			}
+-			// Entries pending and rptr not moving for 2 s = driver stopped taking GPU interrupts:
+-			// snapshot the LAPICs then and 5 s later.
+-			stuck = rp == lastRp && (wp & ~1U) != rp ? stuck + 1 : 0;
+-			lastRp = rp, lastWp = wp;
+-			// Snapshots at the first 2 s stall, then 5 s and 10 s later whether or not rptr moved
+-			// (the stall panic comes ~15 s after the disk dies).
+-			if (stuck == 2 && lapicDumps == 0)
+-				firstStuck = tick;
+-			if (lapicDumps < 3 && firstStuck != ~0U && tick == firstStuck + lapicDumps * 100) {
+-				static const char *const names[] {"stall+0", "stall+5s", "stall+10s"};
+-				ihSnapshot(names[lapicDumps]);
+-				lapicDump(names[lapicDumps], true);
+-				// 10-25 16:40 t0 RESULT: a thread bound to cpu 0 never ran (2 s, still not at +5 s) → probe off.
+-				lapicDumps++;
+-			}
+-		}
+-		for (uint32_t v = 1; v < 16; v++) {
+-			uint64_t base = ptVmidBase(v);
+-			bool changed = base != seen[v];
+-			seen[v] = base;
+-			if (base && (changed || tick % 20 == 0)) {
+-				if (changed) {
+-					LOG("ptscan: vmid %u now live, base %llx (tick %u)", v, base, tick);
+-					mmhubDump("gc vmid live");
+-				}
+-				ptScanVmid(v, !changed);
+-			}
+-		}
+-	}
+-	LOG("ptscan: watch over");
+-}
+-
+-uint64_t wrapAccelSubmitScan(uint64_t self, uint64_t desc) {
+-	static uint32_t submits;
+-	if (++submits <= 5)
+-		LOG("submitscan: user command buffer #%u (chan %llx)", submits, self);
+-	if (submits == 1) {
+-		ptScan("before first user command buffer");
+-		thread_t t;
+-		if (kernel_thread_start(submitScanThread, nullptr, &t) == KERN_SUCCESS)
+-			thread_deallocate(t);
+-	}
+-	return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(orgAccelSubmitCommands)(self, desc);
+-}
+-
+ // Patch 0041 (-rmbgoplinear): the panel showed the compositor surface with the right horizontal
+ // positions but repeated lines and a flat colour below: HUBP0 keeps the GOP's linear request/swath/DET
+ // setup, while WindowServer's display surfaces come as 64KB_R_X (sw 27, 0040). Apple's DAL would
+@@ -1125,10 +332,8 @@ uint64_t wrapAccelSubmitScan(uint64_t self, uint64_t desc) {
+ // 32 bpp aligned to 256 B is 1408 px, the same pitch HUBP0 already has. The flip then carries sw 0 and
+ // flipTiling() programs TILING_CONFIG SW_MODE 0 back (0040).
+ mach_vm_address_t orgPrefSwizzle;
+-volatile uint32_t gPrefSwzCalls, gPrefSwzForced;
+ uint64_t wrapPrefSwizzle(uint64_t self, uint64_t in) {
+ 	auto r = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(orgPrefSwizzle)(self, in);
+-	uint32_t c = OSIncrementAtomic(&gPrefSwzCalls) + 1;
+ 	uint32_t flags = in ? *reinterpret_cast<const volatile uint32_t *>(in + 4) : 0;
+ 	bool display = (flags & 0x20) != 0;
+ 	if (c <= 30 || (display && gPrefSwzForced < 30))
+@@ -1137,89 +342,25 @@ uint64_t wrapPrefSwizzle(uint64_t self, uint64_t in) {
+ 	if (display && static_cast<uint32_t>(r)) {
+ 		OSIncrementAtomic(&gPrefSwzForced);
+ 		return 0;
+-	}
+-	return r;
+-}
+-
+-// Patch 0028b (-rmbgopfb only), measurement. AMDHWDisplay::getDisplayInfo(idx, b, b, fb, info) fills
+-// the _FRAMEBUFFER_INFO that set_display_mode_and_vram reserves from: +0 VRAM offset ("ATY,fb_offset"),
+-// +8 computed size, +0xc "ATY,fb_size". displayModeDidChange returning false makes IOAcceleratorFamily2
+-// panic (IOAccelDisplayMachine.cpp:345); the two 0028 boots lost the end of the log, so wait 3 s
+-// before passing the false on. It is not a forced accept: the panic happens all the same.
+-mach_vm_address_t orgGetDisplayInfo, orgDisplayModeDidChange;
+-uint64_t wrapGetDisplayInfo(uint64_t self, uint64_t idx, uint64_t b1, uint64_t b2, uint64_t fb, uint64_t info) {
+-	auto r = reinterpret_cast<Fn6>(orgGetDisplayInfo)(self, idx, b1, b2, fb, info);
+-	static uint32_t n;
+-	if (info && n++ < 12) {
+-		auto q = reinterpret_cast<const uint32_t *>(info);
+-		LOG("gopfb: getDisplayInfo(%u, %u, %u) = %u: info %08x_%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<uint32_t>(idx),
+-		    static_cast<uint32_t>(b1 & 0xff), static_cast<uint32_t>(b2 & 0xff), static_cast<uint32_t>(r & 0xff), q[1], q[0], q[2], q[3], q[4], q[5],
+-		    q[6], q[7], q[8], q[9], q[10], q[11]);
+-	}
+-	return r;
+-}
+-uint64_t wrapDisplayModeDidChange(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+-	auto r = reinterpret_cast<Fn6>(orgDisplayModeDidChange)(self, b, c, d, e, f);
+-	LOG("gopfb: AMDAccelDisplayMachine::displayModeDidChange = %u", static_cast<uint32_t>(r & 0xff));
+-	if (!(r & 0xff)) {
+-		LOG("gopfb: displayModeDidChange FALSE: IOAcceleratorFamily2 will panic; waiting 3 s so this log reaches the disk");
+-		IOSleep(3000);
+-	}
+ 	return r;
+ }
+ 
+ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+-	gAccelBase = address;
+ 	gKeepScanoutDcc = checkKernelArgument("-rmbscandcc");
+ 	gGetHWChannelEngineRing = patcher.solveSymbol(index,
+ 		"__ZN26AMDRadeonX6000_AMDHardware12getHWChannelE20_eAMD_HW_ENGINE_TYPE18_eAMD_HW_RING_TYPE", address, size);
+ 	patcher.clearError();
+-	if (checkKernelArgument("-rmbibdump")) {  // patch 0029: measurement only
+-		// writePendingCommandInfoDiagnosisReport +0x305: leal 0x100(%r13),%r8d caps the IB dump of a
+-		// .gpuRestart report at 0x100 dwords; the code clamps to the buffer size right after (+0x317).
+-		auto fn = patcher.solveSymbol(index,
+-		    "__ZN30AMDRadeonX6000_AMDAccelChannel38writePendingCommandInfoDiagnosisReportERPcRjP18AMD_COMMAND_BUFFERP11IOAccelTask",
+-		    address, size);
+-		patcher.clearError();
+-		static const uint8_t want[] {0x45, 0x8d, 0x85, 0x00, 0x01, 0x00, 0x00};
+-		auto p = fn ? reinterpret_cast<uint8_t *>(fn + 0x305) : nullptr;
+-		if (!p || memcmp(p, want, sizeof(want))) {
+-			LOG("ibdump: writePendingCommandInfoDiagnosisReport %s, not patched", fn ? "bytes differ" : "not found");
+-		} else if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+-			LOG("ibdump: kernel writing failed");
+-		} else {
+-			p[4] = 0x10;  // 0x100 -> 0x1000 dwords (0031; was 0x400 in 0029)
+-			MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+-			LOG("ibdump: gpuRestart reports now dump up to 0x1000 IB dwords (was 0x100)");
+-		}
+-	}
+ 	KernelPatcher::RouteRequest reqs[] {
+-		{"__ZN26AMDRadeonX6000_AMDHWMemory4initEP30AMDRadeonX6000_IAMDHWInterface", wrapHWMemInit, orgHWMemInit},
+-		{"__ZN26AMDRadeonX6000_AMDHWMemory12initVRAMInfoEv", wrapInitVRAMInfo, orgInitVRAMInfo},
+-		{"__ZN26AMDRadeonX6000_AMDHWMemory17enableAllocationsEv", wrapEnableAllocations, orgEnableAllocations},
+-		{"__ZN26AMDRadeonX6000_AMDHardware21setReservedVRAMOffsetEyy", wrapSetReservedVRAMOffset, orgSetReservedVRAMOffset},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware18updateHWInfoClocksEv", wrapUpdateHWInfoClocks, orgUpdateHWInfoClocks},
+ 		{"__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj", wrapShouldAllocScanoutDcc, orgShouldAllocScanoutDcc},
+-		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator9powerUpHWEv", wrap_AccelPowerUpHW, org_AccelPowerUpHW},
+-		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware7powerUpEv", wrap_Navi23HwPowerUp, org_Navi23HwPowerUp},
+-		{"__ZN26AMDRadeonX6000_AMDHWMemory15setVirtualSpaceEP18IOMemoryDescriptor", wrap_HWMemSetVirtualSpace, org_HWMemSetVirtualSpace},
+-		{"__ZN32AMDRadeonX6000_AMDGFX10PM4Engine7doStartEb", wrap_PM4DoStart, org_PM4DoStart},
+ 		{"__ZN30AMDRadeonX6000_AMDKIQHWChannel14submitKIQFrameEv", wrapSubmitKIQFrame, orgSubmitKIQFrame},
+-		{"__ZN32AMDRadeonX6000_AMDGFX10PM4Engine14initComputeMQDE18_eAMD_HW_RING_TYPE", wrap_PM4InitComputeMQD, org_PM4InitComputeMQD},
+-		{"__ZN32AMDRadeonX6000_AMDGFX10PM4Engine15initGraphicsMQDEv", wrap_PM4InitGraphicsMQD, org_PM4InitGraphicsMQD},
+ 		{"__ZN35AMDRadeonX6000_AMDGFX10KIQHWChannel8startKIQEyyPK18AMD_PM4_QUEUE_SPECPj", wrapStartKIQ},
+-		{"__ZN35AMDRadeonX6000_AMDGFX10KIQHWChannel21submitMapQueuesPacketE18_eAMD_HW_RING_TYPEjyPK18AMD_PM4_QUEUE_SPECy", wrap_KIQMapQueues, org_KIQMapQueues},
+-		{"__ZN32AMDRadeonX6000_AMDGFX10PM4Engine18waitForActiveValueE18_eAMD_HW_RING_TYPEbb", wrap_PM4WaitForActive, org_PM4WaitForActive},
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory17adjustVRAMAddressEy", wrapAdjustVRAMAddress},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware16powerUpHWEnginesEv", wrapPowerUpHWEngines},
+ 		{"__ZN28AMDRadeonX6000_AMDRTHardware12getHWChannelE18_eAMD_CHANNEL_TYPE11SS_PRIORITYj", wrapRTGetHWChannel, orgRTGetHWChannel},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware14startHWEnginesEv", wrapStartHWEngines},
+ 		{"__ZN33AMDRadeonX6000_AMDGFX10SDMAEngine5resetE18_eAMD_HW_RING_TYPEPj", wrapSdmaReset, orgSdmaReset},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware13resetHardwareEjPj", wrapResetHardware, orgResetHardware},
+-		{"__ZN31AMDRadeonX6000_AMDAccelResource15pageOnOffBufferEP13_UBM_SURFINFOS1_P16IOAccelMemoryMapS3_jP10_UBM_RECTLS5_", wrapPageOnOff, orgPageOnOff},
+-		{"__ZN35AMDRadeonX6000_AMDAtomicBlitManager9doStretchEP16_UBM_STRETCHINFOPK11ABM_OPTIONS", wrapUbmOp<&orgDoStretch, 'S'>, orgDoStretch},
+-		{"__ZN35AMDRadeonX6000_AMDAtomicBlitManager7doClearEP14_UBM_CLEARINFOPK11ABM_OPTIONS", wrapUbmOp<&orgDoClear, 'C'>, orgDoClear},
+-		{"__ZN35AMDRadeonX6000_AMDAtomicBlitManager8doExpandEP15_UBM_EXPANDINFOPK11ABM_OPTIONS", wrapUbmOp<&orgDoExpand, 'E'>, orgDoExpand},
+ 	};
+ 	route(patcher, index, address, size, reqs, arrsize(reqs));
+ 	gWaveDump = checkKernelArgument("-rmbwavedump");  // patch 0034: measurement only
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 517908a..1f01ba8 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -105,10 +105,6 @@ extern bool gWakeWatchArmed;
+ extern bool gWakePost;  // kern_start.cpp: force VBIOS POST at the next power_up_event
+ void panelWakeWatch();
+ void panelRetrain();
+-// PWRSEQ0 long-S3 death diagnostics (display.cpp): boot snapshot, arm after wake vbs_post, poll from dmub poller.
+-void pwrseqDiagBoot();
+-void pwrseqWakeArm();
+-void pwrseqWakeTick();
+ // eDP link watchdog (display.cpp): checks the sink's lane lock over AUX0 every 2 s, CPU retrain if lost.
+ void edpLinkWatchStart();
+ void auxDalTouch(uint32_t hw);
+@@ -137,8 +133,6 @@ void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address
+ bool mmioAvailable();
+ // Disable + drain the IH rings left running by a previous VM run (INTx stuck asserted otherwise).
+ void quiesceIh(const char *why);
+-// Patch 0027 (-rmbgopcensus): read-only census of the display mode the firmware left lit.
+-void displayGopCensus(const char *when);
+ // Patch 0028 (-rmbgopfb): the stubs serve the firmware-lit mode (routes, VBL/transaction timer).
+ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ bool displayGopFbOn();
+@@ -164,8 +158,6 @@ int pciIrqTargets(char *buf, int n);
+ void panicKeep(const char *fmt, ...) __printflike(1, 2);
+ // Panic at once with the kept lines first ("disk log write stuck 0 s" header).
+ [[noreturn]] void keepPanic();
+-// Register write seen by our hooks; recorded only on CPU 0 inside the eoi0 window.
+-void eoi0Note(uint32_t reg, uint32_t val);
+ // 64-bit read from CPU-visible VRAM (BAR0) at a VRAM offset; ~0 if unavailable.
+ uint64_t vramRead64(uint64_t off);
+ // Patch 0033 (-rmbhdpwatch): carve-out physical base (FB_OFFSET << 24) and a read of it by physical
+@@ -200,16 +192,6 @@ extern bool gVcnSelfTestWrite;  // mmio.cpp: lets the one MMHUB write of the sel
+ void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ 
+-// GCVM fault watchdog (logs page-table walks for new faults).
+-void vmWatchStart();
+-// -rmbnosubmit: page-table / IH address census against the kernel RAM map (bare-metal stray DMA hunt).
+-void ptScanInit(KernelPatcher &patcher);
+-void ptScan(const char *why);
+-void ptScanVmid(uint32_t vmid, bool quietIfSame = false);
+-uint64_t ptVmidBase(uint32_t vmid);
+-void shaderDump(const char *why);  // patch 0033: shader code at a hang, HDP flush remap
+-void waveDump(const char *why);
+-void smuClockLog(const char *why);  // patch 0035 (-rmbsmuclk): GFXCLK/FCLK from the PMFW
+ void smuClockInit();
+ void smuWatchStop();  // patch 0036: stop the -rmbsmuclkwatch thread (power handler)
+ void smuSensorsResume();  // patch 0056: -rmbsensors reads again after wake (power handler)  // patch 0034: live wave state (PC, STATUS, counters) at a hang
+@@ -218,10 +200,6 @@ void mmhubDump(const char *why);  // 0 when the context is disabled
+ void gartCensus(const char *when);
+ // Save the GART at S3 entry; on wake put back PTEs that were valid then and are zero now.
+ void gartSave();
+-// Carve-out hashes across S3 (vramcrc.cpp): tags sleep, psp-sleep, wake start, after vbs_post, dark wake,
+-// full wake; vramCrcTrack keeps pipe 0 cursor/scanout addresses while the panel is on.
+-void vramCrcStep(const char *tag);
+-void vramCrcTrack();
+ void gartRestore(const char *when);
+ 
+ void umdRoute(KernelPatcher &patcher);
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 8921610..9db1c0a 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -48,7 +48,6 @@ bool gSmuClk, gSmuClkWatch, gGfxRange;
+ // minus 49 C when CUR_TEMP_RANGE_SEL, bit 19, is set). On an APU the die is one: this is the GPU's
+ // temperature. Clocks: the same two PMFW queries as patch 0035.
+ bool gSensors;
+-volatile bool gSensorsPause;  // sleep: no register or mailbox access until the system has powered on
+ constexpr uint32_t ThmTconCurTmp = 0x16600;
+ volatile bool gSmuWatchStop;  // patch 0036: set by the power handler before shutdown/restart/sleep
+ IOLock *gSmuLock;  // patch 0036: the watch thread and the hang path share the MP1 mailbox
+@@ -101,117 +100,6 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	return ret;
+ }
+ 
+-// Patch 0036 (-rmbsmuclkwatch): GFXCLK/FCLK every 2 s for the whole boot; a line only when a value
+-// changes, plus a min/max summary every 60 s. Read-only queries (0x17/0x18), same as patch 0035.
+-void smuClockWatch(void *, wait_result_t) {
+-	uint32_t lastG = ~0u, lastF = ~0u, minG = ~0u, maxG = 0, minF = ~0u, maxF = 0;
+-	for (uint32_t tick = 1;; tick++) {
+-		IOSleep(2000);
+-		if (gSmuWatchStop) {
+-			LOG("smuclk watch: stopped (power event)");
+-			return;
+-		}
+-		uint32_t g = 0, f = 0;
+-		uint32_t rg = sendMsg(PPSMC_MSG_GetGfxclkFrequency, g, 100), rf = sendMsg(PPSMC_MSG_GetFclkFrequency, f, 100);
+-		if (rg != 1 || rf != 1) {
+-			LOG("smuclk watch: resp %u/%u, stopping", rg, rf);
+-			return;
+-		}
+-		if (g != lastG || f != lastF)
+-			LOG("smuclk watch t+%us: GFXCLK %u MHz, FCLK %u MHz", tick * 2, g, f);
+-		lastG = g, lastF = f;
+-		if (g < minG) minG = g;
+-		if (g > maxG) maxG = g;
+-		if (f < minF) minF = f;
+-		if (f > maxF) maxF = f;
+-		if (tick % 30 == 0)
+-			LOG("smuclk watch t+%us summary: GFXCLK %u..%u MHz, FCLK %u..%u MHz", tick * 2, minG, maxG, minF, maxF);
+-	}
+-}
+-
+-// Patch 0056: milli-degrees Celsius from THM_TCON_CUR_TMP; false when the register reads as absent.
+-bool thmDecode(uint32_t raw, int32_t &mC) {
+-	if (!raw || raw == 0xFFFFFFFF)
+-		return false;
+-	mC = static_cast<int32_t>(raw >> 21) * 125;
+-	// Patch 0059: TJ_SEL (bits 17:16) equal to 3 selects the same -49 C range, as Linux k10temp reads it.
+-	if ((raw & (1u << 19)) || (raw & (3u << 16)) == (3u << 16))
+-		mC -= 49000;
+-	return mC > -40000 && mC < 150000;
+-}
+-
+-// Patch 0059: a 32-bit OSNumber with bit 31 set reads back sign-extended in ioreg, so the raw register goes as 64 bits.
+-void sensorNumber(OSDictionary *d, const char *key, uint64_t v, unsigned bits = 32) {
+-	if (auto n = OSNumber::withNumber(v, bits)) {
+-		d->setObject(key, n);
+-		n->release();
+-	}
+-}
+-
+-// Every 2 s: one register read and two PMFW queries, then a fresh "RMBSensors" dictionary on the
+-// accelerator (ioreg -rc AMDRadeonX6000_AMDNavi23GraphicsAccelerator -k RMBSensors). A log line at
+-// the first sample and then only the 60 s min/max summary. A PMFW query that stops answering ends
+-// the clock part; the temperature goes on.
+-void smuSensorThread(void *, wait_result_t) {
+-	constexpr uint64_t Timeout = 120ULL * 1000 * 1000 * 1000;
+-	auto matching = IOService::serviceMatching("AMDRadeonX6000_AMDNavi23GraphicsAccelerator");
+-	auto accel = matching ? IOService::waitForMatchingService(matching, Timeout) : nullptr;
+-	OSSafeReleaseNULL(matching);
+-	if (!accel) {
+-		LOG("sensors: no accelerator, nothing published");
+-		return;
+-	}
+-	bool clocks = true;
+-	int32_t minT = 0x7fffffff, maxT = -0x7fffffff;
+-	uint32_t minG = ~0u, maxG = 0, samples = 0;
+-	for (uint32_t tick = 1;; tick++) {
+-		IOSleep(2000);
+-		if (gSensorsPause)
+-			continue;
+-		uint32_t raw = mmioRead(ThmTconCurTmp), g = 0, f = 0;
+-		int32_t mC = 0;
+-		bool tOk = thmDecode(raw, mC);
+-		if (clocks) {
+-			uint32_t rg = sendMsg(PPSMC_MSG_GetGfxclkFrequency, g, 100), rf = sendMsg(PPSMC_MSG_GetFclkFrequency, f, 100);
+-			if (rg != 1 || rf != 1) {
+-				LOG("sensors: clock query resp %u/%u, clocks no longer read", rg, rf);
+-				clocks = false;
+-			}
+-		}
+-		if (gSensorsPause)
+-			continue;
+-		auto d = OSDictionary::withCapacity(8);
+-		if (!d)
+-			continue;
+-		samples++;
+-		sensorNumber(d, "Samples", samples);
+-		sensorNumber(d, "Interval(ms)", 2000);
+-		sensorNumber(d, "THM_TCON_CUR_TMP", raw, 64);
+-		if (tOk) {
+-			sensorNumber(d, "Temperature(C)", static_cast<uint32_t>((mC + 500) / 1000));
+-			sensorNumber(d, "Temperature(mC)", static_cast<uint32_t>(mC));
+-			if (mC < minT) minT = mC;
+-			if (mC > maxT) maxT = mC;
+-		}
+-		if (clocks) {
+-			sensorNumber(d, "Core Clock(MHz)", g);
+-			sensorNumber(d, "Fabric Clock(MHz)", f);
+-			if (g < minG) minG = g;
+-			if (g > maxG) maxG = g;
+-		}
+-		accel->setProperty("RMBSensors", d);
+-		d->release();
+-		if (samples == 1)
+-			LOG("sensors: first sample: THM_TCON_CUR_TMP %08x = %d.%03d C%s, GFXCLK %u MHz, FCLK %u MHz", raw, mC / 1000,
+-			    mC % 1000, tOk ? "" : " (not valid)", g, f);
+-		if (tick % 30 == 0 && maxT > -0x7fffffff) {
+-			LOG("sensors t+%us: temperature %d..%d mC, GFXCLK %u..%u MHz, %u samples", tick * 2, minT, maxT,
+-			    minG == ~0u ? 0 : minG, maxG, samples);
+-			minT = 0x7fffffff, maxT = -0x7fffffff, minG = ~0u, maxG = 0;
+-		}
+-	}
+-}
+-
+ uint8_t gContext[0x100];  // opaque handle handed back to TTL
+ uint32_t gPmfwResp, gPmfwVersion;  // what GetSmuVersion returned at this boot (stage 3 preflight)
+ 
+diff --git a/src/RembrandtGfx/vcn.cpp b/src/RembrandtGfx/vcn.cpp
+index 7955993..2f6a63b 100644
+--- a/src/RembrandtGfx/vcn.cpp
++++ b/src/RembrandtGfx/vcn.cpp
+@@ -1,6 +1,3 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-// Copyright (C) 2026 Roger Luft <https://github.com/RLuf>
+-// Part of the Radeon 610M (Mendocino, 1002:1506) macOS port: https://github.com/RLuf/hackintosh-radeon-610m-sequoia
+ //
+ //  vcn.cpp: hardware video (VCN) on the 610M. Everything here runs only with the boot-arg -rmbvcn;
+ //  without it the kext hides the hardware codecs from VideoToolbox (display.cpp, noVideoEngine).
+@@ -131,21 +128,6 @@ uint64_t wrapMmHubFill(void *self, uint32_t *regs) {
+ 		    regs[0], regs[1]);
+ 		return r;
+ 	}
+-	uint32_t moved = 0, kept = 0, firstKept = 0;
+-	for (size_t i = 0; i < MmHubTableWords; i++) {
+-		uint32_t n;
+-		if (mmhub20to23(regs[i] - base, n)) {
+-			regs[i] = MmHub23Base + n;
+-			moved++;
+-		} else if (!kept++) {
+-			firstKept = regs[i];
+-		}
+-	}
+-	gHubMoved = moved;
+-	gHubKept = kept;
+-	LOG("vcn: MMHUB table: Apple's base %x with MMHUB 2.0 offsets -> base %x with MMHUB 2.3 offsets, %u registers moved, "
+-	    "%u kept (first %x); L2_CNTL %x CONTEXT0_CNTL %x ENG0 REQ %x ACK %x CONTEXT0 PT base %x",
+-	    base, MmHub23Base, moved, kept, firstKept, regs[1], regs[12], regs[0x1f0 / 4], regs[0x1f4 / 4], regs[13]);
+ 	return r;
+ }
+ 
+@@ -210,44 +192,6 @@ void vcnNotePowerUp(uint32_t respVcn, uint32_t respJpeg) {
+ void vcnWaitSeen(uint64_t callback, uint32_t timeoutMs, uint64_t tookMs, uint64_t ret) {
+ 	if (!gFwLoadedCallback || callback != gFwLoadedCallback)
+ 		return;
+-	if (gFwWaits++ < 20)
+-		LOG("vcn: firmware-loaded wait #%u: %llu ms of %u ms, ret %llx: %s", gFwWaits, tookMs, timeoutMs, ret,
+-		    ret ? "the VCN did NOT report its firmware loaded" : "firmware loaded");
+-	if (ret)
+-		gGaveUp = true;
+-}
+-
+-// When the codecs are published (patch 0058).
+-// -rmbvcn alone: by the kext itself, kAutoSeconds after the accelerator is up, once the checks of
+-// vcnMayShow pass. Measured on the Lenovo 82X5 with macOS 15.8.5 on 2026-12-24 with the request of
+-// patch 0055: self-test ACK in 0 us, four firmware-loaded waits of 0 ms with ret 0, H.264 and HEVC
+-// decode and encode by hardware with 0 errors.
+-// -rmbvcn -rmbvcnask: on request, as in patch 0055: boot-arg -rmbvcnshow, or NVRAM rmb-vcn set after
+-// the boot (sudo nvram rmb-vcn=1; sudo nvram -d rmb-vcn takes it back). A rmb-vcn that is already
+-// there when the boot starts is ignored for the whole boot.
+-// NVRAM rmb-vcn-off, in both modes: hides the codecs while it is set, at boot or with the machine
+-// running (sudo nvram rmb-vcn-off=1; sudo nvram -d rmb-vcn-off).
+-static constexpr uint32_t kAutoSeconds = 20;
+-
+-bool vcnShowWanted() {  // called once a second by noVideoEngine
+-	static int atBoot = -2;  // -2 not looked yet, -1 absent, 0 present at boot (ignored), 1 no /options
+-	static bool arg, ask, said, wasOff;
+-	static uint32_t calls;
+-	if (atBoot == -2) {
+-		arg = checkKernelArgument("-rmbvcnshow");
+-		ask = checkKernelArgument("-rmbvcnask");
+-		auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+-		atBoot = !opts ? 1 : nvramValue("rmb-vcn") >= 0 ? 0 : -1;
+-		OSSafeReleaseNULL(opts);
+-		if (ask)
+-			LOG("vcn: codecs hidden; publish request: %s%s", arg ? "-rmbvcnshow (boot-arg); " : "",
+-			    atBoot == 1 ? "/options not published, NVRAM rmb-vcn not read in this boot" :
+-			    atBoot == 0 ? "NVRAM rmb-vcn already present at boot: ignored for this whole boot (sudo nvram -d rmb-vcn)" :
+-			                  "NVRAM rmb-vcn (sudo nvram rmb-vcn=1) is read every second");
+-		else
+-			LOG("vcn: codecs hidden; publish request: none needed, the kext publishes them %u s after the accelerator "
+-			    "once the checks pass (-rmbvcnask waits for NVRAM rmb-vcn; NVRAM rmb-vcn-off keeps them hidden)",
+-			    kAutoSeconds);
+ 	}
+ 	calls++;
+ 	bool off = nvramValue("rmb-vcn-off") >= 0;
+diff --git a/src/RembrandtGfx/vmwatch.cpp b/src/RembrandtGfx/vmwatch.cpp
+index 3db2ee0..d777109 100644
+--- a/src/RembrandtGfx/vmwatch.cpp
++++ b/src/RembrandtGfx/vmwatch.cpp
+@@ -429,258 +429,3 @@ void gartRestore(const char *when) {
+ 		IODelay(10);
+ 	LOG("gart: %s: restored %u PTEs in %u runs (%u present but different, kept); invalidate ack %x", when, restored, runs, differ, ack);
+ }
+-
+-void vmWatchStart() {}  // 100 ms poller removed 10-31 (user: no watchdogs)
+-
+-// -rmbnosubmit bare-metal diagnostic (2026-10-25): the NVMe + xHCI die seconds after the GPU runs the
+-// first WindowServer command buffer, and only on bare metal (no IOMMU). Walks the GART and every
+-// enabled user VMID and reports page-table entries the GPU could write through that point outside
+-// RAM: system PTEs on pages not in the kernel's pmap_memory_regions (device MMIO, firmware-reserved)
+-// and local PTEs past the end of the carve-out. Also translates the IH ring + wptr writeback.
+-namespace {
+-
+-struct PmapRegion {  // xnu osfmk/i386/pmap.h pmap_memory_region_t (15.8.1 KDK DWARF: 0x28 bytes)
+-	uint32_t base, allocUp, allocDown, allocFragUp, allocFragDown, end, type;
+-	uint64_t attribute;
+-};
+-static_assert(sizeof(PmapRegion) == 0x28, "pmap_memory_region_t layout");
+-PmapRegion *gRegions;
+-uint32_t *gRegionCount;
+-
+-bool isRam(uint64_t pa) {
+-	uint64_t pn = pa >> 12;
+-	for (uint32_t i = 0; i < *gRegionCount; i++)
+-		if (pn >= gRegions[i].base && pn <= gRegions[i].end)
+-			return true;
+-	return false;
+-}
+-
+-struct ScanStats {
+-	uint32_t sys, local, badSys, badLocal, reads;
+-};
+-
+-void checkLeaf(ScanStats &s, uint32_t vmid, uint64_t va, uint64_t pte, uint64_t span, uint64_t fbPhys,
+-               uint64_t fbBase, uint64_t vramSize) {
+-	uint64_t pa = pte & 0x0000FFFFFFFFF000ULL;
+-	if (pte & 2) {
+-		s.sys++;
+-		bool ok = isRam(pa) && isRam(pa + span * 0x1000 - 1);
+-		if (!ok && ++s.badSys <= 12)
+-			LOG("ptscan: vmid %u va %llx (%llu pages) -> SYSTEM pa %llx NOT RAM (pte %llx)", vmid, va << 12, span, pa, pte);
+-	} else {
+-		s.local++;
+-		uint64_t off = pa >= fbBase && pa < fbBase + vramSize ? pa - fbBase : pa >= fbPhys ? pa - fbPhys : ~0ULL;
+-		if ((off == ~0ULL || off + span * 0x1000 > vramSize) && ++s.badLocal <= 12)
+-			LOG("ptscan: vmid %u va %llx (%llu pages) -> LOCAL %llx outside carve-out (off %llx size %llx, pte %llx)",
+-			    vmid, va << 12, span, pa, off, vramSize, pte);
+-	}
+-}
+-
+-// Walks one table level; page = first VA page covered by this table.
+-void scanTable(ScanStats &s, uint32_t vmid, uint64_t table, int level, uint32_t ptbBits, uint32_t bfs, uint64_t page,
+-               uint64_t fbPhys, uint64_t fbBase, uint64_t vramSize, uint64_t flatEntries = 0) {
+-	auto local = [&](uint64_t a) { return a >= fbBase && a < fbBase + vramSize ? a - fbBase : a - fbPhys; };
+-	uint64_t entries = flatEntries ? flatEntries : level == 0 ? (1U << ptbBits) >> bfs : 512;
+-	uint64_t perEntry = level == 0 ? (1ULL << bfs) : (1ULL << (ptbBits + 9 * level));
+-	for (uint64_t i = 0; i < entries && s.reads < 4000000; i++) {
+-		uint64_t e = vramRead64(local(table) + i * 8);
+-		s.reads++;
+-		if (e == ~0ULL || !(e & 1))
+-			continue;
+-		uint64_t va = page + i * perEntry;
+-		if (level != 0 && !(e & (1ULL << 54))) {
+-			scanTable(s, vmid, e & 0x0000FFFFFFFFF000ULL, level - 1, ptbBits, (uint32_t)(e >> 59), va, fbPhys, fbBase, vramSize);
+-			continue;
+-		}
+-		if (level == 0 && (e & (1ULL << 56)) && bfs) {
+-			uint64_t sub = e & 0x0000FFFFFFFFFFC0ULL;
+-			for (uint32_t j = 0; j < (1U << bfs); j++) {
+-				uint64_t pte = vramRead64(local(sub) + j * 8);
+-				s.reads++;
+-				if (pte != ~0ULL && (pte & 1))
+-					checkLeaf(s, vmid, va + j, pte, 1, fbPhys, fbBase, vramSize);
+-			}
+-			continue;
+-		}
+-		checkLeaf(s, vmid, va, e, perEntry, fbPhys, fbBase, vramSize);
+-	}
+-}
+-
+-void ihRing(const char *name, uint32_t base, uint32_t baseHi, uint32_t cntl, uint32_t wpHi, uint32_t wpLo) {
+-	constexpr uint32_t Oss = 0x10A0;
+-	uint64_t rb = ((uint64_t)mmioRead(Oss + baseHi) << 32 | mmioRead(Oss + base)) << 8;
+-	LOG("ptscan: IH %s cntl %08x base %llx%s", name, mmioRead(Oss + cntl), rb, rb && !isRam(rb) ? " (as pa: NOT RAM)" : "");
+-	if (wpHi) {
+-		uint64_t wp = (uint64_t)mmioRead(Oss + wpHi) << 32 | mmioRead(Oss + wpLo);
+-		LOG("ptscan: IH %s wptr writeback %llx%s", name, wp, wp && !isRam(wp) ? " (as pa: NOT RAM)" : "");
+-	}
+-	uint64_t start = reg64(ptStartLo(0)), end = reg64(0x16a7);
+-	auto x = rb >> 12 >= start && rb >> 12 <= end ? walk(0, rb >> 12, false) : Xlate {};
+-	if (x.ok)
+-		LOG("ptscan: IH %s base via GART -> %s %llx%s", name, x.sys ? "system" : "local", x.addr,
+-		    x.sys && !isRam(x.addr) ? " NOT RAM" : "");
+-}
+-
+-}  // namespace
+-
+-void ptScanInit(KernelPatcher &patcher) {
+-	gRegions = reinterpret_cast<PmapRegion *>(patcher.solveSymbol(KernelPatcher::KernelID, "_pmap_memory_regions"));
+-	gRegionCount = reinterpret_cast<uint32_t *>(patcher.solveSymbol(KernelPatcher::KernelID, "_pmap_memory_region_count"));
+-	patcher.clearError();
+-}
+-
+-// One VMID's census. User VMID bases are plain carve-out addresses (no valid bit, e.g. 103b000000
+-// in the VM), the GART's has bit 0 set; walk any nonzero base.
+-void ptScanVmid(uint32_t vmid, bool quietIfSame) {
+-	uint32_t cntl = gc(ctxCntl(vmid));
+-	if (!(cntl & 1))
+-		return;
+-	uint64_t fbPhys = (uint64_t)(gc(FbOffset) & 0xFFFFFF) << 24;
+-	uint64_t fbBase = (uint64_t)(gc(0x16fc) & 0xFFFFFF) << 24;
+-	uint64_t vramSize = (((uint64_t)(gc(0x16fd) & 0xFFFFFF) << 24) | 0xFFFFFF) + 1 - fbBase;
+-	uint32_t depth = (cntl >> 1) & 3, block = (cntl >> 3) & 0xF;
+-	uint64_t base = reg64(ptBaseLo(vmid)), start = reg64(ptStartLo(vmid)), end = reg64(ptStartLo(vmid) + 0x20);
+-	ScanStats s {};
+-	// VMID0 (GART) is one flat table over start..end when depth 0; a PDB otherwise.
+-	if (base & 0x0000FFFFFFFFF000ULL)
+-		scanTable(s, vmid, base & 0x0000FFFFFFFFF000ULL, depth, 9 + block, 0, start, fbPhys, fbBase, vramSize,
+-		          depth == 0 ? end - start + 1 : 0);
+-	static uint64_t last[16];
+-	uint64_t sig = base ^ ((uint64_t)s.sys << 40) ^ ((uint64_t)s.local << 20) ^ ((uint64_t)s.badSys << 8) ^ s.badLocal;
+-	if (quietIfSame && last[vmid] == sig)
+-		return;
+-	last[vmid] = sig;
+-	LOG("ptscan: vmid %u cntl %x depth %u block %u base %llx va %llx-%llx: %u system, %u local leaves; BAD system %u, BAD local %u (%u reads)",
+-	    vmid, cntl, depth, block, base, start << 12, end << 12, s.sys, s.local, s.badSys, s.badLocal, s.reads);
+-}
+-
+-void ptScan(const char *why) {
+-	if (!gRegions || !gRegionCount) {
+-		LOG("ptscan: pmap_memory_regions not found");
+-		return;
+-	}
+-	LOG("ptscan: %s: %u RAM regions (sizeof %zu)", why, *gRegionCount, sizeof(PmapRegion));
+-	for (uint32_t i = 0; i < *gRegionCount && i < 64; i++)
+-		LOG("ptscan:   region %u pa %llx-%llx type %u", i, (uint64_t)gRegions[i].base << 12,
+-		    ((uint64_t)gRegions[i].end << 12) | 0xFFF, gRegions[i].type);
+-	uint64_t fbPhys = (uint64_t)(gc(FbOffset) & 0xFFFFFF) << 24;
+-	uint64_t fbBase = (uint64_t)(gc(0x16fc) & 0xFFFFFF) << 24;
+-	uint64_t vramSize = (((uint64_t)(gc(0x16fd) & 0xFFFFFF) << 24) | 0xFFFFFF) + 1 - fbBase;
+-	LOG("ptscan: fb mc %llx phys %llx vram %llx; sysap %x-%x default %x_%x; L2 fault default %x_%x", fbBase, fbPhys, vramSize,
+-	    gc(0x1701), gc(0x1702), gc(0x16e9), gc(0x16e8), gc(0x15cc), gc(0x15cb));
+-	ihRing("ring0", 0x81, 0x82, 0x80, 0x85, 0x86);
+-	ihRing("ring1", 0x8d, 0x8e, 0x8c, 0, 0);
+-	ihRing("ring2", 0x99, 0x9a, 0x98, 0, 0);
+-	for (uint32_t vmid = 0; vmid < 16; vmid++)
+-		ptScanVmid(vmid);
+-	LOG("ptscan: done");
+-}
+-
+-uint64_t ptVmidBase(uint32_t vmid) {
+-	return gc(ctxCntl(vmid)) & 1 ? reg64(ptBaseLo(vmid)) : 0;
+-}
+-
+-// MMHUB 2.3 (Rembrandt) view: Apple's VMPT jobs write Navi MMHUB 2.0 offsets, which are other
+-// registers here (10-24 VCN hang), so check what the MM side really holds next to a live GC VMID.
+-void mmhubDump(const char *why) {
+-	constexpr uint32_t Mm = 0x1A000;
+-	auto mm = [](uint32_t o) { return mmioRead(Mm + o); };
+-	LOG("mmhub: %s: fb %x-%x off %x sysap %x-%x default %x_%x agp %x %x-%x; L2 fault status %x addr %x_%x default %x",
+-	    why, mm(0x8ec), mm(0x8ed), mm(0x8d7), mm(0x8f1), mm(0x8f2), mm(0x8d9), mm(0x8d8), mm(0x8f0), mm(0x8ef), mm(0x8ee),
+-	    mm(0x70c), mm(0x70e), mm(0x70d), mm(0x70f));
+-	char buf[480];
+-	int n = 0;
+-	for (uint32_t v = 0; v < 16 && n < (int)sizeof(buf) - 60; v++) {
+-		uint32_t c = mm(0x740 + v);
+-		if (c & 1)
+-			n += snprintf(buf + n, sizeof(buf) - n, " %u:%x b%x_%x s%x", v, c, mm(0x941 + 8 * v), mm(0x940 + 8 * v),
+-			              mm(0x942 + 8 * v));
+-	}
+-	buf[n] = 0;
+-	LOG("mmhub: %s: enabled contexts%s", why, n ? buf : " none");
+-}
+-
+-// Patch 0033 (-rmbhdpwatch), called at a GPU hang: the VS/PS shader addresses the chip holds
+-// (SPI_SHADER_PGM_LO/HI_VS 0x19e8/9, _PS 0x19a8/9, gc_10_3_0_offset.h; GPU VA = LO << 8 | HI << 40),
+-// plus the addresses seen in the 3D hang IBs, walked in every enabled VMID; 64 bytes of each shader.
+-// Zeros (no s_endpgm 0xbf810000) mean the CPU's upload never reached the carve-out.
+-// Also the NBIO HDP flush remap (REMAP_HDP_MEM/REG_FLUSH_CNTL 0xD20 + 0x12d/0x12e; Linux programs
+-// the MMIO hole 0x7f000/0x7f004, nbio_v7_2.c:407-413).
+-void shaderDump(const char *why) {
+-	uint64_t vs = (uint64_t)gc(0x19e8) << 8 | (uint64_t)(gc(0x19e9) & 0xFF) << 40;
+-	uint64_t ps = (uint64_t)gc(0x19a8) << 8 | (uint64_t)(gc(0x19a9) & 0xFF) << 40;
+-	LOG("shader %s: PGM VS %llx PS %llx; HDP flush remap mem %x reg %x; carve phys %llx", why, vs, ps,
+-		mmioRead(0xD20 + 0x12d), mmioRead(0xD20 + 0x12e), carvePhysBase());
+-	const uint64_t vas[] {vs, ps, 0x400028b00ULL, 0x400028700ULL, 0x4001d0000ULL};
+-	const char *names[] {"vs(reg)", "ps(reg)", "vs(ib)", "ps(ib)", "ib"};
+-	for (uint32_t vmid = 1; vmid < 16; vmid++) {
+-		if (!(gc(ctxCntl(vmid)) & 1))
+-			continue;
+-		for (uint32_t i = 0; i < arrsize(vas); i++) {
+-			if (!vas[i] || (i >= 2 && (vas[i] == vs || vas[i] == ps)))
+-				continue;
+-			auto x = walk(vmid << 20, vas[i] >> 12, false);
+-			if (!x.ok) {
+-				LOG("shader %s: vmid %u %s va %llx not mapped", why, vmid, names[i], vas[i]);
+-				continue;
+-			}
+-			LOG("shader %s: vmid %u %s va %llx -> %s %llx (pte %llx)", why, vmid, names[i], vas[i],
+-				x.sys ? "system" : "carve off", x.addr + (vas[i] & 0xFFF), x.pte);
+-			char tag[48];
+-			snprintf(tag, sizeof(tag), "shader %s %s", why, names[i]);
+-			dumpGpuVa(tag, vmid, vas[i], 16);
+-		}
+-	}
+-}
+-
+-// Patch 0034 (-rmbwavedump), called at a GPU hang before Apple's reset: the state of every live wave,
+-// as Linux gfx_v10_0_read_wave_data / amdgpu_debugfs_wave_read do. GRBM_GFX_INDEX (GC seg 1 0x2200 =
+-// 0xC200) selects SE 0 / SA 0 / INSTANCE (gfx10: the SIMD is part of INSTANCE, gfx_v10_0.c:4434);
+-// SQ_IND_INDEX/DATA (GC seg 0 0x1118/0x1119 = 0x2378/0x2379) read ixSQ_WAVE_* (gc_10_3_0_offset.h).
+-// INSTANCE 0..7 x wave 0..15 are swept; HW_ID1 says which SIMD/WGP/wave was really read. Only waves with
+-// STATUS.VALID (bit 16). Then the PC is walked in the wave's VMID (HW_ID2 bits 27:24) and 8 dwords around
+-// it dumped. GRBM_GFX_INDEX goes back to broadcast (0xE0000000) at the end, as Linux does.
+-void waveDump(const char *why) {
+-	constexpr uint32_t GfxIndex = 0xA000 + 0x2200, IndIndex = 0x1260 + 0x1118, IndData = 0x1260 + 0x1119;
+-	uint32_t before = mmioRead(GfxIndex), live = 0;
+-	for (uint32_t inst = 0; inst < 8; inst++) {
+-		mmioWrite(GfxIndex, inst);  // SE 0, SA 0, INSTANCE inst, no broadcast
+-		for (uint32_t wave = 0; wave < 16; wave++) {
+-			auto rd = [&](uint32_t ix) {
+-				mmioWrite(IndIndex, wave | ix << 16);
+-				return mmioRead(IndData);
+-			};
+-			uint32_t st = rd(0x102);
+-			if (st == 0xFFFFFFFF || !(st & (1u << 16)))
+-				continue;
+-			uint32_t pcLo = rd(0x108), pcHi = rd(0x109), inst0 = rd(0x10a), ib = rd(0x107), ib2 = rd(0x11c);
+-			uint32_t id1 = rd(0x117), id2 = rd(0x118), trap = rd(0x103), gpr = rd(0x105), m0 = rd(0x27c);
+-			uint32_t exLo = rd(0x27e), exHi = rd(0x27f);
+-			uint64_t pc = (uint64_t)(pcHi & 0xFFFF) << 32 | pcLo;
+-			uint32_t vmid = (id2 >> 24) & 0xF;
+-			if (++live > 32)
+-				continue;
+-			LOG("wave %s: inst %u wave %u (hw: se %u sa %u wgp %u simd %u wave %u; me %u pipe %u queue %u vmid %u) "
+-				"STATUS %x [%s%s%s%s%s%s%s%s] PC %llx INST %08x EXEC %08x_%08x",
+-				why, inst, wave, (id1 >> 18) & 3, (id1 >> 16) & 1, (id1 >> 10) & 0xF, (id1 >> 8) & 3, id1 & 0x1F,
+-				(id2 >> 8) & 3, (id2 >> 4) & 3, id2 & 0xF, vmid, st, st & (1u << 13) ? "HALT " : "",
+-				st & (1u << 14) ? "TRAP " : "", st & (1u << 12) ? "IN_BARRIER " : "", st & (1u << 8) ? "EXPORT_RDY " : "",
+-				st & (1u << 27) ? "MUST_EXPORT " : "", st & (1u << 23) ? "FATAL_HALT " : "", st & (1u << 9) ? "EXECZ " : "",
+-				st & (1u << 18) ? "SKIP_EXPORT" : "", pc, inst0, exHi, exLo);
+-			LOG("wave %s: inst %u wave %u IB_STS %x (vm_cnt %u exp_cnt %u lgkm_cnt %u valu_cnt %u vs_cnt %u) IB_STS2 %x "
+-				"TRAPSTS %x GPR_ALLOC %x M0 %x",
+-				why, inst, wave, ib, (ib & 0xF) | ((ib >> 22) & 3) << 4, (ib >> 4) & 7,
+-				((ib >> 8) & 0xF) | ((ib >> 7) & 1) << 4 | ((ib >> 24) & 1) << 5, (ib >> 12) & 7, (ib >> 26) & 0x3F, ib2, trap, gpr,
+-				m0);
+-			uint64_t at = pc >= 0x10 ? pc - 0x10 : pc;
+-			uint32_t code[8];
+-			if (vmid && readGpuVa(vmid, at & ~3ULL, code, 8))
+-				LOG("wave %s: inst %u wave %u code at %llx: %08x %08x %08x %08x [%08x] %08x %08x %08x", why, inst, wave, at & ~3ULL,
+-					code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+-			else
+-				LOG("wave %s: inst %u wave %u code at %llx: not readable (vmid %u)", why, inst, wave, at & ~3ULL, vmid);
+-		}
+-	}
+-	mmioWrite(GfxIndex, 0xE0000000);
+-	LOG("wave %s: %u live waves (GRBM_GFX_INDEX was %x, back to broadcast)", why, live, before);
+-}
+diff --git a/src/RembrandtGfx/vramcrc.cpp b/src/RembrandtGfx/vramcrc.cpp
+deleted file mode 100644
+index 7df90b6..0000000
+--- a/src/RembrandtGfx/vramcrc.cpp
++++ /dev/null
+@@ -1,256 +0,0 @@
+-//
+-//  vramcrc.cpp: does the carve-out ("VRAM") survive bare-metal S3?
+-//
+-//  BM 10-27 15:10: after a long S3 the hardware cursor showed random coloured lines and the
+-//  desktop came back grey. AmdCursor::updateCursorImage copies the cursor into its VRAM buffer
+-//  only when WindowServer sends a new shape, so a garbage cursor means its VRAM buffer changed
+-//  behind the driver's back. Read-only: hash the first 4 KB of every 1 MB of the carve-out, the
+-//  cursor buffer and the start of the scanout surface at sleep, and compare at each wake step to
+-//  see who changes them (firmware S3 resume, our wake POST, Apple's wake path, later).
+-//  BM 10-27 15:40: the cursor address was never inside the carve-out (logged "@0" = untracked), so
+-//  when it lies in the GART aperture hash its pages through the PTEs saved at sleep, plus the PTEs.
+-//  -rmbnovramcrc: off.
+-//
+-
+-#include "rmb.hpp"
+-#include <IOKit/IOLib.h>
+-#include <IOKit/IOMemoryDescriptor.h>
+-#include <kern/thread.h>
+-
+-namespace {
+-
+-constexpr uint32_t GC0 = 0x1260;
+-constexpr uint32_t FbBase = 0x16fc, FbTop = 0x16fd, FbOffset = 0x16e7;
+-// DCN 3.1.2 HUBP0 (seg2 0x34C0): HUBPREQ0 primary surface, CURSOR0_0 control/address/size.
+-constexpr uint32_t PrimLo = 0x3aca, PrimHi = 0x3acb, CurCtl = 0x3b38, CurLo = 0x3b39, CurHi = 0x3b3a, CurSize = 0x3b3b;
+-constexpr uint64_t Chunk = 1ULL << 20, Sample = 0x1000, Window = 64ULL << 20;
+-constexpr unsigned MaxChunks = 4096;
+-
+-struct Snap {
+-	bool ok;
+-	uint64_t chunk[MaxChunks];
+-	uint64_t cur, prim, curPte;
+-};
+-
+-// Geometry, taken while the GC registers are alive (MODE2 at sleep resets them).
+-uint64_t gFbMc, gFbPhys, gFbSize;
+-uint32_t gCurCtl, gCurSize;
+-uint64_t gCurOff = ~0ULL, gPrimOff = ~0ULL;
+-uint64_t gCurLen;
+-uint64_t gCurAddr;               // raw CURSOR_SURFACE_ADDRESS (MC)
+-constexpr unsigned CurPages = 0x40000 / 0x1000;
+-uint64_t gCurIdx = ~0ULL, gCurPt; // GART: PTE index of the cursor's first page, table offset in carve-out
+-uint64_t gCurPhys[CurPages];      // sleep-time physical pages of the cursor
+-Snap gSleep, gLate;
+-
+-uint64_t fnv(const volatile uint64_t *p, size_t n, uint64_t h = 0xcbf29ce484222325ULL) {
+-	for (size_t i = 0; i < n; i++)
+-		h = (h ^ p[i]) * 0x100000001b3ULL;
+-	return h;
+-}
+-
+-bool geometry() {
+-	uint32_t base = mmioRead(GC0 + FbBase), top = mmioRead(GC0 + FbTop), off = mmioRead(GC0 + FbOffset);
+-	if (base == 0xFFFFFFFF || !off || top < base)
+-		return gFbSize != 0;
+-	gFbMc = (uint64_t)(base & 0xFFFFFF) << 24;
+-	gFbPhys = (uint64_t)(off & 0xFFFFFF) << 24;
+-	gFbSize = ((uint64_t)((top & 0xFFFFFF) - (base & 0xFFFFFF)) + 1) << 24;
+-	if (gFbSize > MaxChunks * Chunk)
+-		gFbSize = MaxChunks * Chunk;
+-	return true;
+-}
+-
+-// Cursor and scanout buffer of pipe 0 as VRAM offsets; kept from the last time they were set.
+-void dcnBuffers() {
+-	uint64_t cur = (uint64_t)(mmioRead(CurHi) & 0xFFFF) << 32 | mmioRead(CurLo);
+-	uint64_t prim = (uint64_t)(mmioRead(PrimHi) & 0xFFFF) << 32 | mmioRead(PrimLo);
+-	uint32_t ctl = mmioRead(CurCtl), size = mmioRead(CurSize);
+-	if ((ctl & 1) && cur && size && size != 0xFFFFFFFF) {
+-		uint32_t w = (size >> 16) & 0x1FF, h = size & 0x1FF, pitch = 64u << ((ctl >> 16) & 3);
+-		gCurAddr = cur, gCurCtl = ctl, gCurSize = size;
+-		gCurLen = (uint64_t)(pitch > w ? pitch : w) * (h ? h : 1) * 4;
+-		if (gCurLen > 0x40000)
+-			gCurLen = 0x40000;
+-		gCurOff = cur >= gFbMc && cur < gFbMc + gFbSize ? cur - gFbMc : ~0ULL;
+-	}
+-	if (prim >= gFbMc && prim < gFbMc + gFbSize)
+-		gPrimOff = prim - gFbMc;
+-}
+-
+-// Uncached read of [off, off + len) of the carve-out by physical address.
+-uint64_t hashRange(uint64_t off, uint64_t len) {
+-	auto md = IOMemoryDescriptor::withPhysicalAddress(gFbPhys + off, len, kIODirectionIn);
+-	if (!md)
+-		return 0;
+-	auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+-	md->release();
+-	if (!map)
+-		return 0;
+-	uint64_t h = fnv(reinterpret_cast<const volatile uint64_t *>(map->getVirtualAddress()), len / 8);
+-	map->release();
+-	return h;
+-}
+-
+-// Cursor outside the carve-out: GART (VMID 0) page index and table offset, valid while GC is up.
+-void cursorGart() {
+-	gCurIdx = ~0ULL;
+-	if (!gCurAddr || gCurOff != ~0ULL)
+-		return;
+-	uint32_t ptLo = mmioRead(GC0 + 0x1667), ptHi = mmioRead(GC0 + 0x1668);
+-	uint64_t start = (uint64_t)mmioRead(GC0 + 0x1688) << 32 | mmioRead(GC0 + 0x1687);
+-	uint64_t end = (uint64_t)mmioRead(GC0 + 0x16a8) << 32 | mmioRead(GC0 + 0x16a7);
+-	uint64_t base = ((uint64_t)ptHi << 32 | ptLo) & 0x0000FFFFFFFFF000ULL, page = gCurAddr >> 12;
+-	if (ptLo == 0xFFFFFFFF || page < start || page + CurPages - 1 > end)
+-		return;
+-	gCurPt = base >= gFbMc && base < gFbMc + gFbSize ? base - gFbMc : base - gFbPhys;
+-	gCurIdx = page - start;
+-}
+-
+-// PTE hash of the cursor pages now; with save, also keep their physical pages.
+-uint64_t cursorPtes(bool save) {
+-	if (gCurIdx == ~0ULL)
+-		return 0;
+-	uint64_t h = 0xcbf29ce484222325ULL;
+-	for (unsigned i = 0; i < CurPages; i++) {
+-		uint64_t e = vramRead64(gCurPt + (gCurIdx + i) * 8);
+-		if (save)
+-			gCurPhys[i] = !(e & 1) ? 0 : e & 2 ? e & 0x0000FFFFFFFFF000ULL : gFbPhys + (e & 0x0000FFFFFFFFF000ULL);  // bit 1 = system
+-		h = (h ^ e) * 0x100000001b3ULL;
+-	}
+-	return h;
+-}
+-
+-// Content of the sleep-time cursor pages (system RAM), wherever the GART points now.
+-uint64_t cursorPages() {
+-	uint64_t h = 0xcbf29ce484222325ULL;
+-	for (unsigned i = 0; i < CurPages && i * 0x1000ULL < gCurLen; i++) {
+-		if (!gCurPhys[i])
+-			continue;
+-		auto md = IOMemoryDescriptor::withPhysicalAddress(gCurPhys[i], 0x1000, kIODirectionIn);
+-		if (!md)
+-			continue;
+-		auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+-		md->release();
+-		if (!map)
+-			continue;
+-		h = fnv(reinterpret_cast<const volatile uint64_t *>(map->getVirtualAddress()), 0x1000 / 8, h);
+-		map->release();
+-	}
+-	return h;
+-}
+-
+-bool take(Snap &s) {
+-	s.ok = false;
+-	if (!gFbSize)
+-		return false;
+-	unsigned n = static_cast<unsigned>(gFbSize / Chunk);
+-	for (uint64_t w = 0; w < gFbSize; w += Window) {
+-		uint64_t len = gFbSize - w < Window ? gFbSize - w : Window;
+-		auto md = IOMemoryDescriptor::withPhysicalAddress(gFbPhys + w, len, kIODirectionIn);
+-		if (!md)
+-			return false;
+-		auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+-		md->release();
+-		if (!map)
+-			return false;
+-		auto base = map->getVirtualAddress();
+-		for (uint64_t c = 0; c < len; c += Chunk) {
+-			unsigned i = static_cast<unsigned>((w + c) / Chunk);
+-			if (i < n)
+-				s.chunk[i] = fnv(reinterpret_cast<const volatile uint64_t *>(base + c), Sample / 8);
+-		}
+-		map->release();
+-	}
+-	s.cur = gCurOff != ~0ULL ? hashRange(gCurOff, gCurLen) : gCurIdx != ~0ULL ? cursorPages() : 0;
+-	s.curPte = cursorPtes(false);
+-	s.prim = gPrimOff != ~0ULL ? hashRange(gPrimOff, 0x10000) : 0;
+-	s.ok = true;
+-	return true;
+-}
+-
+-void compare(const char *tag, const Snap &now, const Snap &ref, const char *refName) {
+-	if (!now.ok || !ref.ok) {
+-		LOG("vramcrc: %s vs %s: no snapshot (%u/%u)", tag, refName, now.ok, ref.ok);
+-		return;
+-	}
+-	unsigned n = static_cast<unsigned>(gFbSize / Chunk), changed = 0, shown = 0;
+-	char list[200];
+-	size_t pos = 0;
+-	list[0] = '\0';
+-	for (unsigned i = 0; i < n; i++) {
+-		if (now.chunk[i] == ref.chunk[i])
+-			continue;
+-		if (changed++ < 24 && pos < sizeof(list) - 8)
+-			pos += snprintf(list + pos, sizeof(list) - pos, " %u", i), shown++;
+-	}
+-	LOG("vramcrc: %s vs %s: %u of %u MB changed (MB:%s%s); cursor %llx %s %llu B %s, PTEs %s; scanout @%llx %s", tag,
+-	    refName, changed, n, list, changed > shown ? " ..." : "", gCurAddr,
+-	    gCurOff != ~0ULL ? "vram" : gCurIdx != ~0ULL ? "gart" : "untracked", gCurLen,
+-	    now.cur == ref.cur ? "same" : "CHANGED", gCurIdx == ~0ULL ? "-" : now.curPte == ref.curPte ? "same" : "CHANGED",
+-	    gPrimOff, now.prim == ref.prim ? "same" : "CHANGED");
+-}
+-
+-void report(const char *tag) {
+-	static Snap now;
+-	if (!take(now)) {
+-		LOG("vramcrc: %s: snapshot failed (fb phys %llx size %llx)", tag, gFbPhys, gFbSize);
+-		return;
+-	}
+-	compare(tag, now, gSleep, "sleep");
+-	compare(tag, now, gLate, "psp-sleep");
+-}
+-
+-bool enabled() {
+-	static int on = -1;
+-	if (on < 0)
+-		on = checkKernelArgument("-rmbvramcrc");
+-	return on;
+-}
+-
+-void lateThread(void *, wait_result_t) {
+-	IOSleep(15000);
+-	vramCrcStep("wake+15s");
+-	thread_terminate(current_thread());
+-}
+-
+-}  // namespace
+-
+-void vramCrcTrack() {
+-	if (enabled() && geometry())
+-		dcnBuffers();
+-}
+-
+-// Sleep entry (WillSleep / capability change): geometry + cursor regs + reference snapshot.
+-// psp-sleep (after Apple's power_down_event, GPU idle): second reference. Wake steps compare.
+-void vramCrcStep(const char *tag) {
+-	if (!enabled() || !mmioAvailable())
+-		return;
+-	uint64_t t0 = mach_absolute_time(), ns;
+-	if (!strcmp(tag, "sleep")) {
+-		if (!geometry())
+-			return;
+-		cursorGart();
+-		cursorPtes(true);
+-		take(gSleep);
+-		gLate.ok = false;
+-		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-		LOG("vramcrc: sleep: fb mc %llx phys %llx size %llx, cursor ctl %x size %x addr %llx (vram off %llx, gart idx %llx pt +%llx, page0 phys %llx), scanout @%llx, %u MB hashed in %llu ms",
+-		    gFbMc, gFbPhys, gFbSize, gCurCtl, gCurSize, gCurAddr, gCurOff, gCurIdx, gCurPt, gCurPhys[0], gPrimOff,
+-		    gSleep.ok ? (unsigned)(gFbSize / Chunk) : 0, ns / 1000000);
+-		return;
+-	}
+-	if (!strcmp(tag, "psp-sleep")) {
+-		take(gLate);
+-		compare(tag, gLate, gSleep, "sleep");
+-		return;
+-	}
+-	if (!gSleep.ok)
+-		return;
+-	report(tag);
+-	if (!strcmp(tag, "full wake")) {
+-		thread_t t;
+-		if (kernel_thread_start(lateThread, nullptr, &t) == KERN_SUCCESS)
+-			thread_deallocate(t);
+-	}
+-}
+-- 
+2.50.1 (Apple Git-155)
+
