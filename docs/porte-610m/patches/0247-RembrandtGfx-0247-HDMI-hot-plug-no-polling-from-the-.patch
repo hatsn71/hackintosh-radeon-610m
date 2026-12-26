@@ -1,0 +1,108 @@
+From 7fd7923dbf7306a58a40ebd78cad2ff3f50ecb4d Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:45:25 +0700
+Subject: [PATCH] RembrandtGfx: 0247, HDMI hot plug: no polling from the boot
+ on
+
+0246 trusted HPD1's interrupt only after a test that asked for the level
+already there. The interrupt comes with a change of the level only, so
+the test failed at each boot and wake and the polling went on until the
+first plug. The interrupt itself works: with 0246 a plug raised it and
+the unplug was seen by it alone (2026-12-23).
+
+The test is gone. Polling is left for a ring that is off, an enable that
+does not stick, or an interrupt routed to the DMCUB.
+
+Not tested on the hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 43 ++++++++++++++-------------------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 19 insertions(+), 26 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 7f31fd4..64cf33a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -7861,38 +7861,31 @@ void autoStep() {
+ 		LOG("hdmiout: auto: HDMI not up as a display (%s)", gLit ? "extend refused" : "pipe 1 not lit");
+ }
+ // Patch 0246: no more looks at HPD1 every 500 ms while nothing happens: the thread sleeps until HPD1's interrupt, a sleep or the end
+-// of the interrupt ring. It does so only once the interrupt was seen to arrive, since the boot or the last wake: asked for with the
+-// level HPD1 already has, it has to come at once. Until then, or with the ring off, the looks go on, with the interrupt armed.
+-bool gHpdTried, gHpdOk;
++// of the interrupt ring. 0247: from the start: the interrupt comes with a change of the level only (seen 2026-12-23, plug and unplug),
++// so 0246's test, which asked for the level already there, could not pass. The looks go on only while something settles, or when the
++// interrupt cannot come: the ring is off, INT_CONTROL did not take the enable, or it goes to the DMCUB (HPD_INTERRUPT_DEST bit 1).
++int gHpdMode = -1;  // logged: 0 polling, 1 interrupt; -1 again after each sleep
+ bool hpdHigh() { return (r(Hpd1Status) >> 1) & 1; }
+-void hpdProve() {
+-	uint32_t n = gIhDceSrc[IhSrcHpd], ctl = r(Hpd1Status + 1);
+-	hpdIrqArm(hpdHigh());
+-	for (uint32_t i = 0; i < 10 && n == gIhDceSrc[IhSrcHpd]; i++)
+-		IOSleep(10);
+-	gHpdTried = true;
+-	gHpdOk = n != gIhDceSrc[IhSrcHpd];
+-	LOG("hdmiout: HPD1 interrupt %s (INT_STATUS %x, INT_CONTROL %x, was %x, HPD_INTERRUPT_DEST %x)",
+-	    gHpdOk ? "works: no more polling" : "did not come: polling every 500 ms", r(Hpd1Status), r(Hpd1Status + 1), ctl, r(0x3621));
+-	hpdIrqMask();
+-}
+ void hold() {
+ 	bool high = hpdHigh();
+ 	bool settled = gArmed && gAutoMode >= 0 &&
+ 	    (!gAutoMode || (high ? gAutoHi >= 3 && (gAutoTries >= 2 || (gLit && gFb1Online)) : gAutoLo >= 2));
+-	bool irq = settled && irqLive();
+-	if (irq && !gHpdTried)
+-		hpdProve();
+ 	uint32_t n = gIhDceSrc[IhSrcHpd];
+-	if (irq)
+-		hpdIrqArm(!high);
+-	if (!irq || !gHpdOk) {
++	bool irq = false;
++	if (settled) {
++		if (irqLive())
++			hpdIrqArm(!high);
++		uint32_t ctl = r(Hpd1Status + 1), dest = r(0x3621);
++		irq = irqLive() && !(dest & 2) && ((ctl & 0x10000) || n != gIhDceSrc[IhSrcHpd]);
++		if (gHpdMode != irq) {
++			gHpdMode = irq;
++			LOG("hdmiout: HPD1 interrupt %s (INT_STATUS %x, INT_CONTROL %x, HPD_INTERRUPT_DEST %x)",
++			    irq ? "armed: no polling" : "cannot come: polling every 500 ms", r(Hpd1Status), ctl, dest);
++		}
++	}
++	if (!irq) {
+ 		for (uint32_t i = 0; i < 5 && !gSleep; i++)
+ 			IOSleep(100);
+-		if (irq && n != gIhDceSrc[IhSrcHpd]) {
+-			gHpdOk = true;
+-			LOG("hdmiout: HPD1 interrupt came: no more polling");
+-		}
+ 		return;
+ 	}
+ 	assert_wait(hpdEvent(), THREAD_UNINT);
+@@ -7907,7 +7900,7 @@ void sleepHold() {
+ 			if (gLit || gTouched)
+ 				disable();
+ 			gAutoHi = gAutoLo = gAutoTries = 0;
+-			gHpdTried = gHpdOk = false;
++			gHpdMode = -1;
+ 			OSSynchronizeIO();
+ 			gSleepAck = true;
+ 		}
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index d284a74..e5b1e03 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1140,7 +1140,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0246, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0247, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

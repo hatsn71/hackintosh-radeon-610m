@@ -4,10 +4,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kexts `0246` and `0247`: HDMI hot plug from the GPU's interrupt (2026-12-23)
+
+Patches `0246` and `0247` onto `0245`. **Tested** on the V14 G4 AMN: with `0246` a plug and an unplug were seen by the interrupt; with `0247` it is armed after the boot and after an S3 wake. Not tested: plugging in after a wake.
+
+- **`0246`**: HPD1's interrupt wakes the HDMI threads, which slept and looked again and again until then.
+- **`0247`**: no test of the interrupt before it is trusted, so no polling from the boot on. Polling is left for a ring that is off, an enable that does not stick, or an interrupt routed to the DMCUB.
+- `kext-undefined.txt` has `assert_wait`, `thread_block` and `thread_wakeup_prim`, which `0246` uses: `build-mac.sh` stopped on them.
+
 ### MendocinoPowerManagement `0.4.7`: no lock-timeout panic in the first half second after an S3 wake (2026-12-23)
 
 - **Cause**: the firmware hands CPU 0 back from S3 with a TSC just below 2^64 (-0.41 to -0.52 s in 22 of 22 panic reports). XNU compares lock deadlines with the TSC as unsigned numbers, so in the last 0.12 s before the wrap a lock that CPU 0 has to wait for times out at once. 4 panics fit: `RWLock` timeouts 0.35 to 0.37 s after a wake (2026-12-21 16:29 and 22:04, 2026-12-22 00:50) and a ticket spinlock timeout at 0.33 s (2026-12-23 06:22).
-- **Fix**: CPU 0's TSC is set to 0 in `rtc_nanotime_init`, at the wake, before XNU takes it as its time base and before the other CPUs start. `MendocinoTscSyncWake` in ioreg shows the value the firmware left. `-rmbnotscsync` turns it off with the rest of the TSC sync. **Not tested on the hardware yet.**
+- **Fix**: CPU 0's TSC is set to 0 in `rtc_nanotime_init`, at the wake, before XNU takes it as its time base and before the other CPUs start. `MendocinoTscSyncWake` in ioreg shows the value the firmware left. `-rmbnotscsync` turns it off with the rest of the TSC sync. **Tested** on the V14 G4 AMN with two S3 wakes.
 
 ### MendocinoPowerManagement `0.4.6`: CPPC back after an S3 wake; the GPU battery cap at 1000 MHz (2026-12-23)
 
@@ -24,7 +32,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Kext `0245`: a hang after a sleep with dark wakes in it (2026-12-23)
 
-Patch `0245` onto `0244`. **Not tested on the hardware yet.** With `0239` to `0244`, a laptop that woke in the background and slept again could hang at the next full wake: the panel came on, but WindowServer waited in `IOGraphicsAccelerator2::acceleratorWaitEnabled` until the watchdog reported it. Each sleep sends the framebuffers' `WillSleep` again and the accelerator counts them, but the kext answered a repeated one with a single `DidWake`. Now each `WillSleep` gets its `DidWake`, however many dark wakes there were. The recording and replay code passes a simulation with 1, 2, 3 and 9 sleeps in a row; the old code gets stuck in it from 2 on.
+Patch `0245` onto `0244`. **Tested** on the V14 G4 AMN: a dark wake and back to sleep went through three times. With `0239` to `0244`, a laptop that woke in the background and slept again could hang at the next full wake: the panel came on, but WindowServer waited in `IOGraphicsAccelerator2::acceleratorWaitEnabled` until the watchdog reported it. Each sleep sends the framebuffers' `WillSleep` again and the accelerator counts them, but the kext answered a repeated one with a single `DidWake`. Now each `WillSleep` gets its `DidWake`, however many dark wakes there were. The recording and replay code passes a simulation with 1, 2, 3 and 9 sleeps in a row; the old code gets stuck in it from 2 on.
 
 ### Kext `0244`: sleep with an HDMI monitor connected (2026-12-22)
 

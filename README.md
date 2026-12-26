@@ -138,7 +138,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** There are **207 patch files** (`0001`–`0202` without `0052`, `0206`, `0227`, `0242`–`0245`; `0203`–`0205` are part of `0243`, `0207`–`0226` are part of `0206` and `0228`–`0241` of `0227`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number, except `0206` (logs `0226`) and `0227` (logs `0241`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
+> **Patch numbering note:** There are **209 patch files** (`0001`–`0202` without `0052`, `0206`, `0227`, `0242`–`0247`; `0203`–`0205` are part of `0243`, `0207`–`0226` are part of `0206` and `0228`–`0241` of `0227`). The kext log label (`kext patch 00NN`) matches the patch filenames up to `0028`, diverges from `0028b` onward, and matches again from `0060` (`0057`–`0059` still log `0056`). A kext built from the sources of `0094`–`0181` logs `0093`; from `0182` on each logs its own number, except `0206` (logs `0226`) and `0227` (logs `0241`). See [`CHANGELOG.md`](CHANGELOG.md) for the complete mapping.
 
 | Capability | Status | Kext Label |
 |---|---|---|

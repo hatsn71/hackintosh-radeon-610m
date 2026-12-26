@@ -1,0 +1,249 @@
+From da34ed9d875598325f093cf767daaaef39eb44fa Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:11:22 +0700
+Subject: [PATCH] RembrandtGfx: 0246, HDMI hot plug from HPD1's interrupt, no
+ more polling
+
+The HDMI thread read HPD1 every 500 ms (awake ten times a second since
+0244), and the thread for Apple's HDMI flips looked every 100 ms, with
+no monitor too. Now the first sleeps until HPD1's interrupt (IH client 4,
+source 9; ACK, POLARITY and EN as in Linux's irq_service_dcn31.c) and the
+second until the HDMI display is up.
+
+The interrupt is one shot: the reader of the interrupt ring masks it. It
+is trusted only once it was seen to arrive, after the boot and after each
+wake; until then, or with the ring stopped, the polling goes on.
+
+Not tested on the hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 63 ++++++++++++++++++++++++++++++---
+ src/RembrandtGfx/kern_start.cpp | 11 ++++--
+ src/RembrandtGfx/mmio.cpp       | 20 +++++++++++
+ src/RembrandtGfx/rmb.hpp        |  6 ++++
+ 4 files changed, 93 insertions(+), 7 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 78c6f69..7f31fd4 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -7745,6 +7745,7 @@ void extend() {
+ 	}
+ 	gHdmiMirror = false;
+ 	gFb1Online = true;
++	thread_wakeup(const_cast<bool *>(&gFb1Online));  // 0246: hd1Boot's thread
+ 	cur1Program(false);  // 0126: fb1's last cursor image, shown at its next setCursorState
+ 	LOG("hdmiout: X: fb1 = HDMI %ux%u %u.%03u Hz, EDID %u bytes", gFb1W, gFb1H, gFb1MilliHz / 1000, gFb1MilliHz % 1000, len);
+ 	gopfb::fb1Connect();
+@@ -7813,7 +7814,8 @@ bool gOn;
+ bool gArmed;
+ // Patch 0125: HDMI hotplug (rmb-hdmi-auto=0 turns it off). HPD1 high for 1.5 s once the
+ // desktop runs (100 accelerator transactions on fb0) -> L (first plug only), h, X; HPD1 low for 1 s -> 0 (fb1 goes
+-// offline, pipe 1 and PHY B off). At most 2 tries per plug. Called every 500 ms from hdmiDiag's loop.
++// offline, pipe 1 and PHY B off). At most 2 tries per plug. Called every 500 ms from hdmiDiag's loop
++// while something is going on; 0246: else the loop waits for HPD1's interrupt.
+ int gAutoMode = -1;
+ uint32_t gAutoHi, gAutoLo, gAutoTries;
+ void autoStep() {
+@@ -7858,12 +7860,54 @@ void autoStep() {
+ 	if (!gFb1Online)
+ 		LOG("hdmiout: auto: HDMI not up as a display (%s)", gLit ? "extend refused" : "pipe 1 not lit");
+ }
++// Patch 0246: no more looks at HPD1 every 500 ms while nothing happens: the thread sleeps until HPD1's interrupt, a sleep or the end
++// of the interrupt ring. It does so only once the interrupt was seen to arrive, since the boot or the last wake: asked for with the
++// level HPD1 already has, it has to come at once. Until then, or with the ring off, the looks go on, with the interrupt armed.
++bool gHpdTried, gHpdOk;
++bool hpdHigh() { return (r(Hpd1Status) >> 1) & 1; }
++void hpdProve() {
++	uint32_t n = gIhDceSrc[IhSrcHpd], ctl = r(Hpd1Status + 1);
++	hpdIrqArm(hpdHigh());
++	for (uint32_t i = 0; i < 10 && n == gIhDceSrc[IhSrcHpd]; i++)
++		IOSleep(10);
++	gHpdTried = true;
++	gHpdOk = n != gIhDceSrc[IhSrcHpd];
++	LOG("hdmiout: HPD1 interrupt %s (INT_STATUS %x, INT_CONTROL %x, was %x, HPD_INTERRUPT_DEST %x)",
++	    gHpdOk ? "works: no more polling" : "did not come: polling every 500 ms", r(Hpd1Status), r(Hpd1Status + 1), ctl, r(0x3621));
++	hpdIrqMask();
++}
++void hold() {
++	bool high = hpdHigh();
++	bool settled = gArmed && gAutoMode >= 0 &&
++	    (!gAutoMode || (high ? gAutoHi >= 3 && (gAutoTries >= 2 || (gLit && gFb1Online)) : gAutoLo >= 2));
++	bool irq = settled && irqLive();
++	if (irq && !gHpdTried)
++		hpdProve();
++	uint32_t n = gIhDceSrc[IhSrcHpd];
++	if (irq)
++		hpdIrqArm(!high);
++	if (!irq || !gHpdOk) {
++		for (uint32_t i = 0; i < 5 && !gSleep; i++)
++			IOSleep(100);
++		if (irq && n != gIhDceSrc[IhSrcHpd]) {
++			gHpdOk = true;
++			LOG("hdmiout: HPD1 interrupt came: no more polling");
++		}
++		return;
++	}
++	assert_wait(hpdEvent(), THREAD_UNINT);
++	if (n != gIhDceSrc[IhSrcHpd] || high != hpdHigh() || gSleep || !irqLive())  // happened meanwhile: do not wait
++		thread_wakeup(hpdEvent());
++	thread_block(THREAD_CONTINUE_NULL);
++}
+ void sleepHold() {
+ 	while (gSleep) {
+ 		if (!gSleepAck) {
++			fwWatch();  // 0246: may be long ago
+ 			if (gLit || gTouched)
+ 				disable();
+ 			gAutoHi = gAutoLo = gAutoTries = 0;
++			gHpdTried = gHpdOk = false;
+ 			OSSynchronizeIO();
+ 			gSleepAck = true;
+ 		}
+@@ -7893,14 +7937,14 @@ void hdmiDiag(void *, wait_result_t) {
+ 	IOSleep(20000);  // after the desktop came up
+ 	auto r = [](uint32_t a) { return mmioRead(a); };
+ 	uint32_t last = ~0u, lastY = ~0u, logged = 0;
+-	for (uint32_t t = 0;; t++) {
++	for (;;) {
+ 		hdmiout::sleepHold();  // 0244
+ 		uint32_t sense = 0;
+ 		for (uint32_t i = 0; i < 5; i++)
+ 			sense |= ((r(0x53d4 + 8 * i) >> 1) & 1) << i;  // DC_HPD_SENSE of HPD0..4
+ 		uint32_t y = r(0x5db7);
+ 		if ((sense != last || y != lastY) && logged++ < 200)
+-			LOG("hdmidiag: +%u.%u s HPD sense HPD0-4 = %u%u%u%u%u, GPIO_HPD_Y %x", t / 2, (t & 1) * 5, sense & 1, (sense >> 1) & 1,
++			LOG("hdmidiag: HPD sense HPD0-4 = %u%u%u%u%u, GPIO_HPD_Y %x", sense & 1, (sense >> 1) & 1,
+ 			    (sense >> 2) & 1, (sense >> 3) & 1, (sense >> 4) & 1, y);
+ 		// Patch 0074: the HDMI port's HPD (HPD1) came up, or was up at start: read the monitor's EDID once
+ 		// a second later (the sink may answer DDC only after HPD settles).
+@@ -7910,8 +7954,7 @@ void hdmiDiag(void *, wait_result_t) {
+ 		}
+ 		last = sense, lastY = y;
+ 		hdmiout::poll();  // patch 0075
+-		for (uint32_t i = 0; i < 5 && !hdmiout::gSleep; i++)
+-			IOSleep(100);
++		hdmiout::hold();  // 0246
+ 	}
+ }
+ 
+@@ -10973,6 +11016,14 @@ void hd1Boot() {
+ 			do {
+ 				IOSleep(100);
+ 				gC1W.step();  // 0177
++				if (!gFb1Online && !gH1.set && !gH1Fail && !gCur1Apple) {  // 0246: nothing to do until extend()
++					gH1W.wait = 0;
++					auto ev = const_cast<bool *>(&gFb1Online);
++					assert_wait(ev, THREAD_UNINT);
++					if (gFb1Online)
++						thread_wakeup(ev);
++					thread_block(THREAD_CONTINUE_NULL);
++				}
+ 			} while (hdmiout::gSleep || gH1W.step());  // 0244
+ 			cur1Off("gopfb has the flips");
+ 		}, nullptr, &t) == KERN_SUCCESS)
+@@ -11753,6 +11804,8 @@ void displayS3Hdmi(bool sleeping) {
+ 	hdmiout::gSleepAck = false;
+ 	OSSynchronizeIO();
+ 	hdmiout::gSleep = true;
++	OSSynchronizeIO();
++	thread_wakeup(hpdEvent());  // 0246
+ 	for (uint32_t ms = 0; hdmiout::gArmed && !hdmiout::gSleepAck && ms < 5000; ms += 10)
+ 		IOSleep(10);
+ 	if (hdmiout::gArmed && !hdmiout::gSleepAck)
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 465c942..d284a74 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -194,6 +194,7 @@ static void agdcCreate(uint64_t ctrl) {
+ // triggers stay. Shared with the trigger thread, which keeps the watchdog running.
+ static volatile bool gIrqDone, gIrqLive, gIrqOk, gMsg1bDone;
+ static uint64_t gIrqMgr;  // AmdInterruptManager, set once irqStart reaches Apple's call
++bool irqLive() { return gIrqLive && gIrqOk; }  // 0246
+ static bool irqStart(uint64_t ctrl, bool dry);
+ static void sendMsg1b(uint64_t ctrl, const char *how);
+ static uint64_t wrapFbEnableControllerRefused(uint64_t fb, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+@@ -425,8 +426,10 @@ static void irqWatchThread(void *, wait_result_t) {  // the interrupt ring's wat
+ 		IOSleep(100);
+ 	while (gIrqLive) {
+ 		IOSleep(100);
+-		if (irqWatch())
++		if (irqWatch()) {
+ 			gIrqLive = false;
++			thread_wakeup(hpdEvent());  // 0246: the HDMI thread goes back to looking
++		}
+ 	}
+ 	LOG("irq: watchdog done");
+ }
+@@ -581,6 +584,10 @@ void ihFlush(uint8_t *ring, uint32_t from, uint32_t to) {
+ 		gIhClient[dw0 & 0x1f]++;
+ 		if ((dw0 & 0xff) == 4)
+ 			gIhDceSrc[(dw0 >> 8) & 0xff]++;
++		if ((dw0 & 0xffff) == (IhSrcHpd << 8 | 4)) {  // 0246
++			hpdIrqMask();
++			thread_wakeup(hpdEvent());
++		}
+ 	}
+ 	gIhFlushEntries += n;
+ 	gIhFlushStale += stale;
+@@ -1133,7 +1140,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0245, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0246, built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index b75e583..ae08508 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -339,6 +339,26 @@ void ihStopNow(const char *why) {
+ 	}
+ }
+ 
++// Patch 0246: HPD1_DC_HPD_INT_CONTROL (0x34C0 + 0x1f1d): ACK bit 0, POLARITY bit 8 (1 = on connect), EN bit 16, as Linux's hpd_ack
++// (irq_service_dcn31.c). The only register written here. One shot: the interrupt itself masks it (hpdIrqMask, called from the
++// interrupt ring's reader, so nothing but the write), the HDMI thread arms it again.
++static constexpr uint32_t Hpd1IntCtl = 0x53dd;
++static volatile bool gHpdArmed;
++void hpdIrqArm(bool high) {
++	if (rmbStage() != 3 || !rmbStage3Armed() || !mapMmio())
++		return;
++	uint32_t v = (gMmio[Hpd1IntCtl] & ~0x10101u) | (high ? 0x100 : 0);
++	gMmio[Hpd1IntCtl] = v;
++	gMmio[Hpd1IntCtl] = v | 1;
++	gHpdArmed = true;
++	OSSynchronizeIO();
++	gMmio[Hpd1IntCtl] = v | 0x10000;
++}
++void hpdIrqMask() {
++	if (gHpdArmed)
++		gMmio[Hpd1IntCtl] = gMmio[Hpd1IntCtl] & ~0x10001u;
++}
++
+ static IONotifier *gPciNotifier;
+ static IOPCIDevice *gGpuPci;
+ static IOPCIAddressSpace gGpuSpace;
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index cfe1c78..8163b15 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -200,6 +200,12 @@ int gpuIrqState(char *buf, int n);
+ void ihFlushStats(uint32_t &calls, uint32_t &entries, uint32_t &stale);
+ // IH entries seen by the ihflush wrapper: per client id (low 5 bits) and DCE (client 4) per src id.
+ extern volatile uint32_t gIhClient[32], gIhDceSrc[256];
++// Patch 0246: the HDMI port's hot plug interrupt. An entry of source 9 masks it and wakes who waits on hpdEvent().
++constexpr uint32_t IhSrcHpd = 9;  // DCN_1_0__SRCID__DC_HPD1_INT (Linux irqsrcs_dcn_1_0.h): the HPDs share it
++inline event_t hpdEvent() { return const_cast<uint32_t *>(&gIhDceSrc[IhSrcHpd]); }
++bool irqLive();              // kern_start.cpp: the interrupt ring runs
++void hpdIrqArm(bool high);   // mmio.cpp: one interrupt once HPD1 is high (or low)
++void hpdIrqMask();
+ // Line logged AND kept for the disk-stall panic text, which prints the kept lines first.
+ void panicKeep(const char *fmt, ...) __printflike(1, 2);
+ // Panic at once with the kept lines first ("disk log write stuck 0 s" header).
+-- 
+2.50.1 (Apple Git-155)
+
