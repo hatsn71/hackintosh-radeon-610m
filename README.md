@@ -44,6 +44,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0182`:
 | HDMI as a second display, plug in and unplug at any time | ✅ `hdmiout`; `1920×1080 @ 60 Hz` tested |
 | CPU idle C2 and CPPC/EPP | ✅ [`power-mendocino.sh`](installer/power-mendocino.sh) |
 | Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | ✅ kext `0244`: wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the same wake code before the clean-up (`0238`). Sleep and wake also work with an HDMI monitor connected: it comes back by itself as an extended display, about 5 s after the wake. One plugged in after a wake works too |
+| Built-in speakers, jack and microphone (ALC257, SimpleHDA) | ⚠️ sound drops out, noisy microphone; [`audio-alc257.sh`](installer/audio-alc257.sh) is the fix, only partly tested, see [AUDIO.md](docs/porte-610m/AUDIO.md) |
 
 ### Measured Highlights
 
@@ -132,7 +133,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **Video Memory** | `2048 MB` UMA reserved from system RAM |
 | **CPU Power** | MendocinoPowerManagement, idle C2 (`-rmbpmidle-c2`); CPPC autonomous + EPP per power source (AC 224, battery 232, `power-mendocino.sh cppc-on --ac 224 --batt 232`) |
 | **Storage & Network** | Micron `MTFDKCD512QGN` 512 GB NVMe; MediaTek MT7921 (`14c3:7961`) Wi-Fi / Bluetooth; Realtek RTL8111 Ethernet |
-| **Other Kexts** | Lilu, VirtualSMC, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox, AirportMtkWlan / AirportMtkBt `2.4.7` |
+| **Other Kexts** | Lilu, VirtualSMC, VoodooPS2, VoodooI2C, NVMeFix, AMFIPass, RestrictEvents, USBToolBox, SimpleHDA `1.0.3`, AirportMtkWlan / AirportMtkBt `2.4.7` |
 
 ---
 

@@ -92,6 +92,15 @@ One patch for the 21 steps `0206` to `0226`; the source tree is the one of `0226
 - **At the wake** it calls Apple's `powerUpHW`, keeps the GART table across Apple's clean, and restores IH, MM hub and interrupts.
 - **For the next port**: the kext's own stage 3 write filters dropped writes without a word, which looked like dead hardware (`0213` to `0220`).
 
+### Built-in audio: `installer/audio-alc257.sh` (2026-12-22)
+
+Installed on the V14 G4 AMN on 2026-12-22: it boots and the "Headphones" entry is gone. **Not confirmed yet**: the speaker dropout and the microphone noise. Details in `docs/porte-610m/AUDIO.md`.
+
+- **Speakers go silent while macOS keeps playing**: AppleHDA puts the codec in D3 under a running stream, 30 s after another engine (the microphone, the old Headphones output) stopped, seen after a wake. The script sets `AFGLowPowerState` to 1 (D1), installed on 2026-12-23; **not yet tested after a wake**. The value 0 used on 2026-12-22 lost the internal microphone and could leave the speaker pin off. It also turns the ALC257's automatic EAPD off, which turned out not to be the cause.
+- **"Headphones" listed with nothing plugged in**: layout 100 gives the jack its own output. Layout 11 lists it only while something is plugged in.
+- **Noisy internal microphone**: layout 100 sets the maximum boost (+30 dB), layout 11 none.
+- `audio-alc257.sh codec` reads the codec's state, `undo` goes back.
+
 ### Kext `0202`: probes and traces taken out, a short log (2026-12-20)
 
 Kext tree `0202` (local commit `4d6a484`, patch `0202`), about 2000 lines less. Installed on the V14 G4 AMN (Tahoe 26.7.3).
