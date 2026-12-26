@@ -1,0 +1,2574 @@
+From 3fb77058ba7d8eaf0b1b0f5cf0bbe1e293081c81 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:48:44 +0700
+Subject: [PATCH 66/71] 610m: HDMI display with hot plug
+
+The HDMI port as a second display (extended or mirrored) on pipe 1 and PHY B: EDID over DDC, Linux's DMCUB
+firmware for the transmitter, a framebuffer (fb 1) and a cursor of its own, and the monitor's own DLG
+timing. Plug and unplug come from HPD1's interrupt, nothing is polled. No audio; modes up to 1920x1080@60
+were tested.
+
+Old patches 0073 to 0093, 0102 to 0126, 0171, 0246, 0247.
+
+The patches from 0061 on are one feature each. They are cut from one tested tree, so only the whole series builds.
+Numbers above 0060 in code comments ("patch 0151") are those of the old one-step-per-patch series, tag series-0248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 1952 +++++++++++++++++++++++++++++--
+ src/RembrandtGfx/dmub.cpp       |   22 +-
+ src/RembrandtGfx/firmware.cpp   |   44 +
+ src/RembrandtGfx/kern_start.cpp |   46 +-
+ src/RembrandtGfx/mmio.cpp       |  133 ++-
+ src/RembrandtGfx/rmb.hpp        |   39 +-
+ 6 files changed, 2072 insertions(+), 164 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 3b143ea..d1b333a 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -12,6 +12,7 @@
+ #include "rmb.hpp"
+ #include "dcnremap.hpp"
+ #include "phyvalid.hpp"
++#include "fw.hpp"  // patch 0079: the embedded Linux DMCUB (fw_apu_dmcub), read only
+ #include <string.h>
+ #include <stdarg.h>
+ #include <IOKit/IOLib.h>
+@@ -19,6 +20,7 @@
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+ #include <IOKit/IODeviceMemory.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/graphics/IOGraphicsTypes.h>
+ 
+ namespace {
+@@ -3158,6 +3160,14 @@ bool displayRouteStage2(KernelPatcher &patcher, size_t index, mach_vm_address_t
+ // setAttribute('amtr', pipe+0x410) (be4a5ed) and polls getAttribute('amtr') for completion
+ // (be4a867): 'amtr' is accepted, logged and retired at the next timer tick; no HUBP write (0029).
+ // Every routed virtual logs its first call per framebuffer. No register is written anywhere here.
++// Patch 0119: fb1 = the HDMI port as a display of its own. Set by hdmiout, read by gopfb.
++volatile bool gFb1Online;
++uint32_t gFb1W, gFb1H, gFb1MilliHz;
++uint8_t gFb1Edid[256];
++uint32_t gFb1EdidLen;
++// Patch 0124: fb1's timing as an IODetailedTimingInformationV2 (gopfb::buildV2's layout), for AGDC 0x921.
++uint8_t gFb1V2[0xa0];
++volatile bool gFb1V2Ok;
+ namespace gopfb {
+ 
+ struct Mode {
+@@ -3190,15 +3200,9 @@ int fbIndex(void *fb) {
+ 	return i;
+ }
+ 
+-// First call of each routed virtual, per framebuffer 0..3: the boot log shows the real order.
+-void first(int what, const char *name, void *fb, uint64_t a = 0, uint64_t b = 0) {
+-	static volatile uint32_t seen[40];
+-	int i = fbIndex(fb);
+-	uint32_t bit = 1u << (i < 0 || i > 3 ? 4 : i);
+-	if (what < 0 || what >= 40 || (seen[what] & bit))
+-		return;
+-	seen[what] |= bit;
+-	LOG("gopfb: first %s on fb%d (%llx, %llx)", name, i, a, b);
++// 0119: fb1 while it is the HDMI display.
++bool fb1(void *fb) { return gFb1Online && fbIndex(fb) == 1; }
++
+ // Patch 0058: refresh rate in mHz from OTG0's scan position. The old count (frames in IOSleep(500),
+ // times 2) could only give even numbers and read 62 Hz when the sleep ran long: boot of 2026-12-15
+ // on the 82X5 measured 60 then 62 Hz on the same panel, and macOS ran at 61.9 Hz (CVDisplayLink)
+@@ -3357,6 +3361,10 @@ void flipTiling() {
+ 		    pkrs, sw, addrCfg, mmioRead(D + 0x5e6), tiling, cur);
+ 	mmioWrite(D + 0x5e6, addrCfg);
+ 	mmioWrite(D + 0x5e7, tiling);
++	if (gHdmiMirror) {  // 0117
++		mmioWrite(D + 0x5e6 + 0xdc, addrCfg);
++		mmioWrite(D + 0x5e7 + 0xdc, tiling);
++	}
+ 	gAddrCfgLast = addrCfg, gTilingLast = tiling;
+ }
+ 
+@@ -3370,42 +3378,37 @@ void gopFlipProgram(uint64_t a) {
+ 		flipTiling();
+ 		mmioWrite(0x3acb, static_cast<uint32_t>(mc >> 32) & 0xffff);
+ 		mmioWrite(0x3aca, static_cast<uint32_t>(mc));
++		if (gHdmiMirror) {  // 0117: HDMI mirrors the eDP: pipe 1 follows each flip
++			mmioWrite(0x3ba7, static_cast<uint32_t>(mc >> 32) & 0xffff);
++			mmioWrite(0x3ba6, static_cast<uint32_t>(mc));
++		}
+ 		gFlipLastMc = mc;
+ 		OSIncrementAtomic(&gFlipOk);
+ 	} else
+ 		OSIncrementAtomic(&gFlipBad);
+ }
+ 
+-// Patch 0054 (-rmbvblsync): the tick slept IOSleep(1000 / hz) = 16 ms plus its own work, so 'vbl ' and
+-// the flip polling ran at 61.75 Hz (36000 ticks in 583.0 s on the boots of 23/12 16:44 and 23:14)
+-// while OTG0 scans at 60.00 Hz (76224960 Hz / (1592 x 798)): two clocks, 1.75 beats per second.
+-// With the argument the tick sleeps until OTG0 reaches OTG_V_BLANK_START, read from
+-// OTG_STATUS_POSITION.OTG_VERT_COUNT (0x1b4a, dcn_3_1_6_offset.h) on every turn, so the phase is
+-// taken again on each frame and the line time only has to be close (1 / (hz * vtotal)). No register
+-// is written. If OTG0 is off or the counter is out of range, the turn falls back to one frame after
+-// the previous tick. Without the argument the tick is the one of patch 0028.
+-bool gVblSync;
+-volatile uint32_t gVblSynced, gVblFree;
+-uint64_t gVblLastNs;
+-uint64_t vblNowNs() {
+-	uint64_t ns;
+-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-	return ns;
+-}
+-void vblWait() {
++// Patch 0119: fb1's flips (HDMI as a display of its own) go to HUBP1, tiling from fb1's own _AMD_PIPE_FLIP.
++volatile uint64_t gFlipPtr1, gFlipLast1;
++volatile SInt32 gFlip1Ok, gFlip1Bad;
++// 0121: 'amtr' transactions per framebuffer
++volatile SInt32 gAmtrFb[4];
++volatile uint32_t gTiling1Last = 0xffffffff, gAddrCfg1Last = 0xffffffff;
++void fb1Tiling() {  // 0176: apart, Apple's flips need it too
+ 	constexpr uint32_t D = 0x34C0;
+-	const uint32_t hz = gMode.hz, vtot = gMode.vtot, vbs = gMode.vBlank & 0x7fff;
+-	if (!gVblSync || !gMode.ok || !hz || vtot < 2 || vbs >= vtot) {
+-		IOSleep(hz ? 1000 / hz : 16);
+-		return;
+-	}
+-	const uint64_t frameNs = 1000000000ULL / hz;
+-	uint64_t now = vblNowNs(), waitNs = 0;
+-	if (mmioRead(D + 0x1b41) & 1) {
+-		uint32_t v = mmioRead(D + 0x1b4a) & 0x7fff;
+-		if (v < vtot) {
+-			uint32_t lines = (vbs + vtot - v) % vtot;
+-			waitNs = static_cast<uint64_t>(lines ? lines : vtot) * frameNs / vtot;
++	if (gFlipPtr1) {
++		auto f = reinterpret_cast<const volatile uint32_t *>(gFlipPtr1 - 8);
++		uint32_t pipes = f[0x30 / 4], ilv = f[0x34 / 4], frags = f[0x38 / 4], pkrs = f[0x3c / 4], sw = f[0x40 / 4];
++		auto lg = [](uint32_t v) { int n = -1; for (int i = 0; i < 7; i++) if (v == (1u << i)) n = i; return n; };
++		int lp = lg(pipes), lf = lg(frags), lk = lg(pkrs);
++		if (lp >= 0 && lf >= 0 && lk >= 0 && ilv <= 3 && sw <= 31) {
++			uint32_t addrCfg = static_cast<uint32_t>(lp) | (ilv << 6) | (static_cast<uint32_t>(lf) << 12) | (static_cast<uint32_t>(lk) << 16);
++			uint32_t tiling = (mmioRead(D + 0x5e7 + 0xdc) & ~(0x1fu | (1u << 9) | (1u << 11))) | sw;
++			if (addrCfg != gAddrCfg1Last || tiling != gTiling1Last) {
++				mmioWrite(D + 0x5e6 + 0xdc, addrCfg);
++				mmioWrite(D + 0x5e7 + 0xdc, tiling);
++				gAddrCfg1Last = addrCfg, gTiling1Last = tiling;
++			}
+ 		}
+ 	}
+ 	// A blank closer than 1/8 of a frame to the previous tick is the one already served, or the
+@@ -3419,8 +3422,23 @@ void vblWait() {
+ 		uint64_t due = gVblLastNs + frameNs;
+ 		waitNs = due > now && due - now <= frameNs ? due - now : frameNs;
+ 	}
+-	IODelay(static_cast<unsigned>(waitNs / 1000 ? waitNs / 1000 : 1));
+-	gVblLastNs = vblNowNs();
++	fb1Tiling();
++	mmioWrite(0x3ba7, static_cast<uint32_t>(a >> 32) & 0xffff);
++	mmioWrite(0x3ba6, static_cast<uint32_t>(a));
++	OSIncrementAtomic(&gFlip1Ok);
++}
++// 0119: tell IOFramebuffer fb1's connection changed (its 'dci ' interrupt): it asks kConnectionEnable again.
++void publishFb1Props();  // 0120, below
++void fb1Connect() {
++	if (gFb1Online)
++		publishFb1Props();  // 0120: before IOFramebuffer re-reads fb1 and WindowServer sets its mode
++	int n = 0;
++	for (auto &q : gIrq)
++		if (q.used && q.on && q.proc && q.type == 'dci ' && fbIndex(q.fb) == 1) {
++			q.proc(q.target, q.ref);
++			n++;
++		}
++	LOG("gopfb: fb1 %s: 'dci ' fired on %d registration(s)", gFb1Online ? "online (HDMI)" : "offline", n);
+ }
+ 
+ // Patch 0058: 'vbl ' and 'fstr' fired from IOSleep(1000 / hz): IOSleep(16) at 60 Hz, a free-running
+@@ -3519,18 +3537,10 @@ void vblWait() {
+ 			if (fire)
+ 				q.proc(q.target, q.ref);
+ 		}
+-		for (uint32_t k = 0; k < 4; k++) {
+-			auto &x = gTxnSnap[k];
+-			if (!x.ready || x.logged)
+-				continue;
+-			x.logged = true;
+-			LOG("gopfb: amtr #%u fb%d txn %llx: %llx %llx %llx %llx %llx %llx", k + 1, x.fb, x.addr, x.txn[0], x.txn[1], x.txn[2],
+-			    x.txn[3], x.txn[4], x.txn[5]);
+-			LOG("gopfb: amtr #%u flip: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", k + 1, x.flip[0],
+-			    x.flip[1], x.flip[2], x.flip[3], x.flip[4], x.flip[5], x.flip[6], x.flip[7], x.flip[8], x.flip[9], x.flip[10], x.flip[11],
+-			    x.flip[12], x.flip[13], x.flip[14], x.flip[15]);
+-		}
+-		if (gTicks == 600 || gTicks % 36000 == 0)
++		if (gFb1Online && (gTicks % 300) == 0 && gTicks <= 36000)
++			LOG("gopfb: fb1 tick %u: amtr fb0 %d fb1 %d fb2 %d; fb1 flips written %d rejected %d, last %llx; HUBP1 %x_%08x", gTicks, gAmtrFb[0],
++			    gAmtrFb[1], gAmtrFb[2], gFlip1Ok, gFlip1Bad, gFlipLast1, mmioRead(0x3ba7), mmioRead(0x3ba6));
++		if (!quiet() && (gTicks == 600 || gTicks % 36000 == 0))
+ 			LOG("gopfb: tick %u, amtr transactions seen %u; flips written %d rejected %d (%d by polling), last surface %llx -> mc %llx", gTicks,
+ 			    gTxnSeen, gFlipOk, gFlipBad, gFlipPolled, gFlipLast, gFlipLastMc);
+ 		if (gVblSync && (gTicks == 600 || gTicks % 36000 == 0))
+@@ -3565,6 +3575,30 @@ mach_vm_address_t gfbOrgRegIrq, gfbOrgUnregIrq, gfbOrgSetIrqState;
+ // scanning out the console at VRAM offset 0 (aperture unchanged, BAR0 + 0); the accelerator's own
+ // screen resource sits at VRAM + 16 MB until patch 0029 points the HUBP0 at it.
+ constexpr uint64_t NdrvReserve = 0x1000000, FbOffset = 0x1000000;
++static_assert(ConAt == FbOffset, "0200");
++// Patch 0120: fb1's screen right after fb0's (fb0's 1080p screen is 0x7e9000 bytes), still inside the 0xa000000
++// block set_display_mode_and_vram frees. 0119 gave fb1 no "ATY,fb_offset", so the accelerator reserved it at
++// offset 0, on top of the console reservation, failed twice and IOAccelDisplayMachine::display_mode_did_change
++// panicked ("AMDRadeonAccelerator driver returns false"), as fb0 did before 0028b.
++constexpr uint64_t Fb1Offset = 0x1800000;
++void publishFb1Props() {
++	auto svc = static_cast<IOService *>(gFbPtr[1]);
++	if (!svc)
++		return;
++	uint64_t off = Fb1Offset, size = (static_cast<uint64_t>(gFb1W) * 4 * gFb1H + PAGE_MASK) & ~static_cast<uint64_t>(PAGE_MASK);
++	uint32_t line = gFb1W * 4;
++	auto set = [&](const char *key, const void *bytes, unsigned len) {
++		if (auto d = OSData::withBytes(bytes, len)) {
++			svc->setProperty(key, d);
++			d->release();
++		}
++	};
++	set("ATY,fb_offset", &off, sizeof(off));
++	set("ATY,fb_size", &size, sizeof(size));
++	set("ATY,fb_linebytes", &line, sizeof(line));
++	LOG("gopfb: fb1 ATY,fb_offset %llx ATY,fb_size %llx ATY,fb_linebytes %u (fits the freed block: %s)", off, size, line,
++	    off >= FbOffset + 0x800000 && off + size <= NdrvReserve + 0xa000000 ? "yes" : "NO");
++}
+ void publishFbProps(void *fb) {
+ 	static bool done;
+ 	if (done || fbIndex(fb) != 0 || !gMode.ok)
+@@ -3612,6 +3646,14 @@ IOReturn getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayM
+ 	bzero(info, sizeof(*info));
+ 	if (mode == ModeOffline)
+ 		return kIOReturnSuccess;  // 0x0, flags 0
++	if (mode == ModeHdmi) {  // 0119
++		info->nominalWidth = gFb1W;
++		info->nominalHeight = gFb1H;
++		info->refreshRate = static_cast<uint32_t>((static_cast<uint64_t>(gFb1MilliHz) << 16) / 1000);
++		info->maxDepthIndex = 0;
++		info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
++		return kIOReturnSuccess;
++	}
+ 	if (mode != ModeLit)
+ 		return kIOReturnBadArgument;
+ 	info->nominalWidth = gMode.w;
+@@ -3642,12 +3684,18 @@ IOReturn getPixelInformation(void *fb, IODisplayModeID mode, IOIndex depth, IOPi
+ 	pi->componentMasks[0] = 0x00ff0000, pi->componentMasks[1] = 0x0000ff00, pi->componentMasks[2] = 0x000000ff;
+ 	strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+ 	pi->flags = 0;
+-	pi->activeWidth = gMode.w;
+-	pi->activeHeight = gMode.h;
++	pi->activeWidth = hdmi ? gFb1W : gMode.w;
++	pi->activeHeight = hdmi ? gFb1H : gMode.h;
+ 	return kIOReturnSuccess;
+ }
+ IOReturn getCurrentDisplayMode(void *fb, IODisplayModeID *mode, IOIndex *depth) {
+-	first(6, "getCurrentDisplayMode", fb);
++	if (fb1(fb)) {  // 0119
++		if (mode)
++			*mode = ModeHdmi;
++		if (depth)
++			*depth = 0;
++		return kIOReturnSuccess;
++	}
+ 	if (fbIndex(fb) != 0)
+ 		return kIOReturnUnsupported;  // offline: initFB skips (IOFramebuffer.cpp:9694)
+ 	if (mode)
+@@ -3678,7 +3726,7 @@ IOReturn getTimingInfoForDisplayMode(void *fb, IODisplayModeID mode, IOTimingInf
+ 		t->flags = 0;
+ 		return kIOReturnSuccess;
+ 	}
+-	if (mode != ModeLit)
++	if (mode != ModeLit && mode != ModeHdmi)
+ 		return kIOReturnBadArgument;
+ 	t->appleTimingID = 0;  // IOBootNDRV: csTimingData 0, no detailed timing (IONDRVFramebuffer.cpp:2432-2441, 4582)
+ 	t->flags = 0;
+@@ -3708,7 +3756,8 @@ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+ 			auto mem = dev->getDeviceMemoryWithIndex(i);
+ 			uint64_t pa = mem ? mem->getPhysicalAddress() : 0, len = mem ? mem->getLength() : 0;
+ 			uint64_t bytes = (static_cast<uint64_t>(gMode.rowBytes) * gMode.h + PAGE_MASK) & ~static_cast<uint64_t>(PAGE_MASK);
+-			if (!mem || gMode.consolePhys < pa || gMode.consolePhys + bytes > pa + len)
++			uint64_t at = gMode.consolePhys + (fb1(fb) ? Fb1Offset : 0);  // 0120: fb1's own screen
++			if (!mem || at < pa || at + bytes > pa + len)
+ 				continue;
+ 			static bool logged;
+ 			if (!logged) {
+@@ -3716,25 +3765,14 @@ IODeviceMemory *getApertureRange(void *fb, IOPixelAperture ap) {
+ 				LOG("gopfb: aperture = %s memory %u (%llx + %llx) offset %llx length %llx; HUBP0 offset from FB base %llx",
+ 				    dev->getName(), i, pa, len, gMode.consolePhys - pa, bytes, gMode.hubpMc - gMode.fbBaseMc);
+ 			}
+-			return IODeviceMemory::withSubRange(mem, gMode.consolePhys - pa, bytes);
++			return IODeviceMemory::withSubRange(mem, at - pa, bytes);
+ 		}
+ 	}
+ 	LOG("gopfb: console %llx is in no device memory range of the framebuffer's providers", gMode.consolePhys);
+ 	return nullptr;
+ }
+ IOReturn getAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr_t *value) {
+-	first(15, "getAttributeForConnection", fb, sel);
+-	static IOSelect logged[32];
+-	static uint32_t n;
+-	bool known = false;
+-	for (uint32_t i = 0; i < n; i++)
+-		known |= logged[i] == sel;
+-	if (!known && n < 32) {
+-		logged[n++] = sel;
+-		LOG("gopfb: getAttributeForConnection(fb%d, %d, '%c%c%c%c')", fbIndex(fb), static_cast<int>(conn), (sel >> 24) & 0xff,
+-		    (sel >> 16) & 0xff, (sel >> 8) & 0xff, sel & 0xff);
+-	}
+-	bool lit = fbIndex(fb) == 0;
++	bool lit = fbIndex(fb) == 0 || fb1(fb);  // 0119
+ 	switch (sel) {
+ 		case kConnectionEnable:
+ 		case kConnectionCheckEnable:
+@@ -3743,7 +3781,7 @@ IOReturn getAttributeForConnection(void *fb, IOIndex conn, IOSelect sel, uintptr
+ 			return kIOReturnSuccess;
+ 		case kConnectionFlags:
+ 			if (value)
+-				*value = lit ? kIOConnectionBuiltIn : 0;
++				*value = fbIndex(fb) == 0 ? kIOConnectionBuiltIn : 0;
+ 			return kIOReturnSuccess;
+ 		case AttrBklt:
+ 			// AppleIntelPanelA (under PNLF) reads {current, min, max} before it publishes "brightness".
+@@ -3810,9 +3848,1483 @@ IOReturn getAppleSense(void *fb, IOIndex conn, UInt32 *senseType, UInt32 *primar
+ 	}
+ 	return kIOReturnSuccess;
+ }
+-IOReturn setCursorState(void *fb, SInt32, SInt32, bool) {
+-	first(22, "setCursorState", fb);
+-	return kIOReturnUnsupported;
++// Patch 0150: macOS' gamma tables for fb 0. With -rmbdal Apple's presenter shows them; gopfb itself has no use for them.
++uint32_t gGamCalls;
++mach_vm_address_t gfbOrgGamma;
++IOReturn setGammaTable(void *fb, UInt32 ch, UInt32 count, UInt32 width, void *data, bool sync) {
++	if (fbIndex(fb) != 0 || !data)
++		return kIOReturnSuccess;
++	uint32_t n = ++gGamCalls;
++	if (n <= 2) {
++		auto v = static_cast<const uint16_t *>(data);
++		uint32_t c = ch == 3 ? count : 0, m = count / 2, e = count ? count - 1 : 0;
++		if (width > 8 && count)
++			LOG("gopfb: setGammaTable(fb0) #%u: %u channels, %u entries, width %u, sync %d: first %x/%x/%x, middle %x/%x/%x, last %x/%x/%x (not shown by gopfb)", n, ch,
++			    count, width, sync, v[0], v[c], v[2 * c], v[m], v[c + m], v[2 * c + m], v[e], v[c + e], v[2 * c + e]);
++		else
++			LOG("gopfb: setGammaTable(fb0) #%u: %u channels, %u entries, width %u, sync %d", n, ch, count, width, sync);
++	}
++	return kIOReturnSuccess;
++}
++// The HDMI port (VBIOS display object table, ATOM displayobjectinfo v1.4): HDMI type A on UNIPHY B, HPD pin 2 = DC_GPIO_HPD
++// bit 8 (HPD1 here), DDC 0x91 = DC_GPIO_DDC2. The eDP is on UNIPHY A (HPD pin 1, DDC 0x90).
++// Patch 0074: software I2C master on DC_GPIO_DDC2 (Linux dce_i2c_sw.c): MASK bits 0/8 hand SCL/SDA to
++// the GPIO, A stays 0, EN=1 pulls a line low, EN=0 lets the monitor's pull-up raise it, Y reads it.
++// ~50 kHz. The EDID EEPROM answers at 0x50 (DDC/CI and E-DDC segment pointer are not used).
++namespace ddc {
++constexpr uint32_t Mask = 0x5d94, A = 0x5d95, En = 0x5d96, Y = 0x5d97, Scl = 1u << 0, Sda = 1u << 8;
++uint32_t en;
++void set(uint32_t bit, bool low) {
++	en = low ? en | bit : en & ~bit;
++	mmioWrite(En, en);
++	IODelay(10);
++}
++bool sda() { return mmioRead(Y) & Sda; }
++bool sclRelease() {  // clock stretching: wait for the slave to let SCL go high
++	set(Scl, false);
++	for (int i = 0; i < 1000; i++) {
++		if (mmioRead(Y) & Scl)
++			return true;
++		IODelay(10);
++	}
++	return false;
++}
++bool start() {  // SDA falls while SCL is high
++	set(Sda, false);
++	if (!sclRelease())
++		return false;
++	set(Sda, true);
++	set(Scl, true);
++	return true;
++}
++void stop() {
++	set(Sda, true);
++	sclRelease();
++	set(Sda, false);
++}
++bool writeByte(uint8_t b) {  // true = ACK
++	for (int i = 7; i >= 0; i--) {
++		set(Sda, !((b >> i) & 1));
++		if (!sclRelease())
++			return false;
++		set(Scl, true);
++	}
++	set(Sda, false);  // release for ACK
++	if (!sclRelease())
++		return false;
++	bool ack = !sda();
++	set(Scl, true);
++	return ack;
++}
++uint8_t readByte(bool ack) {
++	uint8_t b = 0;
++	set(Sda, false);
++	for (int i = 0; i < 8; i++) {
++		sclRelease();
++		b = static_cast<uint8_t>((b << 1) | (sda() ? 1 : 0));
++		set(Scl, true);
++	}
++	set(Sda, ack);  // ACK = pull SDA low
++	sclRelease();
++	set(Scl, true);
++	set(Sda, false);
++	return b;
++}
++// Reads len bytes of the EDID at offset; false when the monitor does not answer.
++bool readEdid(uint8_t off, uint8_t *out, int len, const char *&why) {
++	uint32_t mask0 = mmioRead(Mask), a0 = mmioRead(A), en0 = mmioRead(En);
++	mmioWrite(A, a0 & ~(Scl | Sda));
++	en = en0 & ~(Scl | Sda);
++	mmioWrite(En, en);
++	mmioWrite(Mask, mask0 | Scl | Sda);
++	IODelay(50);
++	bool ok = false;
++	why = "bus busy (SCL or SDA low)";
++	if ((mmioRead(Y) & (Scl | Sda)) == (Scl | Sda)) {
++		why = "no ACK at 0x50 (write)";
++		if (start() && writeByte(0xA0)) {
++			why = "no ACK for the offset";
++			if (writeByte(off)) {
++				why = "no ACK at 0x50 (read)";
++				if (start() && writeByte(0xA1)) {
++					for (int i = 0; i < len; i++)
++						out[i] = readByte(i < len - 1);
++					ok = true;
++					why = "ok";
++				}
++			}
++		}
++		stop();
++	}
++	mmioWrite(Mask, mask0);  // back to the hardware DDC engine as found
++	mmioWrite(En, en0);
++	mmioWrite(A, a0);
++	return ok;
++}
++}  // namespace ddc
++
++void edidLog(const char *why) {
++	static uint8_t e[256];
++	const char *res = nullptr;
++	bool ok = ddc::readEdid(0, e, 128, res);
++	if (!ok) {
++		LOG("hdmidiag: EDID (%s): %s", why, res);
++		return;
++	}
++	int sum = 0;
++	for (int i = 0; i < 128; i++)
++		sum += e[i];
++	bool hdr = e[0] == 0 && e[1] == 0xff && e[7] == 0 && e[6] == 0xff;
++	int ext = e[126];
++	if (ext > 0 && ddc::readEdid(128, e + 128, 128, res) == false)
++		LOG("hdmidiag: EDID extension block not read: %s", res);
++	for (int b = 0; b < (ext ? 256 : 128); b += 32) {
++		char line[120];
++		int o = 0;
++		for (int i = 0; i < 32; i++)
++			o += snprintf(line + o, sizeof(line) - static_cast<size_t>(o), "%02x", e[b + i]);
++		LOG("hdmidiag: EDID %03x: %s", b, line);
++	}
++	uint16_t m = static_cast<uint16_t>(e[8] << 8 | e[9]);
++	const uint8_t *t = e + 54;  // first detailed timing = preferred mode
++	uint32_t pclk = static_cast<uint32_t>(t[0] | t[1] << 8) * 10, ha = t[2] | (t[4] & 0xf0) << 4, hb = t[3] | (t[4] & 0x0f) << 8,
++	         va = t[5] | (t[7] & 0xf0) << 4, vb = t[6] | (t[7] & 0x0f) << 8;
++	char name[14] = {};
++	for (int d = 54; d < 126; d += 18)
++		if (!e[d] && !e[d + 1] && e[d + 3] == 0xfc)
++			for (int i = 0; i < 13 && e[d + 5 + i] != 0x0a; i++)
++				name[i] = static_cast<char>(e[d + 5 + i]);
++	LOG("hdmidiag: EDID (%s): header %s, checksum %s, vendor %c%c%c product %04x, \"%s\", %d extension(s); preferred %ux%u, total "
++	    "%ux%u, pixel clock %u kHz (%u.%02u Hz)",
++	    why, hdr ? "ok" : "BAD", (sum & 0xff) ? "BAD" : "ok", '@' + ((m >> 10) & 31), '@' + ((m >> 5) & 31), '@' + (m & 31), e[10] | e[11] << 8,
++	    name, ext, ha, va, ha + hb, va + vb, pclk, (ha + hb) && (va + vb) ? static_cast<uint32_t>(pclk * 1000ull / ((ha + hb) * (va + vb))) : 0,
++	    (ha + hb) && (va + vb) ? static_cast<uint32_t>(pclk * 100000ull / ((ha + hb) * (va + vb)) % 100) : 0);
++}
++
++// Patch 0075 (-rmbhdmiout): the HDMI port on pipe 1, without the DAL. Linux's order for a new HDMI stream (dcn20_enable_stream_timing, optc31_enable_crtc,
++// dce110_enable_stream_timing's dig_connect_to_otg, link_set_dpms_on, enable_link_hdmi), with only what a
++// stream without a plane needs: OTG1 -> ODM1 -> OPP1 (its DPG draws colour squares) -> DIG1 FE -> DIG1 BE
++// -> PHY B. The firmware the GOP started runs the PHY and its PLL: VBIOS commands on DMCUB inbox 1, as Linux
++// with dmub_command_table (DCN 3.1): SET_PIXEL_CLOCK (sub 2, PLL 21 = ATOM_COMBOPHY_PLL1, CRTC2),
++// DIGX_ENCODER_CONTROL STREAM_SETUP (sub 0) and DIG1_TRANSMITTER_CONTROL v1.7 (sub 1, UNIPHY B, HPD2).
++// The 680M notes above apply: OTG1 runs on its DP DTO before the pixel clock command (startOtgClock), and
++// the CPU never reads or writes PHY B's UNIPHY/RDPCS registers. Plugged in (autoStep, 0125): dmubLoad (first time only),
++// enable, extend; unplugged: disable. NVRAM rmb-hdmi-auto=0 turns that off.
++void cur1Program(bool on);  // 0126, below (fb1's hardware cursor)
++namespace hdmiout {
++constexpr uint32_t D = 0x34C0;
++// DMCUB (dcn_3_1_6_offset.h seg 2)
++constexpr uint32_t DmcubCntl = D + 0x1f6, DmcubScratch0 = D + 0x1e3, Inbox1Base = D + 0x1d4, Inbox1Size = D + 0x1d5,
++                   Inbox1Wptr = D + 0x1d6, Inbox1Rptr = D + 0x1d7, CwBase = D + 0x1a5, CwTop = D + 0x1ad, CwOff = D + 0x1b5;
++// DCCG (seg 1): OTGn_PIXEL_RATE_CNTL, DP_DTOn_PHASE, _MODULO at 0x140 + 4n
++constexpr uint32_t Rate0 = 0x140, Rate1 = 0x144, Dentist = 0x124, PhyBSymclk = 0x3513;
++// OTG1 / ODM1 / VTG1 / OPP1 / DIG1
++constexpr uint32_t OtgHTotal = 0x506a, OtgHBlank = 0x506b, OtgHSync = 0x506c, OtgHSyncCntl = 0x506d, OtgHTiming = 0x506e,
++                   OtgVTotal = 0x506f, OtgVTotalMin = 0x5070, OtgVTotalMax = 0x5071, OtgVBlank = 0x5076, OtgVSync = 0x5077,
++                   OtgVSyncCntl = 0x5078, OtgControl = 0x5081, OtgInterlace = 0x5084, OtgStatus = 0x5089, OtgPos = 0x508a,
++                   OtgFrames = 0x508c, OtgClock = 0x50c6, OtgVStartup = 0x50c7, OtgVUpdate = 0x50c8, OtgVReady = 0x50c9,
++                   Otg0Offset = 0x80;  // OTG0 = OTG1 - 0x80
++constexpr uint32_t OdmGlobal = 0x4f9a, OdmSrc = 0x4f9b, OdmFormat = 0x4f9c, OdmClock = 0x4f9f, OdmMem = 0x4fa0, Vtg1 = 0x39ee;
++constexpr uint32_t OppPipe = 0x4da6, Fmt422 = 0x4d63, FmtControl = 0x4d5a, DpgControl = 0x4d6e, DpgDim = 0x4d70,
++                   DpgOffset = 0x4d74, DpgStatus = 0x4d75;
++constexpr uint32_t DigFe = 0x564b, DigClkPat = 0x564e, DigFifo = 0x5651, HdmiControl = 0x5653, HdmiStatus = 0x5654,
++                   HdmiVbi = 0x5657, HdmiGc = 0x565d, DigBe = 0x5670, DigBeEn = 0x5671, LinkB = 0x53c5, Hpd1Status = 0x53dc;
++
++uint32_t r(uint32_t a) { return mmioRead(a); }
++void w(uint32_t a, uint32_t v) { mmioWrite(a, v); }
++void upd(uint32_t a, uint32_t mask, uint32_t v) { w(a, (r(a) & ~mask) | (v & mask)); }
++bool waitBits(uint32_t a, uint32_t mask, uint32_t want, uint32_t ms) {
++	for (uint32_t i = 0; i <= ms * 10; i++) {
++		if ((r(a) & mask) == want)
++			return true;
++		IODelay(100);
++	}
++	return false;
++}
++
++// The inbox 1 ring the GOP's firmware set up: DMCUB address INBOX1_BASE lies in one of the region-3 cache
++// windows CW0-7 (base/top DMCUB addresses, OFFSET = GPU MC address of the window); MC - FB_LOCATION_BASE is
++// the VRAM offset, mapped through the carve-out's physical address (no BAR, no HDP).
++struct Ring {
++	IOMemoryMap *map;
++	volatile uint8_t *p;
++	uint32_t size;
++};
++bool ringMap(Ring &rg, bool log) {
++	rg = {};
++	uint32_t base = r(Inbox1Base), size = r(Inbox1Size);
++	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
++	for (uint32_t n = 0; n < 8; n++) {
++		// The registers hold 29 bits; region 3 sits at DMCUB 0x6000_0000 (CW4 = 0x64000000, dmub_srv.c). Patch 0076.
++		uint32_t b = 0x60000000u | (r(CwBase + n) & 0x1FFFFFFF), top = r(CwTop + n), t = 0x60000000u | (top & 0x1FFFFFFF);
++		uint64_t off = (uint64_t)(r(CwOff + 2 * n + 1) & 0xFFFF) << 32 | (r(CwOff + 2 * n) & 0xFFFFFF00);
++		if (log)
++			LOG("hdmiout: DMCUB CW%u base %x top %x%s offset %llx", n, b, t, (top >> 31) ? " (on)" : "", off);
++		if (!(top >> 31) || !size || base < b || (uint64_t)base + size > (uint64_t)t + 1)
++			continue;
++		uint64_t mc = off + (base - b);
++		if (mc < fbBase || mc - fbBase >= 0x80000000ULL) {
++			LOG("hdmiout: inbox 1 at MC %llx is outside the carve-out (FB base %llx)", mc, fbBase);
++			return false;
++		}
++		rg.map = carveMapRw(mc - fbBase, size, &rg.p);
++		rg.size = size;
++		LOG("hdmiout: inbox 1 = DMCUB %x size %x in CW%u -> MC %llx, VRAM +%llx, phys %llx: %s", base, size, n, mc, mc - fbBase,
++		    carvePhysBase() + (mc - fbBase), rg.map ? "mapped" : "NOT mapped");
++		return rg.map != nullptr;
++	}
++	// Patch 0076: the GOP's firmware puts inbox 1 in region 4 (DMCUB 0x80000000; Linux uses CW4). Regions 4/5
++	// have fixed DMCUB bases 0x80000000 / 0xA0000000, OFFSET/_HIGH = MC address, TOP = size - 1 (dmub_dcn31.c).
++	for (uint32_t n = 0; n < 2; n++) {
++		uint32_t rb = n ? 0xA0000000u : 0x80000000u, top = r(D + 0x1a1 + n), len = (top & 0x1FFFFFFF) + 1;
++		uint64_t off = (uint64_t)(r(D + 0x197 + 2 * n) & 0xFFFF) << 32 | r(D + 0x196 + 2 * n);
++		LOG("hdmiout: DMCUB region %u base %x size %x%s offset %llx", 4 + n, rb, len, (top >> 31) ? " (on)" : "", off);
++		if (!(top >> 31) || !size || base < rb || (uint64_t)base + size > (uint64_t)rb + len)
++			continue;
++		uint64_t mc = off + (base - rb);
++		if (mc < fbBase || mc - fbBase >= 0x80000000ULL) {
++			LOG("hdmiout: inbox 1 at MC %llx is outside the carve-out (FB base %llx)", mc, fbBase);
++			return false;
++		}
++		rg.map = carveMapRw(mc - fbBase, size, &rg.p);
++		rg.size = size;
++		LOG("hdmiout: inbox 1 = DMCUB %x size %x in region %u -> MC %llx, VRAM +%llx, phys %llx: %s", base, size, 4 + n, mc,
++		    mc - fbBase, carvePhysBase() + (mc - fbBase), rg.map ? "mapped" : "NOT mapped");
++		return rg.map != nullptr;
++	}
++	LOG("hdmiout: inbox 1 (DMCUB %x size %x) is in no enabled cache window or region", base, size);
++	return false;
++}
++void ringUnmap(Ring &rg) {
++	OSSafeReleaseNULL(rg.map);
++	rg = {};
++}
++
++// One 64-byte command (header in c[0]) at the hardware WPTR, wait until the firmware has consumed it
++// (RPTR == new WPTR, like dmub_srv_wait_for_idle). reply = the slot afterwards (commands with ret_status).
++void fwDiag(const char *tag);  // 0085, defined below
++bool gDmubStuck;
++bool cmd(Ring &rg, const uint32_t *c, uint32_t *reply, const char *what) {
++	if (gDmubStuck) {
++		LOG("hdmiout: %s not sent: DMUB stopped answering earlier this boot", what);
++		return false;
++	}
++	uint32_t wp = r(Inbox1Wptr), rp = r(Inbox1Rptr);
++	if (rp != wp || wp >= rg.size || (wp & 63)) {
++		LOG("hdmiout: %s not sent: inbox 1 busy or odd (rptr %x wptr %x size %x)", what, rp, wp, rg.size);
++		return false;
++	}
++	volatile uint32_t *slot = reinterpret_cast<volatile uint32_t *>(rg.p + wp);
++	for (int i = 15; i >= 0; i--)  // header last
++		slot[i] = c[i];
++	carveFlush(slot, 64);  // 0115: into memory before WPTR moves
++	uint32_t nw = (wp + 64) % rg.size;
++	w(Inbox1Wptr, nw);
++	if (r(Inbox1Wptr) != nw) {  // 0077: the write filter or the block refused WPTR; the firmware never saw the command
++		LOG("hdmiout: %s not sent: INBOX1_WPTR reads %x after writing %x (write not let through)", what, r(Inbox1Wptr), nw);
++		return false;
++	}
++	uint32_t ms = 0;
++	while (r(Inbox1Rptr) != nw && ms < 500) {
++		IODelay(1000);
++		ms++;
++	}
++	bool ok = r(Inbox1Rptr) == nw;
++	carveFlush(slot, 64);  // 0115: the firmware's reply, not a cached copy
++	if (reply)
++		for (int i = 0; i < 16; i++)
++			reply[i] = slot[i];
++	if (!ok || !quiet())
++		LOG("hdmiout: DMUB %s (%08x %08x %08x %08x) at [%x]: %s after %u ms, rptr %x, SCRATCH0 %x", what, c[0], c[1], c[2], c[3], wp,
++	    ok ? "done" : "NOT CONSUMED", ms, r(Inbox1Rptr), r(DmcubScratch0));
++	if (!ok) {
++		gDmubStuck = true;
++		fwDiag(what);  // 0085
++	}
++	return ok;
++}
++
++// Patch 0083: the clock and DIG state a TMDS stream depends on, after each firmware step (dcn_3_1_6 regs):
++// OTG1_PIXEL_RATE_CNTL (0x144: source, DP_DTO1_ENABLE, PIPE1_DTO_SRC_SEL, DIO_FIFO_ERROR 14-15, DIO_ERROR_COUNT
++// 16-27), OTG0/1_PHYPLL_PIXEL_RATE_CNTL (0x143/0x147, which PHY PLL feeds the OTG; Linux never writes them,
++// the firmware's SET_PIXEL_CLOCK does), PHYPLLA/B_PIXCLK_RESYNC_CNTL (0x100/0x101, PIXCLK_ENABLE bit 8), DIG1 FE
++// (SYMCLK_FE_ON bit 24) / BE / BE_EN (DIG_ENABLE bit 0) / CLOCK_PATTERN, the trace outbox (OUTBOX0 WPTR) and
++// SCRATCH0/7. Read only.
++void clkLog(const char *tag) {
++	LOG("hdmiout: %s clocks: OTG1 PIXEL_RATE %x PHYPLL %x (OTG0 %x); PHYPLLA_RESYNC %x PHYPLLB_RESYNC %x; DIG1 FE %x BE %x BE_EN %x CLKPAT %x;"
++	    " OUTBOX0 w %x r %x; SCRATCH0 %x SCRATCH7 %x", tag, r(Rate1), r(0x147), r(0x143), r(0x100), r(0x101), r(DigFe), r(DigBe), r(DigBeEn),
++	    r(DigClkPat), r(D + 0x1da), r(D + 0x1db), r(DmcubScratch0), r(D + 0x1ea));
++}
++// Patch 0085: what Linux dmub_dcn31_get_diagnostic_data reads when the firmware misbehaves: the three fault
++// addresses (UNDEFINED_ADDRESS 0x1fa, INST_FETCH 0x1cc, DATA_WRITE 0x1cd), SEC_CNTL (0x1ce), INTERRUPT_STATUS
++// (0x1c7), TIMER (0x1fd), GPINT_DATAIN1, CNTL (ENABLE bit 16, PWAIT_MODE_STATUS bit 20) and SCRATCH0-15; plus the
++// VBIOSSMC mailbox (MP1 C2PMSG_67/83/91: message, argument, response) the firmware may share. Read only.
++void fwDiag(const char *tag) {
++	uint32_t is = r(D + 0x1c7);
++	// 0086: DMCUB_INTERRUPT_STATUS bits (dcn_3_1_6_sh_mask.h): timer0/1 0-1, inbox0 ready/done 2-3, inbox1 ready/done 4-5,
++	// outbox0 ready/done 6-7, outbox1 ready/done 8-9, GPINT0-6 10-16, GPINT_IH 17, faults 18-20
++	LOG("hdmiout: %s fw diag: CNTL %x CNTL2 %x SEC_CNTL %x INT_STATUS %x (%s%s%s%s%s%s%s) INT_ENABLE %x TIMER %x GPINT %x DATAOUT %x;"
++	    " faults undef %x ifetch %x dwrite %x; inbox1 w %x r %x; outbox1 w %x r %x; VBIOSSMC msg %x arg %x resp %x", tag, r(DmcubCntl),
++	    r(D + 0x200), r(D + 0x1ce), is, is & 0x30 ? "inbox1 " : "", is & 0xc0 ? "outbox0 " : "", is & 0x300 ? "outbox1 " : "",
++	    is & 0x1fc00 ? "gpint " : "", is & 0x20000 ? "gpint_ih " : "", is & 0x1c0000 ? "FAULT " : "", is & 3 ? "timer" : "", r(D + 0x1c5),
++	    r(D + 0x1fd), r(D + 0x1f8), r(D + 0x1f9), r(D + 0x1fa), r(D + 0x1cc), r(D + 0x1cd), r(Inbox1Wptr), r(Inbox1Rptr), r(D + 0x1de),
++	    r(D + 0x1df), r(0x16283), r(0x16293), r(0x1629b));
++	LOG("hdmiout: %s fw diag: SCRATCH0-15 %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", tag, r(D + 0x1e3), r(D + 0x1e4), r(D + 0x1e5),
++	    r(D + 0x1e6), r(D + 0x1e7), r(D + 0x1e8), r(D + 0x1e9), r(D + 0x1ea), r(D + 0x1eb), r(D + 0x1ec), r(D + 0x1ed), r(D + 0x1ee),
++	    r(D + 0x1ef), r(D + 0x1f0), r(D + 0x1f1), r(D + 0x1f2));
++}
++// OTG1's real pixel clock: frames over one second at the programmed totals.
++void otgRate(const char *tag) {
++	uint32_t f0 = r(OtgFrames) & 0xFFFFFF;
++	uint64_t t0 = mach_absolute_time();
++	IOSleep(1000);
++	uint32_t f1 = r(OtgFrames) & 0xFFFFFF;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	uint32_t df = (f1 - f0) & 0xFFFFFF, ht = (r(OtgHTotal) & 0x7FFF) + 1, vt = (r(OtgVTotal) & 0x7FFF) + 1;
++	uint64_t mhz100 = ns ? (uint64_t)df * ht * vt * 100000ull / ns : 0;  // MHz x 100
++	LOG("hdmiout: %s OTG1 rate: %u frames in %llu ms at %ux%u = %llu.%02llu MHz pixel clock (CONTROL %x)", tag, df, ns / 1000000, ht, vt,
++	    mhz100 / 100, mhz100 % 100, r(OtgControl));
++}
++// DMUB_GPINT__GET_FW_VERSION (command 1) through DMCUB_GPINT_DATAIN1 (status 1 in bits 28-31, command in 16-27; the
++// firmware clears the status when done), answer in SCRATCH7 (dmub_dcn31_set_gpint / get_gpint_response).
++void fwVersionGpint(const char *tag) {
++	gDmubLoadWrites = true;
++	w(D + 0x1f8, 1u << 28 | 1u << 16);
++	uint32_t us = 0;
++	while ((r(D + 0x1f8) >> 28) && us < 10000) {
++		IODelay(10);
++		us += 10;
++	}
++	bool ack = !(r(D + 0x1f8) >> 28);
++	LOG("hdmiout: %s GPINT GET_FW_VERSION: %s after %u us, SCRATCH7 %08x", tag, ack ? "acked" : "NOT acked", us, r(D + 0x1ea));
++	w(D + 0x1f8, 0);
++	gDmubLoadWrites = false;
++}
++
++void census(const char *when) {
++	if (quiet())
++		return;
++	LOG("hdmiout: census %s: DMCUB CNTL %x SCRATCH0 %x; inbox1 base %x size %x wptr %x rptr %x; HPD1 %x; DENTIST %x", when,
++	    r(DmcubCntl), r(DmcubScratch0), r(Inbox1Base), r(Inbox1Size), r(Inbox1Wptr), r(Inbox1Rptr), r(Hpd1Status), r(Dentist));
++	LOG("hdmiout: census %s: OTG0 CONTROL %x VSTARTUP %x VUPDATE %x VREADY %x PIXEL_RATE %x DTO %u/%u", when,
++	    r(OtgControl - Otg0Offset), r(OtgVStartup - Otg0Offset), r(OtgVUpdate - Otg0Offset), r(OtgVReady - Otg0Offset), r(Rate0),
++	    r(Rate0 + 1), r(Rate0 + 2));
++	LOG("hdmiout: census %s: OTG1 CONTROL %x CLOCK %x STATUS %x POS %x FRAMES %x H %x/%x/%x V %x/%x/%x; PIXEL_RATE %x DTO %u/%u", when,
++	    r(OtgControl), r(OtgClock), r(OtgStatus), r(OtgPos), r(OtgFrames), r(OtgHTotal), r(OtgHBlank), r(OtgHSync), r(OtgVTotal),
++	    r(OtgVBlank), r(OtgVSync), r(Rate1), r(Rate1 + 1), r(Rate1 + 2));
++	LOG("hdmiout: census %s: ODM1 GLOBAL %x SRC %x FMT %x CLK %x MEM %x; VTG1 %x; OPP1 PIPE %x FMT %x DPG %x/%x STATUS %x", when,
++	    r(OdmGlobal), r(OdmSrc), r(OdmFormat), r(OdmClock), r(OdmMem), r(Vtg1), r(OppPipe), r(FmtControl), r(DpgControl), r(DpgDim),
++	    r(DpgStatus));
++	LOG("hdmiout: census %s: DIG1 FE %x CLKPAT %x FIFO %x HDMI_CONTROL %x STATUS %x VBI %x GC %x BE %x BE_EN %x; LINKB %x PHYBSYMCLK %x", when,
++	    r(DigFe), r(DigClkPat), r(DigFifo), r(HdmiControl), r(HdmiStatus), r(HdmiVbi), r(HdmiGc), r(DigBe), r(DigBeEn), r(LinkB),
++	    r(PhyBSymclk));
++}
++
++// Patch 0080: replace the GOP's DMCUB firmware with Linux's dcn_3_1_6_dmcub.bin. 0078/0079: the
++// GOP's firmware ignores Linux-format VBIOS commands (SCRATCH0 2 = mailbox ready but not dal_fw), and it sits
++// where the CPU cannot read it. As Linux dm_dmub_hw_init + dmub_srv_hw_init (DCN 3.1, PSP load):
++//  1 stop the running DMCUB (dmubResetForLoad = dmub_dcn31_reset: GPINT STOP_FW, CNTL2 soft reset, ENABLE 0,
++//    DMUIF reset, mailbox pointers 0); the PSP refuses LOAD_IP_FW for a running DMCUB (0x80000029)
++//  2 LOAD_IP_FW (HWLibs type 35) of the embedded image through HWLibs' PSP submit; CW0/CW1 logged around it
++//  3 windows in the 2 MB the VBIOS reserves at the top of VRAM (the GOP's own buffers; the TMR ends below):
++//    CW3 VBIOS (GOP's, +7fe20000, checked for 55aa, else ATY,bin_image copied in), CW4 mailbox +7fe40000 64 KB
++//    (inbox 1 = first 8 KB, outbox 1 = the rest), CW5 trace buffer +7fe50000 (0x10010 per the firmware's
++//    metadata, also REGION5 = outbox 0), CW6 fw state +7fe60100 (fw_region_size 0xae00); all zeroed but CW3
++//  4 boot options (SCRATCH14): z10_disable (the eDP's PHY died in Z10 on 10-31) + skip_phy_init_panel_sequence
++//    (the panel is lit; the firmware must not sequence it)
++//  5 dmub_dcn31_reset_release: DMUIF out of reset, CNTL ENABLE + TRACEPORT_EN, CNTL2 SOFT_RESET 0; then
++//    VBIOSSMC DisallowZstatesEntry + SetDisplayIdleOptimizations(0) as dmub.cpp does after a release
++//  6 wait (1 s) for SCRATCH0 dal_fw + mailbox_rdy, then QUERY_FEATURE_CAPS with ret_status set
++// Stops at the first failure and says where.
++bool gLit, gTouched;  // gTouched: an enable wrote pipe-1 registers (disable restores what it found)
++constexpr uint32_t Fw3 = 0x7fe20000;
++// 0087: the mailbox, trace buffer and firmware state move out of the 2 MB the VBIOS reserves at the top of VRAM. 0086,
++// with the firmware alive (GPINT answered for 150 s): the trace buffer there read all zero although OUTBOX0 WPTR said 15
++// entries, QUERY_FEATURE_CAPS's reply never appears (no run since 0080), and the firmware's main loop stopped taking
++// inbox commands while its GPINT interrupt still ran: its writes to that memory do not land (part of the same 2 MB
++// reads ffffffff from the CPU: a protected range). They now sit in HWLibs' PSP staging buffer (VRAM +0fc00000 on this
++// boot, at least 0x41300 bytes, free once the PSP has copied the image into the TMR): CW4 at +0, CW5 at +0x10000,
++// CW6 at +0x20100 (ends at +0x2af00). Set by dmubLoad from the staging address the PSP load used.
++uint32_t Fw4 = 0x7fe40000, Fw5 = 0x7fe50000, Fw6 = 0x7fe60100;
++bool gLinuxDmub;
++uint64_t gLinuxAt;  // 0086: mach_absolute_time of the last successful L
++void setCw(uint32_t n, uint32_t base, uint64_t mc, uint32_t size) {
++	w(CwOff + 2 * n, static_cast<uint32_t>(mc));
++	w(CwOff + 2 * n + 1, static_cast<uint32_t>(mc >> 32));
++	w(CwBase + n, base);
++	w(CwTop + n, ((base + size) & 0x1FFFFFFF) | 0x80000000u);  // TOP_ADDRESS (29 bits) = base + size (dmub_srv_hw_init), ENABLE (bit 31)
++}
++bool zeroVram(uint32_t off, uint32_t len) {
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(off, len, &p);
++	if (!m)
++		return false;
++	for (uint32_t i = 0; i < len; i += 4)
++		*reinterpret_cast<volatile uint32_t *>(p + i) = 0;
++	carveFlush(p, len);  // 0115
++	OSSafeReleaseNULL(m);
++	return true;
++}
++void cwLog(const char *when) {
++	if (quiet())
++		return;
++	for (uint32_t n = 0; n < 8; n++) {
++		uint32_t top = r(CwTop + n);
++		if (top >> 31)
++			LOG("hdmiout: L %s: CW%u base %x top %x offset %x_%08x", when, n, r(CwBase + n), top, r(CwOff + 2 * n + 1), r(CwOff + 2 * n));
++	}
++	LOG("hdmiout: L %s: REGION4 top %x off %x_%08x, REGION5 top %x off %x_%08x; INBOX1 %x/%x w %x r %x; OUTBOX0 %x/%x OUTBOX1 %x/%x;"
++	    " CNTL %x CNTL2 %x SCRATCH0 %x SCRATCH14 %x", when, r(D + 0x1a1), r(D + 0x197), r(D + 0x196), r(D + 0x1a2), r(D + 0x199), r(D + 0x198),
++	    r(Inbox1Base), r(Inbox1Size), r(Inbox1Wptr), r(Inbox1Rptr), r(D + 0x1d8), r(D + 0x1d9), r(D + 0x1dc), r(D + 0x1dd), r(DmcubCntl),
++	    r(D + 0x200), r(DmcubScratch0), r(D + 0x1f1));
++}
++// Patch 0084: the Linux firmware's trace buffer (CW5 / REGION5 at VRAM +7fe50000, ours since L). 0083: OUTBOX0
++// WPTR grows by 0x10 (one 16-byte entry) for each VBIOS command, so the firmware reports something per command.
++// Header dwords (struct dmcub_trace_buf: entry_count, clk_freq), then the entries from TRACE_BUFFER_ENTRY_OFFSET
++// (16) up to OUTBOX0 WPTR: trace_code, tick_count, param0, param1 (dmub_trace_buffer.h). Read only.
++void fwTrace(const char *tag) {
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(Fw5, 0x10100, &p);
++	if (!m) {
++		LOG("hdmiout: %s trace: buffer not mapped", tag);
++		return;
++	}
++	auto d = [p](uint32_t o) { return *reinterpret_cast<volatile uint32_t *>(p + o); };
++	uint32_t wp = r(D + 0x1da), n = wp / 16, first = n > 48 ? n - 48 : 0;
++	LOG("hdmiout: %s trace: OUTBOX0 w %x r %x = %u entries; header %08x %08x %08x %08x", tag, wp, r(D + 0x1db), n, d(0), d(4), d(8), d(12));
++	for (uint32_t i = first; i < n && 16 + i * 16 + 16 <= 0x10010; i++) {
++		uint32_t o = 16 + i * 16;
++		LOG("hdmiout: %s trace %2u: code %08x tick %08x p0 %08x p1 %08x", tag, i, d(o), d(o + 4), d(o + 8), d(o + 12));
++	}
++	OSSafeReleaseNULL(m);
++}
++
++// Patch 0102: the VBIOS the Linux firmware gets in CW3. The Linux capture of 2026-12-17 (docs/porte-610m/linux-capture):
++// amdgpu's CW3 is byte for byte the VBIOS it fetched from VFCT (0xae00 bytes); the GOP's CW3 copy, which 0080-0093
++// handed to the Linux firmware, differs in 31000 of those bytes (the GOP changes it at run time). Every VBIOS
++// command then left trace code 0x16 here, while on Linux each one leaves 33/34 (start/end, p0 = sub type) and 0x16
++// never appears. ATY,bin_image is that VFCT image as installer/radeon610m.py rom changed it: PCIR device 1506 ->
++// 73ff, the PSP directory and vram_info tables appended with their master data table slots (0x16, 0x3c) pointing at
++// them, size (byte 2, PCIR +0x10) and checksum (byte 0x21) updated. Undone here: the original length is the first
++// appended table's offset rounded down to 512, the slots that point past it go back to 0, size, ID and checksum back.
++// Checked offline against the Linux capture: identical.
++uint8_t *cleanVbios(uint32_t &len) {
++	len = 0;
++	auto d = OSDynamicCast(OSData, gpuCopyProperty("ATY,bin_image"));
++	// 0103: the 0102 run found none: the PCI publish notifier that sets the GPU nub (mmio.cpp gGpuPci) did not give
++	// it. Look for the AMD display nub that carries the property in the registry instead.
++	if (!d) {
++		OSSafeReleaseNULL(d);
++		auto matching = IOService::serviceMatching("IOPCIDevice");
++		auto it = matching ? IOService::getMatchingServices(matching) : nullptr;
++		OSSafeReleaseNULL(matching);
++		while (auto svc = it ? OSDynamicCast(IOService, it->getNextObject()) : nullptr) {
++			auto vid = OSDynamicCast(OSData, svc->getProperty("vendor-id"));
++			if (!vid || vid->getLength() < 2 || *static_cast<const uint16_t *>(vid->getBytesNoCopy()) != 0x1002)
++				continue;
++			if (auto p = OSDynamicCast(OSData, svc->copyProperty("ATY,bin_image"))) {
++				d = p;
++				break;
++			} else {
++				OSSafeReleaseNULL(p);
++			}
++		}
++		OSSafeReleaseNULL(it);
++	}
++	auto rd16 = [](const uint8_t *b, uint32_t o) { return static_cast<uint32_t>(b[o] | b[o + 1] << 8); };
++	uint8_t *out = nullptr;
++	do {
++		if (!d || d->getLength() < 0x400 || d->getLength() > 0x20000)
++			break;
++		auto a = static_cast<const uint8_t *>(d->getBytesNoCopy());
++		uint32_t n = d->getLength(), romhdr = rd16(a, 0x48), pcir = rd16(a, 0x18);
++		if (a[0] != 0x55 || a[1] != 0xAA || romhdr + 0x22 > n || pcir + 0x18 > n || memcmp(a + romhdr + 4, "ATOM", 4) ||
++		    memcmp(a + pcir, "PCIR", 4))
++			break;
++		uint32_t mdt = rd16(a, romhdr + 0x20), orig = n;
++		if (mdt + 0x40 > n)
++			break;
++		static const uint32_t slots[] = {0x16, 0x3c};
++		for (uint32_t slot : slots) {
++			uint32_t o = rd16(a, mdt + slot);
++			if (o && (o & ~0x1FFu) < orig)
++				orig = o & ~0x1FFu;
++		}
++		if (orig < 0x400 || orig > n)
++			break;
++		out = static_cast<uint8_t *>(IOMalloc(orig));
++		if (!out)
++			break;
++		memcpy(out, a, orig);
++		for (uint32_t slot : slots)
++			if (rd16(out, mdt + slot) >= orig)
++				out[mdt + slot] = out[mdt + slot + 1] = 0;
++		out[2] = static_cast<uint8_t>(orig / 512);
++		out[pcir + 0x10] = static_cast<uint8_t>(orig / 512), out[pcir + 0x11] = 0;
++		if (rd16(out, pcir + 6) == 0x73ff)
++			out[pcir + 6] = 0x06, out[pcir + 7] = 0x15;
++		out[0x21] = 0;
++		uint8_t sum = 0;
++		for (uint32_t i = 0; i < orig; i++)
++			sum = static_cast<uint8_t>(sum + out[i]);
++		out[0x21] = static_cast<uint8_t>(-sum);
++		len = orig;
++	} while (false);
++	LOG("hdmiout: L: clean VBIOS from ATY,bin_image (%x bytes): %s", d ? d->getLength() : 0,
++	    out ? "rebuilt" : "NOT usable (no ATY,bin_image or not the installer's layout)");
++	if (out)
++		LOG("hdmiout: L: VBIOS %x bytes, header %02x %02x %02x, PCIR device %04x, checksum byte %02x", len, out[0], out[1], out[2],
++		    rd16(out, rd16(out, 0x18) + 6), out[0x21]);
++	OSSafeReleaseNULL(d);
++	return out;
++}
++
++int nvramHex(const char *key, uint32_t *out, int max);  // 0105, defined below
++uint32_t mirVal(uint32_t a);  // 0170, below
++// 0237: for the S3 wake. There the PSP's LOAD_IP_FW of this image stops the GFX side for good: the RLC's autoload never finishes, or the CP
++// hangs at its next microcode fetch (0227-0236); both read the TMR. At a boot the same load does no harm.
++// So: the image without the PSP, as dmub_dcn31_backdoor_load: code and data windows in plain VRAM (+C80000, 1 MB, free in the console
++// reservation; physical addresses, like the PSP's own), DMCUB_SEC_CNTL out of reset with MEM_UNIT_ID 0x20. The code is not encrypted.
++constexpr uint32_t SecCntl = D + 0x1ce, DirectVram = 0xC80000;
++bool dmubDirectLoad(const uint8_t *img) {
++	uint32_t len = *reinterpret_cast<const uint32_t *>(img + 0x14);  // 0x34710
++	constexpr uint32_t Data = 0x34800, Total = 0x100000;
++	volatile uint8_t *p;
++	IOMemoryMap *m = len <= Data ? carveMapRw(DirectVram, Total, &p) : nullptr;
++	if (!m)
++		return false;
++	for (uint32_t i = 0; i < Total; i += 4)
++		*reinterpret_cast<volatile uint32_t *>(p + i) = i < len ? *reinterpret_cast<const uint32_t *>(img + 0x100 + i) : 0;
++	carveFlush(p, Total);
++	OSSafeReleaseNULL(m);
++	uint64_t pa = (static_cast<uint64_t>(r(0x1260 + 0x16e7) & 0xFFFFFF) << 24) + DirectVram;
++	uint32_t sec = r(SecCntl);
++	w(SecCntl, sec | 1u << 16);
++	setCw(0, 0x60000000, pa, len - 1);
++	setCw(1, 0x61000000, pa + Data, Total - Data - 1);
++	w(SecCntl, (sec & ~0x13F00u) | 0x2000);
++	bool ok = r(CwOff) == static_cast<uint32_t>(pa) && r(CwOff + 1) == static_cast<uint32_t>(pa >> 32) && !(r(SecCntl) & 0x210000);
++	LOG("hdmiout: L: DMCUB image in plain VRAM +%x (%x bytes), SEC_CNTL %x -> %x: registers %s", DirectVram, len, sec, r(SecCntl),
++	    ok ? "took it" : "LOCKED");
++	return ok;
++}
++void dmubLoad() {
++	if (gLinuxDmub && !gDmubStuck) {
++		LOG("hdmiout: L: the Linux DMCUB firmware already runs (this boot)");
++		return;
++	}
++	if (gDmubStuck)  // 0082: a command hung the firmware; stop it and have the PSP load it again
++		LOG("hdmiout: L: DMCUB stopped answering earlier; reloading the firmware");
++	gLinuxDmub = false;
++	if (gTouched) {
++		LOG("hdmiout: L refused: pipe 1 is set up");
++		return;
++	}
++	uint64_t fbBase = (uint64_t)(r(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
++	const uint8_t *img = fw_apu_dmcub;
++	uint32_t isz = FW_SIZE(dmcub);
++	if (!fbBase || isz < 0x200 || memcmp(img + 0x10, "$PS1", 4)) {  // AMD's PSP header: 16-byte id, then "$PS1" at +0x10
++		LOG("hdmiout: L refused: FB base %llx, embedded DMCUB %x bytes, +0x10 = %02x%02x%02x%02x (want $PS1)", fbBase, isz, img[0x10],
++		    img[0x11], img[0x12], img[0x13]);
++		return;
++	}
++	// 3a: the VBIOS image in CW3's memory (the GOP's copy), before anything is stopped
++	volatile uint8_t *vb;
++	IOMemoryMap *vm = carveMapRw(Fw3, 0x20000, &vb);
++	if (!vm) {
++		LOG("hdmiout: L refused: CW3 memory (VRAM +%x) not mapped", Fw3);
++		return;
++	}
++	bool rom = vb[0] == 0x55 && vb[1] == 0xAA;
++	LOG("hdmiout: L: CW3 memory (VRAM +%x) starts %02x %02x %02x %02x (%s)", Fw3, vb[0], vb[1], vb[2], vb[3], rom ? "a VBIOS image" : "no VBIOS");
++	if (!rom) {
++		auto d = OSDynamicCast(OSData, gpuCopyProperty("ATY,bin_image"));
++		if (d && d->getLength() >= 0x200 && d->getLength() <= 0x20000) {
++			auto src = static_cast<const uint8_t *>(d->getBytesNoCopy());
++			for (uint32_t i = 0; i < d->getLength(); i++)
++				vb[i] = src[i];
++			LOG("hdmiout: L: copied ATY,bin_image (%x bytes) into CW3 memory", d->getLength());
++			rom = vb[0] == 0x55 && vb[1] == 0xAA;
++		} else {
++			LOG("hdmiout: L: no usable ATY,bin_image (%x bytes); the firmware gets no VBIOS", d ? d->getLength() : 0);
++		}
++		OSSafeReleaseNULL(d);
++	}
++	OSSafeReleaseNULL(vm);
++	cwLog("before");
++	gHdmiOutWrites = true;
++	gDmubLoadWrites = true;
++	do {
++		// 1
++		uint32_t tos = 0xFFFFFFFF;
++		uint64_t smc = 0;
++		int pr = 0;
++		if (gS3EdpWrites) {  // 0238: never the PSP here: a dark panel is better than a dead GPU
++			if (!dmubDirectLoad(img))
++				break;
++			tos = 0;
++		} else {
++			dmubResetForLoad(7);  // 0116: as amdgpu, the PSP's LOAD_IP_FW replaces the GOP's DMCUB, no stop of ours
++			cwLog("after stop");
++			// 2
++			pr = pspLoadIpFw(35, img, isz, &tos, &smc);
++		}
++		if (!gS3EdpWrites)
++			LOG("hdmiout: L: PSP LOAD_IP_FW DMUB (type 35, %x bytes via staging %llx): submit %d, TOS status %x", isz, smc, pr, tos);
++		cwLog("after PSP load");
++		if (pr != 0 || tos != 0) {
++			LOG("hdmiout: L stopped: the PSP did not load the image; DMCUB left in reset (reboot to get the GOP's back)");
++			break;
++		}
++		// 3. 0090: CW4-6 at VRAM +12 MB, inside the 16 MB console reservation ('fbrs', NdrvReserve) that only the
++		// 8 MB console (1080p: 0x7e9000 bytes) and the hardware cursor (+15 MB, 256 KB) use. 0089: in the PSP staging
++		// buffer (0087) slot [40] read 0000024e 040c2040 00000250 040c2040 ... right after we wrote our command there,
++		// and slot [80] other foreign data: HWLibs writes that buffer (register lists, np_fw save), so the firmware read
++		// garbage (trace 0x16, no effect, random hangs) and its replies were overwritten. The VBIOS-reserved 2 MB
++		// (0080-0086) is likely shared the same way (with the SMU / the GOP's leftovers). Pure memory, MC = FB base + off.
++		// 0102: everything as amdgpu leaves it (docs/porte-610m/linux-capture, A2), in the same 12 MB of the console
++		// reservation 0090 moved to: CW3 the clean VBIOS (0xae00), CW4 0x4000 = inbox 1 (DMCUB 0x64000000, 8 KB) +
++		// outbox 1 (0x64002000, 8 KB), CW5 + REGION5 the trace buffer (0x10040; outbox 0 = REGION5 + 0x10, 0x10030),
++		// CW6 the firmware state (0xae00), CW7 0xf8 (ABM's config, zero until an ABM INIT_CONFIG).
++		// SCRATCH14 = 0x80 (enable_dpia only). Not copied: DMCUB_INTERRUPT_ENABLE 0x800
++		// (an outbox-1 interrupt Apple's IH handler would not know).
++		constexpr uint32_t Vb = 0xC00000, Cw7 = 0xC50000;
++		Fw4 = 0xC10000, Fw5 = 0xC20000, Fw6 = 0xC40000;
++		uint32_t vbLen = 0;
++		uint8_t *vbImg = cleanVbios(vbLen);
++		bool z = zeroVram(Vb, 0x10000) && zeroVram(Fw4, 0x4000) && zeroVram(Fw5, 0x10100) && zeroVram(Fw6, 0xb000) && zeroVram(Cw7, 0x100);
++		bool vbOk = false;
++		if (vbImg) {
++			volatile uint8_t *vp;
++			IOMemoryMap *vmap = carveMapRw(Vb, vbLen, &vp);
++			if (vmap) {
++				for (uint32_t i = 0; i < vbLen; i++)
++					vp[i] = vbImg[i];
++				carveFlush(vp, vbLen);  // 0115
++				vbOk = vp[0] == 0x55 && vp[1] == 0xAA;
++				OSSafeReleaseNULL(vmap);
++			}
++			IOFree(vbImg, vbLen);
++		}
++		LOG("hdmiout: L: VBIOS at VRAM +%x (%x bytes) %s; mailbox +%x, trace +%x, fw state +%x, CW7 +%x", Vb, vbLen,
++		    vbOk ? "written" : "NOT written: CW3 falls back to the GOP's copy", Fw4, Fw5, Fw6, Cw7);
++		if (vbOk)
++			setCw(3, 0x63000000, fbBase + Vb, vbLen);
++		else
++			setCw(3, 0x63000000, fbBase + Fw3, 0x20000);
++		setCw(4, 0x64000000, fbBase + Fw4, 0x4000);
++		setCw(5, 0x65000000, fbBase + Fw5, 0x10040);
++		w(D + 0x198, static_cast<uint32_t>(fbBase + Fw5));  // REGION5 = trace buffer
++		w(D + 0x199, static_cast<uint32_t>((fbBase + Fw5) >> 32));
++		w(D + 0x1a2, (0x10040 - 1) | 0x80000000u);
++		setCw(6, 0x66000000, fbBase + Fw6, 0xae00);
++		setCw(7, 0x67000000, fbBase + Cw7, 0xf8);
++		// 0116: REGION4 stays as the GOP set it, as amdgpu leaves it: that is what made the firmware find its PHYs and run
++		// commands. Inbox 1 is in CW4.
++		w(Inbox1Base, 0x64000000u);
++		w(Inbox1Size, 0x2000);
++		w(Inbox1Wptr, 0);
++		w(Inbox1Rptr, 0);
++		w(D + 0x1dc, 0x64002000u);  // outbox 1
++		w(D + 0x1dd, 0x2000);
++		w(D + 0x1de, 0);
++		w(D + 0x1df, 0);
++		w(D + 0x1d8, 0xA0000000u + 16);  // outbox 0: REGION5 + TRACE_BUFFER_ENTRY_OFFSET
++		w(D + 0x1d9, 0x10040 - 16);
++		// 4. dmub_dcn31_enable_dmub_boot_options as amdgpu set it on this laptop: enable_dpia (bit 7) only. 0229: at the S3
++		// wake also z10_disable (bit 6): there the panel is off, and the 680M's firmware then powered DCIO down (dmub.cpp).
++		w(D + 0x1f1, 1u << 7 | (gS3EdpWrites ? 1u << 6 : 0));
++		cwLog("before release");
++		LOG("hdmiout: L: windows set (VRAM zeroed %s, VBIOS %s)", z ? "ok" : "NOT ALL", rom ? "in CW3" : "missing");
++		// 5
++		w(D + 0x342, r(D + 0x342) & ~0x100u);
++		w(DmcubCntl, r(DmcubCntl) | 1u << 16 | 1u << 19);
++		w(D + 0x200, r(D + 0x200) & ~1u);
++		IOSleep(5);
++		// 0085: no VBIOSSMC messages here any more. 0080-0084 sent DisallowZstatesEntry (0x16, unknown on this SMU:
++		// 0xfe) and SetDisplayIdleOptimizations(0) 5 ms after the release, while the firmware starts and may use
++		// the same mailbox; vbiosSmcSend clears the response register first. Linux sends neither at this point,
++		// and the firmware hung at random points in 0081 and 0084.
++		LOG("hdmiout: L: released; after 5 ms SCRATCH0 %x", r(DmcubScratch0));
++		// 6
++		uint32_t ms = 0;
++		while ((r(DmcubScratch0) & 3) != 3 && ms < 1000) {
++			IOSleep(1);
++			ms++;
++		}
++		cwLog("after release");
++		if ((r(DmcubScratch0) & 3) != 3) {
++			LOG("hdmiout: L: firmware NOT ready after %u ms (SCRATCH0 %x, want dal_fw + mailbox_rdy = 3)", ms, r(DmcubScratch0));
++			break;
++		}
++		gLinuxDmub = true;
++		gDmubStuck = false;
++		gLinuxAt = mach_absolute_time();  // 0086
++		LOG("hdmiout: L: Linux DMCUB firmware ready after %u ms (SCRATCH0 %x)", ms, r(DmcubScratch0));
++		fwVersionGpint("L");  // 0083: the Linux blob is 06001900
++		fwDiag("L");          // 0085
++	} while (false);
++	gDmubLoadWrites = false;
++	gHdmiOutWrites = false;
++	if (gLinuxDmub) {
++		Ring rg;
++		if (ringMap(rg, true)) {
++			gHdmiOutWrites = true;
++			// 0102: as amdgpu sends them (linux-capture B1 inbox): QUERY_FEATURE_CAPS = type 6, no flag, payload 14
++			// bytes, the firmware writes the caps back into the slot; then a query that changes nothing,
++			// VBIOS TRANSMITTER_QUERY_DP_ALT (type 0x80, sub 26, payload 4: PHY 2, 01, 01), which on Linux leaves trace
++			// 33 (p0 = 26) ... 34 (p0 = 26).
++			uint32_t c[16] = {0x0e000006}, rep[16] = {};
++			if (cmd(rg, c, rep, "QUERY_FEATURE_CAPS"))
++				LOG("hdmiout: L: feature caps slot %08x %08x %08x %08x %08x (Linux: 0e000006 00100002 ...)", rep[0], rep[1], rep[2],
++				    rep[3], rep[4]);
++			uint32_t q[16] = {0x04001a80, 0x00010102}, qrep[16] = {};
++			if (cmd(rg, q, qrep, "VBIOS TRANSMITTER_QUERY_DP_ALT PHY 2"))
++				LOG("hdmiout: L: DP alt query slot %08x %08x %08x", qrep[0], qrep[1], qrep[2]);
++			gHdmiOutWrites = false;
++			ringUnmap(rg);
++		}
++	}
++	census("after L");
++}
++
++// Patch 0086: watch the Linux firmware while it runs. 0081/0084/0085: it stops answering on its own, at random
++// (right after start, 5 s, minutes). Every poll (500 ms): drain OUTBOX1 (64-byte notifications in CW4 after inbox 1,
++// which Linux reads from its outbox interrupt and we never did: log the first dwords, RPTR = WPTR), then a GPINT
++// GET_FW_VERSION with a 2 ms limit. The first time it is not acked: log how long after L, the HDMI HPD sense, fwDiag
++// and the trace buffer once, mark the firmware stuck (h refuses; L reloads) and stop pinging.
++uint32_t gOutbox1Seen;
++void outbox1Drain() {
++	uint32_t wp = r(D + 0x1de), rp = r(D + 0x1df), size = r(D + 0x1dd);
++	if (wp == rp || !size || size > 0xE000 || (wp & 63) || (rp & 63))
++		return;
++	volatile uint8_t *p;
++	IOMemoryMap *m = carveMapRw(Fw4 + 0x2000, size, &p);
++	if (!m)
++		return;
++	for (uint32_t o = rp, k = 0; o != wp && k < 8; o = (o + 64) % size, k++) {
++		auto d = [p, o](uint32_t i) { return *reinterpret_cast<volatile uint32_t *>(p + o + i * 4); };
++		LOG("hdmiout: outbox1 #%u [%x]: %08x %08x %08x %08x %08x %08x", gOutbox1Seen + k, o, d(0), d(1), d(2), d(3), d(4), d(5));
++	}
++	gOutbox1Seen += ((wp + size - rp) % size) / 64;
++	OSSafeReleaseNULL(m);
++	gDmubLoadWrites = true;
++	w(D + 0x1df, wp);
++	gDmubLoadWrites = false;
++}
++void fwWatch() {
++	if (!gLinuxDmub || gDmubStuck)
++		return;
++	outbox1Drain();
++	gDmubLoadWrites = true;
++	w(D + 0x1f8, 1u << 28 | 1u << 16);
++	uint32_t us = 0;
++	while ((r(D + 0x1f8) >> 28) && us < 2000) {
++		IODelay(10);
++		us += 10;
++	}
++	bool ack = !(r(D + 0x1f8) >> 28);
++	w(D + 0x1f8, 0);
++	gDmubLoadWrites = false;
++	if (ack)
++		return;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - gLinuxAt, &ns);
++	uint32_t sense = 0;
++	for (uint32_t i = 0; i < 5; i++)
++		sense |= ((r(0x53d4 + 8 * i) >> 1) & 1) << i;
++	LOG("hdmiout: watch: the Linux firmware stopped answering GPINT %llu ms after L (HPD sense HPD0-4 %x, OTG1 CONTROL %x)", ns / 1000000,
++	    sense, r(OtgControl));
++	fwDiag("watch");
++	fwTrace("watch");
++	gDmubStuck = true;
++}
++
++struct Timing {
++	uint32_t pclk;  // kHz
++	uint32_t hA, hB, hFp, hSw, vA, vB, vFp, vSw;
++	bool hPos, vPos, interlaced;
++};
++// The EDID's first detailed timing (the preferred mode), over DDC2 (patch 0074).
++bool edidTiming(Timing &t) {
++	uint8_t e[128];
++	const char *why = nullptr;
++	if (!ddc::readEdid(0, e, 128, why)) {
++		LOG("hdmiout: EDID not read: %s", why);
++		return false;
++	}
++	int sum = 0;
++	for (int i = 0; i < 128; i++)
++		sum += e[i];
++	const uint8_t *d = e + 54;
++	auto b = [d](int i) { return static_cast<uint32_t>(d[i]); };
++	t.pclk = (b(0) | b(1) << 8) * 10;
++	t.hA = b(2) | (b(4) & 0xf0) << 4, t.hB = b(3) | (b(4) & 0x0f) << 8;
++	t.vA = b(5) | (b(7) & 0xf0) << 4, t.vB = b(6) | (b(7) & 0x0f) << 8;
++	t.hFp = b(8) | (b(11) & 0xc0) << 2, t.hSw = b(9) | (b(11) & 0x30) << 4;
++	t.vFp = (b(10) >> 4) | (b(11) & 0x0c) << 2, t.vSw = (b(10) & 0x0f) | (b(11) & 0x03) << 4;
++	t.interlaced = d[17] & 0x80;
++	t.hPos = (d[17] & 0x18) == 0x18 && (d[17] & 0x02);
++	t.vPos = (d[17] & 0x18) == 0x18 && (d[17] & 0x04);
++	LOG("hdmiout: EDID checksum %s; preferred %ux%u%s pclk %u kHz, h fp %u sync %u blank %u (%c), v fp %u sync %u blank %u (%c)",
++	    (sum & 0xff) ? "BAD" : "ok", t.hA, t.vA, t.interlaced ? "i" : "", t.pclk, t.hFp, t.hSw, t.hB, t.hPos ? '+' : '-', t.vFp, t.vSw,
++	    t.vB, t.vPos ? '+' : '-');
++	return !(sum & 0xff) && t.pclk && t.hA && t.vA && t.hFp + t.hSw < t.hB && t.vFp + t.vSw < t.vB;
++}
++
++// gLit, gTouched: defined before dmubLoad (0080), which refuses while pipe 1 is set up
++constexpr uint32_t HdmiMode = 3;  // ATOM encoder mode
++uint32_t gRate1, gDto1Phase, gDto1Mod, gDigFe, gDigBe;  // as found before the first enable
++
++// Steps of one enable, logged; stops at the first failure and leaves what is lit for `0` to undo.
++void enable() {
++	if (gTouched) {
++		LOG("hdmiout: pipe 1 already %s", gLit ? "lit" : "half set up");
++		return;
++	}
++	Timing t;
++	if (!((r(Hpd1Status) >> 1) & 1)) {
++		LOG("hdmiout: refused: HPD1 sense is 0 (no HDMI sink)");
++		return;
++	}
++	if ((r(OtgControl) & 1) || ((r(DigBe) >> 8) & 0x7F)) {
++		LOG("hdmiout: refused: OTG1 already enabled or DIG1 BE already has a front end");
++		return;
++	}
++	if (!edidTiming(t))
++		return;
++	if (t.interlaced || t.pclk > 165000) {
++		LOG("hdmiout: refused: %s (this step drives single-link TMDS up to 165 MHz, no scrambling)",
++		    t.interlaced ? "interlaced preferred mode" : "pixel clock over 165 MHz");
++		return;
++	}
++	Ring rg;
++	if (!ringMap(rg, false))
++		return;
++	gHdmiOutWrites = true;
++	gTouched = true;
++	gRate1 = r(Rate1), gDto1Phase = r(Rate1 + 1), gDto1Mod = r(Rate1 + 2), gDigFe = r(DigFe), gDigBe = r(DigBe);
++	uint32_t hT = t.hA + t.hB, vT = t.vA + t.vB;
++	do {
++		// 0116: no TRANSMITTER_CONTROL INIT first: Linux's DMUB trace never shows one.
++		// 1. OTG1's pixel clock on DP DTO1 (same modulo as the eDP's DTO0 = DPREFCLK), then the ODM1 and OTG1
++		// clocks (optc1_enable_optc_clock). The firmware moves OTG1 to PHY PLL B in SET_PIXEL_CLOCK.
++		uint32_t mod = r(Rate0 + 2) ? r(Rate0 + 2) : 600000000u;
++		w(Rate1 + 1, t.pclk * 1000);
++		w(Rate1 + 2, mod);
++		upd(Rate1, 0x10 | 0x1000, 0x10 | (r(Rate0) & 0x1000));  // DP_DTO1_ENABLE, PIPE1_DTO_SRC_SEL as OTG0's
++		bool dto = waitBits(Rate1, 0x80, 0x80, 10);
++		upd(OdmClock, 3, 3);  // OPTC_INPUT_CLK_GATE_DIS | _EN
++		bool odm = waitBits(OdmClock, 4, 4, 10);
++		upd(OtgClock, 3, 3);  // OTG_CLOCK_EN | _GATE_DIS
++		bool otg = waitBits(OtgClock, 0x100, 0x100, 10);
++		LOG("hdmiout: 1 OTG1 clock on DP DTO1 %u/%u: PIXEL_RATE %x (dto %s), ODM1 CLK %x (%s), OTG1 CLOCK %x (%s)", t.pclk * 1000, mod,
++		    r(Rate1), dto ? "on" : "NOT on", r(OdmClock), odm ? "on" : "NOT on", r(OtgClock), otg ? "on" : "NOT on");
++		if (!dto || !otg)
++			break;
++		// 2. SET_PIXEL_CLOCK v1.7 (dcn31_program_pix_clk -> dce112 path for TMDS: PIPE1_DTO_SRC_SEL 0 first).
++		upd(Rate1, 0x1000, 0);
++		uint32_t pc[16] = {0x10000280, t.pclk * 10, 21u | 0x1Eu << 8 | HdmiMode << 16, 1};  // PLL1, UNIPHY, mode, misc 0; CRTC2, 24 bpp
++		bool ok = cmd(rg, pc, nullptr, "VBIOS SET_PIXEL_CLOCK");
++		LOG("hdmiout: 2 after SET_PIXEL_CLOCK: PIXEL_RATE %x DTO %u/%u, OTG1 CLOCK %x", r(Rate1), r(Rate1 + 1), r(Rate1 + 2), r(OtgClock));
++		if (!ok)
++			break;
++		// 0081: for TMDS the driver, not the firmware, takes OTG1 off its DP DTO once the PHY PLL is set
++		// (dccg31_set_dp_dto with a non-DP signal: DP_DTO_ENABLE 0, PIPE_DTO_SRC_SEL 0); OTG1 then runs on
++		// PHY PLL B. 0080's PIXEL_RATE 8000c090 after the command was this step missing, not a sign the
++		// firmware ignored it. Whether OTG1 counts frames in step 5 now tells whether the PLL runs.
++		upd(Rate1, 0x1010, 0);
++		IOSleep(1);
++		LOG("hdmiout: 2b DP DTO1 off (TMDS): PIXEL_RATE %x, OTG1 CLOCK %x", r(Rate1), r(OtgClock));
++		// 3. OTG1 timing (optc1_program_timing / set_vtg_params / program_global_sync); TMDS: start point 0.
++		uint32_t hBs = hT - t.hFp, hBe = hBs - t.hA, vBs = vT - t.vFp, vBe = vBs - t.vA;
++		uint32_t vstartup = r(OtgVStartup - Otg0Offset) & 0x3FF;
++		if (!vstartup || vstartup > vBe)
++			vstartup = vBe;
++		w(OtgHTotal, hT - 1);
++		w(OtgHSync, t.hSw << 16);
++		w(OtgHBlank, hBs | hBe << 16);
++		upd(OtgHSyncCntl, 1, t.hPos ? 0 : 1);
++		w(OtgVTotal, vT - 1);
++		w(OtgVTotalMin, vT - 1);
++		w(OtgVTotalMax, vT - 1);
++		w(OtgVSync, t.vSw << 16);
++		w(OtgVBlank, vBs | vBe << 16);
++		upd(OtgVSyncCntl, 1, t.vPos ? 0 : 1);
++		upd(OtgInterlace, 1, 0);
++		upd(Vtg1, 0x80000000u, 0);  // VTG1_ENABLE 0 before VCOUNT_INIT
++		upd(OtgControl, 0x3000, 0);  // START_POINT_CNTL 0, FIELD_NUMBER_CNTL 0
++		upd(OtgHTiming, 3, 0);
++		upd(OdmFormat, 3, 0);  // RGB
++		w(OtgVStartup, vstartup);
++		w(OtgVUpdate, mirVal(OtgVUpdate - Otg0Offset));  // 0171: the unscaled ones, also while the panel is scaled
++		w(OtgVReady, mirVal(OtgVReady - Otg0Offset));
++		upd(Vtg1, 0x7FFFFFFF, vBs << 16);  // VTG1_FP2 0 (vstartup <= blank end), VCOUNT_INIT = blank start
++		LOG("hdmiout: 3 OTG1 timing: H_TOTAL %x BLANK %x SYNC %x/%x V_TOTAL %x BLANK %x SYNC %x/%x; VSTARTUP %x VUPDATE %x VREADY %x VTG1 %x",
++		    r(OtgHTotal), r(OtgHBlank), r(OtgHSync), r(OtgHSyncCntl), r(OtgVTotal), r(OtgVBlank), r(OtgVSync), r(OtgVSyncCntl),
++		    r(OtgVStartup), r(OtgVUpdate), r(OtgVReady), r(Vtg1));
++		// 4. OPP1 pipe clock, DPG colour squares (opp2_set_disp_pattern_generator: RGB, VESA, 8 bpc, 6/6).
++		upd(OppPipe, 1, 1);
++		bool opp = waitBits(OppPipe, 2, 2, 10);
++		upd(Fmt422, 1, 0);
++		w(DpgDim, t.hA << 16 | t.vA);
++		w(DpgOffset, 0);
++		w(DpgControl, 1 | 0 << 4 | 0 << 8 | 1 << 12 | 6 << 16 | 6 << 20);
++		LOG("hdmiout: 4 OPP1 PIPE %x (%s), DPG %x dim %x", r(OppPipe), opp ? "clock on" : "clock NOT on", r(DpgControl), r(DpgDim));
++		// 5. optc31_enable_crtc: ODM1 segment 0 = OPP1, VTG1 on, OTG1 on (disable point 2).
++		upd(OdmSrc, 0x000F0003, 1 << 16);
++		upd(Vtg1, 0x80000000u, 0x80000000u);
++		upd(OtgControl, 0x301, 0x201);
++		uint32_t f0 = r(OtgFrames);
++		IOSleep(100);
++		uint32_t f1 = r(OtgFrames);
++		LOG("hdmiout: 5 OTG1 on: CONTROL %x STATUS %x POS %x, %u frames in 100 ms; ODM1 SRC %x", r(OtgControl), r(OtgStatus), r(OtgPos),
++		    (f1 - f0) & 0xFFFFFF, r(OdmSrc));
++		if (f1 == f0)
++			break;
++		// 6. DIG1 FE <- OTG1 (dig_connect_to_otg), BE mode + HPD (link_encoder setup, hpd_initialize),
++		// stereo sync gated (setup_stereo_sync), then DIGX_ENCODER_CONTROL STREAM_SETUP (hdmi/dvi_set_stream_attribute).
++		upd(DigFe, 0x7, 1);
++		upd(DigFe, 0x170, 1 << 4 | 1 << 8);
++		upd(DigBe, 0x70070000u, HdmiMode << 16 | 1u << 28);
++		// dig_encoder_stream_setup_parameters_v1_5: digid, action, digmode, lanenum; pclk_10khz; bitpercolor
++		// (0081: PANEL_8BIT_PER_COLOR = 2, as encoder_control_digx_v1_5 sets for COLOR_DEPTH_888; 0075-0080 sent 0)
++		uint32_t ec[16] = {0x0c000080, 1u | 0x0Fu << 8 | HdmiMode << 16 | 4u << 24, t.pclk / 10, 2};  // DIG1, STREAM_SETUP, 4 lanes, 8 bpc
++		ok = cmd(rg, ec, nullptr, "VBIOS DIGX_ENCODER_CONTROL STREAM_SETUP");
++		// 0083: what enc3_stream_encoder_hdmi_set_stream_attribute does itself when Linux skips the VBIOS table
++		// (debug.avoid_vbios_exec_table): DIG_CLOCK_PATTERN 0x1F ("default value 0x63 does not work"), then
++		// DIG_START 1 -> 0 to reset the DIG FIFO. The firmware's STREAM_SETUP left CLOCK_PATTERN at 0x63.
++		upd(DigClkPat, 0x3FF, 0x1F);
++		upd(DigFe, 0x400, 0x400);
++		IODelay(1);
++		upd(DigFe, 0x400, 0);
++		IODelay(1);
++		upd(DigFe, 0xD0000000u, 0);  // TMDS_PIXEL_ENCODING 4:4:4, TMDS_COLOR_FORMAT 0
++		upd(HdmiControl, 0x3100001F, 0x1 | 0x8 | 0x10);  // KEEPOUT, NO_EXTRA_NULL, PACKET_GEN_VERSION; no deep colour/scramble
++		upd(HdmiVbi, 0x1031, 0x31);                      // NULL_SEND, GC_SEND, GC_CONT; no ACP
++		upd(HdmiGc, 1, 0);                               // AVMUTE off
++		LOG("hdmiout: 6 DIG1 FE %x BE %x CLKPAT %x HDMI_CONTROL %x VBI %x", r(DigFe), r(DigBe), r(DigClkPat), r(HdmiControl), r(HdmiVbi));
++		if (!ok)
++			break;
++		// 7. enable_link_hdmi: BE <- FE1 (connect_dig_be_to_fe), then TRANSMITTER ENABLE (UNIPHY B, 4 lanes,
++		// symclk = pixel clock at 24 bpp, HPD2, DIG FE left to the register path as on every DCE11+ ASIC).
++		upd(DigBe, 0x7F00, 1u << 9);
++		// dig_transmitter_control_parameters_v1_7: phyid, action, digmode, lanenum; symclk_10khz; hpdsel, digfe_sel,
++		// connobj_id, HPO_instance. 0081: digfe_sel = DIGB (2, dig_encoder_sel_to_atom) and connobj_id = HDMI
++		// type A (0x0c, the VBIOS path 1 connector 0x330c); 0075-0080 sent both 0, so no front end was named.
++		uint32_t tc[16] = {0x3c000180, 1u | 1u << 8 | HdmiMode << 16 | 4u << 24, t.pclk / 10, 2u | 2u << 8 | 0x0Cu << 16};
++		ok = cmd(rg, tc, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL ENABLE");
++		upd(DigBe, 0x70000, HdmiMode << 16);  // link_set_dpms_on sets the mode again after enable_link
++		gLit = true;
++		IOSleep(200);
++		clkLog("7 after TRANSMITTER ENABLE");
++		otgRate("7");
++		LOG("hdmiout: 7 lit: %s", ok ? "transmitter enabled" : "transmitter command NOT consumed");
++	} while (false);
++	census("after enable");
++	if (!gLit)
++		LOG("hdmiout: stopped before the transmitter");
++	gHdmiOutWrites = false;
++	ringUnmap(rg);
++}
++
++// Undo, in Linux's disable order: transmitter DISABLE (dcn10_link_encoder_disable_output), BE/FE apart,
++// DPG off, optc31_disable_crtc, clocks off, DCCG back as found. PHY PLL B is left to the firmware
++// (the 680M notes: PLL power-down commands hung it).
++// MirHubp: 89 registers, pipe 1 = pipe 0 + 0xdc (generated from dcn_3_1_6_offset.h)
++static const uint16_t MirHubp[] = {
++	0x3aa5, 0x3aa6, 0x3aa7, 0x3aa9, 0x3aaa, 0x3aab, 0x3aac, 0x3aad, 0x3aae, 0x3aaf, 0x3ab0, 0x3ab1,
++	0x3ab2, 0x3ab5, 0x3ac7, 0x3ac8, 0x3aca, 0x3acb, 0x3acc, 0x3acd, 0x3ace, 0x3acf, 0x3ad0, 0x3ad1,
++	0x3ad2, 0x3ad3, 0x3ad4, 0x3ad5, 0x3ad6, 0x3ad7, 0x3ad8, 0x3ad9, 0x3ada, 0x3ae0, 0x3ae9, 0x3aea,
++	0x3aeb, 0x3aec, 0x3aed, 0x3aee, 0x3aef, 0x3af0, 0x3af1, 0x3af2, 0x3af3, 0x3af5, 0x3af6, 0x3b03,
++	0x3b04, 0x3b05, 0x3b06, 0x3b07, 0x3b08, 0x3b09, 0x3b0a, 0x3b0b, 0x3b0c, 0x3b0d, 0x3b0e, 0x3b0f,
++	0x3b10, 0x3b11, 0x3b12, 0x3b13, 0x3b14, 0x3b15, 0x3b16, 0x3b17, 0x3b18, 0x3b19, 0x3b1a, 0x3b1b,
++	0x3b1c, 0x3b1d, 0x3b1e, 0x3b1f, 0x3b23, 0x3b24, 0x3b25, 0x3b26, 0x3b27, 0x3b28, 0x3b2c, 0x3b2d,
++	0x3b2f, 0x3b30, 0x3b31, 0x3b32, 0x3b33,
++};
++// MirDpp: 300 registers, pipe 1 = pipe 0 + 0x16b (generated from dcn_3_1_6_offset.h)
++static const uint16_t MirDpp[] = {
++	0x4185, 0x4186, 0x418a, 0x418f, 0x4190, 0x4191, 0x4192, 0x4193, 0x4194, 0x4195, 0x4196, 0x4197,
++	0x4198, 0x4199, 0x419a, 0x419b, 0x419d, 0x419e, 0x419f, 0x41a0, 0x41a1, 0x41a2, 0x41a3, 0x41a4,
++	0x41a5, 0x41a6, 0x41a7, 0x41a8, 0x41a9, 0x41aa, 0x41ab, 0x41ac, 0x41ad, 0x41ae, 0x41b9, 0x41bb,
++	0x41bc, 0x41bd, 0x41be, 0x41bf, 0x41c0, 0x41c1, 0x41c2, 0x41c3, 0x41c4, 0x41c5, 0x41c6, 0x41c7,
++	0x41c8, 0x41c9, 0x41ca, 0x41cb, 0x41cc, 0x41cd, 0x41ce, 0x41d1, 0x41d2, 0x41d3, 0x41d4, 0x41d5,
++	0x41d7, 0x41d9, 0x41da, 0x41e0, 0x41e1, 0x41e2, 0x41e3, 0x41e4, 0x41e5, 0x41e6, 0x41e7, 0x41e8,
++	0x41e9, 0x41ea, 0x41eb, 0x41ec, 0x41ed, 0x41ee, 0x41ef, 0x41f0, 0x41f1, 0x41f2, 0x41f3, 0x41f4,
++	0x41f5, 0x41f6, 0x41f7, 0x41f8, 0x41f9, 0x41fa, 0x41fb, 0x41fc, 0x41fd, 0x4200, 0x4201, 0x4202,
++	0x4203, 0x4204, 0x4205, 0x4206, 0x4207, 0x4208, 0x4209, 0x420a, 0x420b, 0x420c, 0x420d, 0x420e,
++	0x420f, 0x4210, 0x4211, 0x4212, 0x4213, 0x4214, 0x4215, 0x4216, 0x4217, 0x4218, 0x4219, 0x421a,
++	0x421b, 0x421c, 0x421d, 0x421e, 0x421f, 0x4220, 0x4221, 0x4222, 0x4223, 0x4224, 0x4225, 0x4226,
++	0x4227, 0x4228, 0x4229, 0x422a, 0x422b, 0x422c, 0x422d, 0x422e, 0x422f, 0x4230, 0x4231, 0x4232,
++	0x4233, 0x4234, 0x4235, 0x4236, 0x4237, 0x4238, 0x4239, 0x423a, 0x423b, 0x423c, 0x423d, 0x423e,
++	0x423f, 0x4240, 0x4241, 0x4242, 0x4243, 0x4244, 0x4245, 0x4246, 0x4247, 0x424a, 0x424b, 0x424c,
++	0x424d, 0x424e, 0x424f, 0x4250, 0x4251, 0x4252, 0x4253, 0x4254, 0x4255, 0x4256, 0x4257, 0x4258,
++	0x4259, 0x425a, 0x425b, 0x425c, 0x425d, 0x425e, 0x425f, 0x4260, 0x4261, 0x4262, 0x4263, 0x4264,
++	0x4265, 0x4266, 0x4267, 0x4268, 0x4269, 0x426a, 0x426b, 0x426c, 0x426d, 0x426e, 0x426f, 0x4270,
++	0x4271, 0x4272, 0x4273, 0x4274, 0x4275, 0x4276, 0x4277, 0x4278, 0x4279, 0x427a, 0x427b, 0x427c,
++	0x427d, 0x427e, 0x427f, 0x4280, 0x4281, 0x4282, 0x4283, 0x4284, 0x4285, 0x4286, 0x4287, 0x4288,
++	0x4289, 0x428a, 0x428b, 0x428c, 0x428d, 0x428e, 0x428f, 0x4290, 0x4291, 0x4292, 0x4295, 0x4296,
++	0x4297, 0x4298, 0x4299, 0x429a, 0x429b, 0x429c, 0x429f, 0x42a0, 0x42a1, 0x42a2, 0x42a3, 0x42a4,
++	0x42a5, 0x42a6, 0x42a7, 0x42a8, 0x42a9, 0x42aa, 0x42ab, 0x42ac, 0x42ad, 0x42ae, 0x42af, 0x42b0,
++	0x42b1, 0x42b2, 0x42b3, 0x42b4, 0x42b5, 0x42b6, 0x42b7, 0x42b8, 0x42b9, 0x42ba, 0x42bb, 0x42bc,
++	0x42bd, 0x42be, 0x42bf, 0x42c0, 0x42c1, 0x42c2, 0x42c3, 0x42c4, 0x42c5, 0x42c6, 0x42c7, 0x42c8,
++	0x42c9, 0x42ca, 0x42cb, 0x42cc, 0x42cd, 0x42ce, 0x42d0, 0x42d4, 0x42d5, 0x42d6, 0x42d7, 0x42d8,
++};
++
++// Patch 0117: pipe 1 = a copy of pipe 0, so the HDMI port shows the eDP's picture
++// (the panel and the monitor are both 1920x1080 here). As Linux has pipe 1 when it drives both (linux-capture C3:
++// pipe 1 differs from pipe 0 only in the surface, the DLG/TTU timing values, the cursor, DCHUBP_CNTL's VTG_SEL,
++// MPCC1 = DPP1 -> OPP1, MPC_OUT1_MUX = MPCC1, and a DET segment allocation of its own). Pipe 0 is only read.
++// gopfb's flip then writes the same surface into HUBP1 (gHdmiMirror). DPP0's colour path is bypassed on macOS
++// (CM_CONTROL 1), so no LUT has to be copied; DPPCLK1's DTO already runs (DPPCLK_DTO_CTRL 0x1111).
++// 0244: S3 with the HDMI display lit. Pipe 1 stayed set up, so the wake's dmubLoad refused ("pipe 1 is set up") and the panel stayed
++// dark, and hotplug worked on dead hardware meanwhile. So the hotplug thread takes the display down at the sleep entry, before the GPU
++// goes, and does nothing more until the wake is done; then macOS hears of the unplug and hotplug lights the display again.
++volatile bool gSleep, gSleepAck;
++bool gSleepFb1;  // fb1 went offline for the sleep, macOS not told yet
++void unmirror(const char *why) {
++	if (!gHdmiMirror && !gFb1Online)
++		return;
++	bool wasFb1 = gFb1Online;
++	gFb1Online = false;  // 0119: fb1 offline first (no more flips into HUBP1)
++	OSSynchronizeIO();
++	for (int i = 0; i < 500 && (gopfb::gH1In || gopfb::gCur1In); i++)  // 0176, 0177
++		IODelay(10);
++	gHdmiMirror = false;
++	if (wasFb1 && gSleep)
++		gSleepFb1 = true;
++	else if (wasFb1)
++		gopfb::fb1Connect();
++	gMirrorWrites = true;
++	upd(0x3b8f, 1, 1);           // HUBP1 blank
++	w(0x9584, (r(0x9584) & ~0xfu) | 0xf);  // MPC_OUT1 from no MPCC
++	w(0x9020, 0xf);              // MPCC1 top: none
++	w(0x9022, 0xf);
++	upd(0x3b90, 1, 0);           // HUBP1 clock off
++	upd(0x42f0, 0x10, 0);        // DPP1 clock off
++	w(0x398d, 0);                // DET1 back to 0 segments
++	gMirrorWrites = false;
++	LOG("hdmiout: mirror off (%s)", why);
++}
++// Patch 0171: pipe 1's own DLG / TTU timing. HUBPREQ counts the lines itself, from the timing it is told, and 0117 copied
++// the eDP's: its picture starts at line 46, the monitor's at line 41, so the first lines came too late and stayed black (the
++// menu bar cut off at the top). Linux (linux-capture C3, both displays lit) has the monitor's own values in pipe 1, and they
++// follow from pipe 0's: the blank ends and starts are OTG1's, times per line scale with the line time, times per request and
++// per pixel with the pixel clock. VSTARTUP and the prefetch, counted in lines, stay pipe 0's.
++struct DlgTiming {
++	bool ok;
++	uint32_t hT0, hT1, hBe1, vBs1, vBe1, p0, p1, dim0;
++};
++uint32_t dlgPipe1(const DlgTiming &t, uint32_t a, uint32_t v) {
++	if (!t.ok)
++		return v;
++	auto pix = [&](uint32_t x) { return static_cast<uint32_t>((static_cast<uint64_t>(x) * t.p0 + t.p1 / 2) / t.p1); };
++	auto line = [&](uint32_t x) {
++		uint64_t d = static_cast<uint64_t>(t.hT0) * t.p1;
++		return static_cast<uint32_t>((static_cast<uint64_t>(x) * t.hT1 * t.p0 + d / 2) / d);
++	};
++	switch (a) {
++		case 0x3b04:  // BLANK_OFFSET_0: REFCYC_H_BLANK_END 12:0 (reference clocks), DLG_V_BLANK_END 30:16
++			return t.vBe1 << 16 | (pix(static_cast<uint32_t>(static_cast<uint64_t>(t.hBe1) * t.dim0 / t.hT0)) >> 8 & 0x1fff);
++		case 0x3b05:  // BLANK_OFFSET_1: MIN_DST_Y_NEXT_START, quarter lines
++			return t.vBs1 << 2;
++		case 0x3b06:  // DST_DIMENSIONS: REFCYC_PER_HTOTAL
++		case 0x3b0b: case 0x3b0c: case 0x3b0d: case 0x3b0e:  // VBLANK_PARAMETERS_1-4: per PTE / meta chunk group
++		case 0x3b13: case 0x3b15: case 0x3b17: case 0x3b19:  // NOM_PARAMETERS_1/3/5/7
++			return line(v);
++		case 0x3aea:  // DCN_TTU_QOS_WM: the high level is four lines
++			return line(v >> 16) << 16 | (v & 0xffff);
++		case 0x3aec: case 0x3aed: case 0x3aee: case 0x3aef: case 0x3af0: case 0x3af1:  // TTU: REFCYC_PER_REQ_DELIVERY(_PRE) 22:0
++			return (v & ~0x7fffffu) | (pix(v & 0x7fffff) & 0x7fffff);
++		case 0x3b1a: case 0x3b1b:  // PER_LINE_DELIVERY(_PRE): luma 12:0, chroma 28:16
++			return pix(v >> 16 & 0x1fff) << 16 | pix(v & 0x1fff);
++		case 0x3b1d:  // REF_FREQ_TO_PIX_FREQ
++			return pix(v);
++	}
++	return v;
++}
++// 0170: what pipe 1 gets for pipe 0's register a (gScLock held): the unscaled value while the panel is scaled.
++uint32_t mirVal(uint32_t a) {
++	if (gScOn && gScCur) {
++		if (a == 0x41bb)  // SCL_MODE: bypass
++			return 0;
++		if (a == 0x3ac7)  // the pitch of fb1's surfaces
++			return gopfb::gMode.rowBytes / 4 - 1;
++		for (uint32_t k = 0; k < gScRegN; k++)
++			if (gScReg[k] == a)
++				return gScProg[0].v[k];
++	}
++	return r(a);
++}
++void mirror() {
++	if (!gLit || !(r(OtgControl) & 1)) {
++		LOG("hdmiout: M refused: pipe 1 is not lit");
++		return;
++	}
++	if (gHdmiMirror) {
++		LOG("hdmiout: M: already mirroring");
++		return;
++	}
++	gMirrorWrites = true;
++	// DET: pipe 0 keeps its segments; pipe 1 gets as many (macOS: DET0 3 + COMPBUF 2 of the budget in use).
++	uint32_t det0 = r(0x398c) & 0x1f, want = det0 ? det0 : 3;
++	w(0x398d, want);
++	uint32_t ms = 0;
++	while (((r(0x398d) >> 8) & 0x1f) != want && ms < 20) {
++		IOSleep(1);
++		ms++;
++	}
++	LOG("hdmiout: M: DET1 %x after %u ms (DET0 %x, COMPBUF %x%s)", r(0x398d), ms, r(0x398c), r(0x398b),
++	    (r(0x398b) >> 31) ? ", CONFIG_ERROR" : "");
++	// DPP1: clock as DPP0's, then DPP0's registers
++	w(0x42f0, r(0x4185));
++	DlgTiming dt {};  // 0171
++	{
++		uint32_t hb = r(OtgHBlank), vb = r(OtgVBlank);
++		dt.hT0 = r(OtgHTotal - Otg0Offset) + 1, dt.hT1 = r(OtgHTotal) + 1;
++		dt.hBe1 = hb >> 16 & 0x7fff, dt.vBe1 = vb >> 16 & 0x7fff, dt.vBs1 = vb & 0x7fff;
++		dt.p0 = r(Rate0 + 1), dt.p1 = r(Rate1 + 1), dt.dim0 = r(0x3b06);
++		auto clk = [](uint32_t p) { return p >= 25000000 && p <= 700000000; };
++		dt.ok = clk(dt.p0) && clk(dt.p1) && r(Rate0 + 2) == r(Rate1 + 2) && dt.hT0 > 800 && dt.hT0 < 8192 && dt.hT1 > 800 && dt.hT1 < 8192 && dt.dim0 &&
++		        dt.vBe1 && dt.vBe1 < dt.vBs1 && (r(OtgVStartup) & 0x3ff) <= dt.vBe1;
++		LOG("hdmiout: M: pipe 1's DLG timing %s: H_TOTAL %u / %u, blank end %u, lines %u-%u, pixel clock %u / %u Hz, modulo %u / %u, VSTARTUP %u",
++		    dt.ok ? "from OTG1 (0171)" : "copied from pipe 0: OTG0 / OTG1 not as expected", dt.hT0, dt.hT1, dt.hBe1, dt.vBe1, dt.vBs1,
++		    dt.p0, dt.p1, r(Rate0 + 2), r(Rate1 + 2), r(OtgVStartup) & 0x3ff);
++	}
++	bool lk = gScOn && gScLock;  // 0170: no switch of pipe 0 in the middle of the copy
++	IOInterruptState is {};
++	if (lk)
++		is = IOSimpleLockLockDisableInterrupt(gScLock);
++	uint32_t scaled = gScOn ? gScCur : 0;
++	for (uint16_t a : MirDpp)
++		w(a + 0x16b, mirVal(a));
++	// HUBP1: clock as HUBP0's, then HUBP0/HUBPREQ0/HUBPRET0's registers (surface, pitch, tiling, viewport, DLG/TTU)
++	w(0x3b90, r(0x3ab4));
++	for (uint16_t a : MirHubp)
++		w(a + 0xdc, dlgPipe1(dt, a, mirVal(a)));
++	uint64_t own = scaled && gopfb::gMode.fbBaseMc ? gopfb::gMode.fbBaseMc + gopfb::Fb1Offset : 0;  // 0170: fb1's own (black) screen
++	w(0x3ba7, own ? static_cast<uint32_t>(own >> 32) & 0xffff : r(0x3acb));
++	w(0x3ba6, own ? static_cast<uint32_t>(own) : r(0x3aca));
++	if (lk)
++		IOSimpleLockUnlockEnableInterrupt(gScLock, is);
++	if (scaled)
++		LOG("hdmiout: M: the panel is scaled (%ux%u): pipe 1 set up unscaled: viewport %x, ratio %x, SCL_MODE %x, pitch %x", gScProg[scaled].w, gScProg[scaled].h,
++		    r(0x3aaa + 0xdc), r(0x41c0 + 0x16b), r(0x41bb + 0x16b), r(0x3ac7 + 0xdc));
++	// MPCC1: DPP1 alone -> OPP1; MPC_OUT1 from MPCC1
++	w(0x9021, 0xf);
++	w(0x9023, r(0x9003));
++	w(0x9022, 1);
++	w(0x9025, 1);
++	w(0x9020, 1);
++	w(0x9584, (r(0x9584) & ~0xfu) | 1);
++	// the colour squares off: OPP1 takes the MPC's output
++	upd(DpgControl, 1, 0);
++	// HUBP1 on, timed by OTG1 (VTG_SEL 1), unblanked
++	uint32_t c = (r(0x3ab3) & ~(0xf0u | 1u | (1u << 26) | (1u << 31))) | (1u << 4);
++	LOG("hdmiout: M: pipe 0 / 1: BLANK_OFFSET %x %x / %x %x, DST_DIMENSIONS %x / %x, REF_FREQ %x / %x, DELIVERY %x / %x, TTU %x / %x, PREFETCH %x / %x", r(0x3b04), r(0x3b05),
++	    r(0x3b04 + 0xdc), r(0x3b05 + 0xdc), r(0x3b06), r(0x3b06 + 0xdc), r(0x3b1d), r(0x3b1d + 0xdc), r(0x3b1b), r(0x3b1b + 0xdc), r(0x3aec), r(0x3aec + 0xdc), r(0x3b08),
++	    r(0x3b08 + 0xdc));  // 0171
++	w(0x3b8f, c | (1u << 31));  // + UNDERFLOW_CLEAR
++	w(0x3b8f, c);
++	// 0117b: the cursor as pipe 0 has it now (later changes go to both through curW)
++	for (uint32_t a = 0x3b38; a <= 0x3b3f; a++)
++		w(a + 0xdc, r(a));
++	w(0x3bf8, r(0x3b1c));
++	for (uint32_t a = 0x41b1; a <= 0x41b3; a++)
++		w(a + 0x16b, r(a));
++	gHdmiMirror = true;
++	gMirrorWrites = false;
++	IOSleep(100);
++	uint32_t c1 = r(0x3b8f);
++	LOG("hdmiout: M: mirroring: HUBP1 CNTL %x (blank %u, in blank %u, underflow %u) surface %x_%08x pitch %x; MPCC1 %x/%x/%x status %x; "
++	    "MPC_OUT1_MUX %x; DPG1 %x; OTG1 CONTROL %x",
++	    c1, c1 & 1, (c1 >> 3) & 1, (c1 >> 28) & 1, r(0x3ba7), r(0x3ba6), r(0x3ba3), r(0x9020), r(0x9022), r(0x9023), r(0x902d), r(0x9584),
++	    r(DpgControl), r(OtgControl));
++}
++
++// Patch 0119: fb1 becomes the HDMI display. Pipe 1 is set up by mirror (HUBP1/DPP1/MPCC1),
++// then it stops following fb0: fb1 reports the monitor online with one mode (its EDID's preferred timing, the
++// one h lit), its EDID through getDDCBlock and fb0's aperture (same width only, for now); its 'dci ' interrupt
++// makes IOFramebuffer look again, and the accelerator's flips for fb1 ('amtr') go to HUBP1.
++void extend() {
++	if (!gLit || !(r(OtgControl) & 1)) {
++		LOG("hdmiout: X refused: pipe 1 is not lit");
++		return;
++	}
++	if (gFb1Online) {
++		LOG("hdmiout: X: fb1 is already the HDMI display");
++		return;
++	}
++	Timing t;
++	if (!edidTiming(t))
++		return;
++	const char *why = nullptr;
++	uint32_t len = 0;
++	if (ddc::readEdid(0, gFb1Edid, 128, why)) {
++		len = 128;
++		if (gFb1Edid[126] && ddc::readEdid(128, gFb1Edid + 128, 128, why))
++			len = 256;
++	}
++	if (!len) {
++		LOG("hdmiout: X refused: EDID not read (%s)", why ? why : "?");
++		return;
++	}
++	if (!gopfb::gMode.ok || t.hA * 4 != gopfb::gMode.rowBytes || t.vA > gopfb::gMode.h) {
++		LOG("hdmiout: X refused: %ux%u does not fit fb0's aperture (%u bytes per row, %u rows); only same-width monitors for now", t.hA,
++		    t.vA, gopfb::gMode.rowBytes, gopfb::gMode.h);
++		return;
++	}
++	if (gScOn && (gScCur || gScTgt))  // 0170: pipe 1 starts on it
++		zeroVram(static_cast<uint32_t>(gopfb::Fb1Offset), t.hA * 4 * t.vA);
++	if (!gHdmiMirror)
++		mirror();
++	if (!gHdmiMirror) {
++		LOG("hdmiout: X refused: pipe 1 not set up");
++		return;
++	}
++	gMirrorWrites = true;
++	upd(0x3c14, 1, 0);  // HUBP1 cursor off until fb1's own cursor (0126) is placed by IOFramebuffer
++	upd(0x431c, 1, 0);
++	gMirrorWrites = false;
++	uint64_t tot = static_cast<uint64_t>(t.hA + t.hB) * (t.vA + t.vB);
++	gFb1W = t.hA, gFb1H = t.vA, gFb1EdidLen = len;
++	gFb1MilliHz = tot ? static_cast<uint32_t>(static_cast<uint64_t>(t.pclk) * 1000000ULL / tot) : 60000;
++	{  // 0124: the EDID timing for AGDC 0x921, laid out as gopfb::buildV2 does for fb0
++		uint8_t v2[sizeof(gFb1V2)] {};
++		auto p32 = [&v2](uint32_t o, uint32_t v) { *reinterpret_cast<uint32_t *>(v2 + o) = v; };
++		auto p64 = [&v2](uint32_t o, uint64_t v) { *reinterpret_cast<uint64_t *>(v2 + o) = v; };
++		uint64_t hz = static_cast<uint64_t>(t.pclk) * 1000;
++		p64(0x28, hz), p64(0x30, hz), p64(0x38, hz);
++		p32(0x40, t.hA), p32(0x44, t.hB), p32(0x48, t.hFp), p32(0x4c, t.hSw);
++		p32(0x50, t.vA), p32(0x54, t.vB), p32(0x58, t.vFp), p32(0x5c, t.vSw);
++		if (t.hPos)
++			p32(0x70, 1);
++		if (t.vPos)
++			p32(0x78, 1);
++		memcpy(gFb1V2, v2, sizeof(gFb1V2));
++		OSSynchronizeIO();
++		gFb1V2Ok = true;
++	}
++	// 0121: fb1's screen black before it is shown (it held whatever the VRAM had)
++	bool z = zeroVram(static_cast<uint32_t>(gopfb::Fb1Offset), t.hA * 4 * t.vA);
++	LOG("hdmiout: X: fb1 screen at VRAM +%llx cleared: %s", gopfb::Fb1Offset, z ? "yes" : "NO");
++	// 0120: HUBP1 at fb1's own screen (VRAM + Fb1Offset) until the accelerator's first flip for fb1
++	if (gopfb::gMode.fbBaseMc) {
++		uint64_t mc = gopfb::gMode.fbBaseMc + gopfb::Fb1Offset;
++		gMirrorWrites = true;
++		w(0x3ba7, static_cast<uint32_t>(mc >> 32) & 0xffff);
++		w(0x3ba6, static_cast<uint32_t>(mc));
++		gMirrorWrites = false;
++	}
++	gHdmiMirror = false;
++	gFb1Online = true;
++	thread_wakeup(const_cast<bool *>(&gFb1Online));  // 0246: hd1Boot's thread
++	cur1Program(false);  // 0126: fb1's last cursor image, shown at its next setCursorState
++	LOG("hdmiout: X: fb1 = HDMI %ux%u %u.%03u Hz, EDID %u bytes", gFb1W, gFb1H, gFb1MilliHz / 1000, gFb1MilliHz % 1000, len);
++	gopfb::fb1Connect();
++}
++
++void disable() {
++	unmirror(gSleep ? "sleep" : "unplugged");
++	Ring rg;
++	bool ring = ringMap(rg, false);
++	gHdmiOutWrites = true;
++	// TRANSMITTER_CONTROL_DISABLE as dcn10_link_encoder_disable_output: UNIPHY B, mode, HPD2, connector HDMI type A (0x0c)
++	uint32_t tc[16] = {0x3c000180, 1u | 0u << 8 | HdmiMode << 16, 0, 2u | 2u << 8 | 0x0Cu << 16};  // 0081: digfe_sel DIGB
++	if (ring && gLit)
++		cmd(rg, tc, nullptr, "VBIOS DIG1_TRANSMITTER_CONTROL DISABLE");
++	upd(DigBe, 0x7F00, 0);
++	upd(DpgControl, 1, 0);
++	upd(OdmSrc, 0xFFFF0003, 0xFFFF0000);
++	upd(OdmMem, 0xFFFF, 0);
++	upd(OtgControl, 1, 0);
++	upd(Vtg1, 0x80000000u, 0);
++	bool off = waitBits(OtgControl, 0x10000, 0, 100);
++	upd(OppPipe, 1, 0);
++	upd(OtgClock, 3, 0);
++	upd(OdmClock, 3, 0);
++	if (gTouched) {
++		w(DigFe, gDigFe);
++		upd(DigBe, 0x70070000u, gDigBe);
++		w(Rate1 + 1, gDto1Phase);
++		w(Rate1 + 2, gDto1Mod);
++		w(Rate1, gRate1);
++	}
++	gLit = gTouched = false;
++	LOG("hdmiout: disabled (OTG1 %s)", off ? "stopped" : "still running");
++	gHdmiOutWrites = false;
++	ringUnmap(rg);
++}
++
++// Patch 0089: hex words from an NVRAM variable (string or data), up to max.
++int nvramHex(const char *key, uint32_t *out, int max) {
++	char buf[256] = {};
++	auto opts = IORegistryEntry::fromPath("/options", gIODTPlane);
++	auto p = opts ? opts->copyProperty(key) : nullptr;
++	if (auto d = OSDynamicCast(OSData, p))
++		memcpy(buf, d->getBytesNoCopy(), d->getLength() < sizeof(buf) - 1 ? d->getLength() : sizeof(buf) - 1);
++	else if (auto st = OSDynamicCast(OSString, p))
++		strlcpy(buf, st->getCStringNoCopy(), sizeof(buf));
++	OSSafeReleaseNULL(p);
++	OSSafeReleaseNULL(opts);
++	int n = 0;
++	for (char *c = buf; *c && n < max;) {
++		while (*c == ' ' || *c == ',')
++			c++;
++		if (!*c)
++			break;
++		char *e;
++		uint32_t v = static_cast<uint32_t>(strtoul(c, &e, 16));
++		if (e == c)
++			break;
++		out[n++] = v;
++		c = e;
++	}
++	return n;
++}
++
++bool gOn;
++bool gArmed;
++// Patch 0125: HDMI hotplug (rmb-hdmi-auto=0 turns it off). HPD1 high for 1.5 s once the
++// desktop runs (100 accelerator transactions on fb0) -> L (first plug only), h, X; HPD1 low for 1 s -> 0 (fb1 goes
++// offline, pipe 1 and PHY B off). At most 2 tries per plug. Called every 500 ms from hdmiDiag's loop
++// while something is going on; 0246: else the loop waits for HPD1's interrupt.
++int gAutoMode = -1;
++uint32_t gAutoHi, gAutoLo, gAutoTries;
++void autoStep() {
++	if (gAutoMode < 0) {
++		uint32_t a[1] = {1};
++		gAutoMode = nvramHex("rmb-hdmi-auto", a, 1) == 1 ? a[0] != 0 : 1;
++		LOG("hdmiout: auto hotplug %s", gAutoMode ? "on (rmb-hdmi-auto=0 turns it off)" : "off (rmb-hdmi-auto=0)");
++	}
++	if (!gAutoMode)
++		return;
++	bool hpd = (r(Hpd1Status) >> 1) & 1;
++	if (hpd)
++		gAutoHi++, gAutoLo = 0;
++	else
++		gAutoLo++, gAutoHi = 0;
++	if (!hpd) {
++		if (gAutoLo == 2) {
++			gAutoTries = 0;
++			if (gLit || gTouched) {
++				LOG("hdmiout: auto: HDMI unplugged -> off");
++				disable();
++			}
++		}
++		return;
++	}
++	if (gAutoHi < 3 || gAutoTries >= 2 || gopfb::gTxnSeen < 100 || (gLit && gFb1Online))
++		return;
++	gAutoTries++;
++	LOG("hdmiout: auto: HDMI plugged in (try %u)%s", gAutoTries, gLinuxDmub ? "" : ", Linux DMCUB firmware first");
++	if (!gLinuxDmub || gDmubStuck) {
++		dmubLoad();
++		if (!gLinuxDmub || gDmubStuck) {
++			LOG("hdmiout: auto: DMCUB firmware not up, giving up until the next plug");
++			gAutoTries = 2;
++			return;
++		}
++	}
++	if (!gLit)
++		enable();
++	if (gLit && !gFb1Online)
++		extend();
++	if (!gFb1Online)
++		LOG("hdmiout: auto: HDMI not up as a display (%s)", gLit ? "extend refused" : "pipe 1 not lit");
++}
++// Patch 0246: no more looks at HPD1 every 500 ms while nothing happens: the thread sleeps until HPD1's interrupt, a sleep or the end
++// of the interrupt ring. 0247: from the start: the interrupt comes with a change of the level only (seen 2026-12-23, plug and unplug),
++// so 0246's test, which asked for the level already there, could not pass. The looks go on only while something settles, or when the
++// interrupt cannot come: the ring is off, INT_CONTROL did not take the enable, or it goes to the DMCUB (HPD_INTERRUPT_DEST bit 1).
++int gHpdMode = -1;  // logged: 0 polling, 1 interrupt; -1 again after each sleep
++bool hpdHigh() { return (r(Hpd1Status) >> 1) & 1; }
++void hold() {
++	bool high = hpdHigh();
++	bool settled = gArmed && gAutoMode >= 0 &&
++	    (!gAutoMode || (high ? gAutoHi >= 3 && (gAutoTries >= 2 || (gLit && gFb1Online)) : gAutoLo >= 2));
++	uint32_t n = gIhDceSrc[IhSrcHpd];
++	bool irq = false;
++	if (settled) {
++		if (irqLive())
++			hpdIrqArm(!high);
++		uint32_t ctl = r(Hpd1Status + 1), dest = r(0x3621);
++		irq = irqLive() && !(dest & 2) && ((ctl & 0x10000) || n != gIhDceSrc[IhSrcHpd]);
++		if (gHpdMode != irq) {
++			gHpdMode = irq;
++			LOG("hdmiout: HPD1 interrupt %s (INT_STATUS %x, INT_CONTROL %x, HPD_INTERRUPT_DEST %x)",
++			    irq ? "armed: no polling" : "cannot come: polling every 500 ms", r(Hpd1Status), ctl, dest);
++		}
++	}
++	if (!irq) {
++		for (uint32_t i = 0; i < 5 && !gSleep; i++)
++			IOSleep(100);
++		return;
++	}
++	assert_wait(hpdEvent(), THREAD_UNINT);
++	if (n != gIhDceSrc[IhSrcHpd] || high != hpdHigh() || gSleep || !irqLive())  // happened meanwhile: do not wait
++		thread_wakeup(hpdEvent());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++void sleepHold() {
++	while (gSleep) {
++		if (!gSleepAck) {
++			fwWatch();  // 0246: may be long ago
++			if (gLit || gTouched)
++				disable();
++			gAutoHi = gAutoLo = gAutoTries = 0;
++			gHpdMode = -1;
++			OSSynchronizeIO();
++			gSleepAck = true;
++		}
++		IOSleep(100);
++	}
++	if (gSleepFb1) {
++		gSleepFb1 = false;
++		LOG("hdmiout: awake: the HDMI display may come back");
++		gopfb::fb1Connect();
++		IOSleep(1000);  // Hd1Watch takes fb 1 out of the DAL first, as after an unplug
++	}
++}
++void poll() {
++	if (!gOn)
++		return;
++	if (!gArmed) {
++		gArmed = true;
++		census("at start");
++		return;
++	}
++	fwWatch();  // 0086
++	autoStep();  // 0125
++}
++}  // namespace hdmiout
++
++void hdmiDiag(void *, wait_result_t) {
++	IOSleep(20000);  // after the desktop came up
++	auto r = [](uint32_t a) { return mmioRead(a); };
++	uint32_t last = ~0u, lastY = ~0u, logged = 0;
++	for (;;) {
++		hdmiout::sleepHold();  // 0244
++		uint32_t sense = 0;
++		for (uint32_t i = 0; i < 5; i++)
++			sense |= ((r(0x53d4 + 8 * i) >> 1) & 1) << i;  // DC_HPD_SENSE of HPD0..4
++		uint32_t y = r(0x5db7);
++		if ((sense != last || y != lastY) && logged++ < 200)
++			LOG("hdmidiag: HPD sense HPD0-4 = %u%u%u%u%u, GPIO_HPD_Y %x", sense & 1, (sense >> 1) & 1,
++			    (sense >> 2) & 1, (sense >> 3) & 1, (sense >> 4) & 1, y);
++		// Patch 0074: the HDMI port's HPD (HPD1) came up, or was up at start: read the monitor's EDID once
++		// a second later (the sink may answer DDC only after HPD settles).
++		if (gHdmiDdcWrites && ((sense >> 1) & 1) && (last == ~0u || !((last >> 1) & 1))) {
++			IOSleep(1000);
++			edidLog(last == ~0u ? "HDMI connected at start" : "HDMI plugged in");
++		}
++		last = sense, lastY = y;
++		hdmiout::poll();  // patch 0075
++		hdmiout::hold();  // 0246
++	}
++}
++
+ // Patch 0071 (-rmbhwcursor): hardware cursor on fb0. IOFramebuffer (IOGraphics-600) asks
+ // getAttribute('crsr'); with bit 0 set it calls setCursorImage(0) once while "testing" to collect the
+ // formats (convertCursorImage records our descriptor in IOFBCursorInfo and returns false), then
+@@ -3938,10 +5450,255 @@ bool hwCursorPrepare() {
+ 	return true;
+ }
+ 
++bool hwCursor1Prepare() {  // 0126
++	if (gCur1Cpu)
++		return true;
++	if (!hwCursorPrepare())
++		return false;
++	if (!gCur1Stage)
++		gCur1Stage = static_cast<uint8_t *>(IOMalloc(CurBytes));
++	if (!gCur1Stage)
++		return false;
++	auto md = IOMemoryDescriptor::withPhysicalAddress(gMode.consolePhys + CurVramOff1, CurSlots * CurBytes, kIODirectionInOut);
++	if (md) {
++		gCur1Map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++		md->release();
++	}
++	if (!gCur1Map) {
++		LOG("hwcursor: fb1 VRAM map FAILED: fb1 cursor in software");
++		return false;
++	}
++	gCur1Cpu = reinterpret_cast<uint8_t *>(gCur1Map->getVirtualAddress());
++	gCur1Mc = gMode.fbBaseMc + CurVramOff1;
++	bzero(gCur1Cpu, CurSlots * CurBytes);
++	LOG("hwcursor: fb1 image buffer VRAM +%llx (MC %llx), %u slots", CurVramOff1, gCur1Mc, CurSlots);
++	return true;
++}
++// 0126: fb1's image registers from the last image (on setCursorImage while online, and when fb1 comes online)
++void cur1Program(bool on) {
++	constexpr uint32_t D = 0x34C0;
++	if (!gCur1Image || !gFb1Online)
++		return;
++	if (gCur1Apple) {  // 0177: pipe 1 was set up again: image and position once more, by Apple
++		gCur1Stale = true;
++		return;
++	}
++	uint64_t mc = gCur1Mc + gCur1Slot * CurBytes;
++	cur1Lock(true);
++	cur1W(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);
++	cur1W(D + 0x679, static_cast<uint32_t>(mc));
++	cur1W(D + 0x67b, gCur1Size);
++	cur1W(D + 0x65c, 3u << 8);
++	cur1W(D + 0x678, gCur1Ctl | (on ? 1u : 0u));
++	cur1W(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));
++	cur1Lock(false);
++}
++IOReturn setCursorImage1(void *fb, void *image) {  // 0126: fb1, the HDMI display
++	if (!hwCursor1Prepare())
++		return kIOReturnUnsupported;
++	IOHardwareCursorDescriptor desc {};
++	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
++	desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
++	desc.width = desc.height = CurMax;
++	desc.bitDepth = 32;
++	IOHardwareCursorInfo info {};
++	info.majorVersion = kHardwareCursorInfoMajorVersion;
++	info.minorVersion = kHardwareCursorInfoMinorVersion;
++	info.hardwareCursorData = gCur1Stage;
++	constexpr uint32_t D = 0x34C0;
++	bool ok = reinterpret_cast<FnConvertCursor>(gConvertCursor)(fb, image, &desc, &info);
++	uint32_t w = info.cursorWidth, h = info.cursorHeight;
++	if (!ok || !w || !h || w > CurMax || h > CurMax) {
++		if (gCur1Image && gFb1Online) {
++			cur1Lock(true);
++			cur1W(D + 0x678, gCur1Ctl);
++			cur1W(D + 0xcf1, 3u << 4);
++			cur1Lock(false);
++		}
++		return kIOReturnUnsupported;
++	}
++	uint32_t rows = cur1Wide() ? CurMax : h, pitch = cur1Wide() ? CurMax : w <= 64 ? 64 : w <= 128 ? 128 : 256, pitchCode = pitch == 64 ? 0 : pitch == 128 ? 1 : 2;
++	uint32_t lpc = pitch == 64 ? 3 : pitch == 128 ? 2 : 1;
++	uint32_t slot = (gCur1Slot + 1) % CurSlots;
++	uint8_t *dst = gCur1Cpu + slot * CurBytes;
++	for (uint32_t y = 0; y < h; y++) {
++		memcpy(dst + y * pitch * 4, gCur1Stage + y * w * 4, w * 4);
++		if (pitch > w)
++			bzero(dst + (y * pitch + w) * 4, (pitch - w) * 4);
++	}
++	if (rows > h)  // 0177
++		bzero(dst + h * pitch * 4, (rows - h) * pitch * 4);
++	asm volatile("sfence" ::: "memory");
++	bool on = gFb1Online && (mmioRead(D + 0x678 + 0xdc) & 1);
++	gCur1Ctl = (3u << 8) | (pitchCode << 16) | (lpc << 24);
++	gCur1Size = (pitch << 16) | rows;
++	gCur1Slot = slot;
++	gCur1W = w, gCur1H = h;
++	gCur1Image = true;
++	if (!gCur1Apple)  // 0177
++		cur1Program(on);
++	static uint32_t n;
++	if (n++ < 4)
++		LOG("hwcursor: fb1 image #%u %ux%u (pitch %u) slot %u%s", n, w, h, pitch, slot, gFb1Online ? "" : " (fb1 offline: kept)");
++	return kIOReturnSuccess;
++}
++IOReturn curAppleImage(void *image, IOReturn ours);  // 0159
++void curAppleState(SInt32 x, SInt32 y, bool visible, IOReturn ours);
++IOReturn setCursorImage0(void *fb, void *image);
++IOReturn setCursorState0(void *fb, SInt32 x, SInt32 y, bool visible);
++IOReturn setCursorImage(void *fb, void *image) {
++	IOReturn r = setCursorImage0(fb, image);
++	if (gCurApple && fbIndex(fb) == 0)
++		curAppleImage(image, r);
++	else if (gCur1Apple && fbIndex(fb) == 1)  // 0177
++		cur1AppleImage(r == kIOReturnSuccess);
++	return r;
++}
++IOReturn setCursorState(void *fb, SInt32 x, SInt32 y, bool visible) {
++	IOReturn r = setCursorState0(fb, x, y, visible);
++	if (gCurApple && fbIndex(fb) == 0)
++		curAppleState(x, y, visible, r);
++	return r;
++}
++IOReturn setCursorImage0(void *fb, void *image) {
++	if (gHwCursor && fbIndex(fb) == 1)  // 0126
++		return setCursorImage1(fb, image);
++	if (!gHwCursor || fbIndex(fb) != 0 || !hwCursorPrepare())
++		return kIOReturnUnsupported;
++	IOHardwareCursorDescriptor desc {};
++	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
++	desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
++	desc.width = desc.height = CurMax;
++	desc.bitDepth = 32;
++	IOHardwareCursorInfo info {};
++	info.majorVersion = kHardwareCursorInfoMajorVersion;
++	info.minorVersion = kHardwareCursorInfoMinorVersion;
++	info.hardwareCursorData = gCurStage;
++	constexpr uint32_t D = 0x34C0;
++	auto refuse = [&](const char *why) {
++		if (gCurImage) {  // 0094: IOFramebuffer draws this one in software and no longer moves ours: hide it
++			curLock(true);
++			curW(D + 0x678, gCurCtl);
++			curW(D + 0xcf1, 3u << 4);
++			curLock(false);
++		}
++		if (OSIncrementAtomic(&gCurFails) < 8)
++			LOG("hwcursor: image %p %s: IOFramebuffer draws it in software", image, why);
++		return kIOReturnUnsupported;
++	};
++	if (!reinterpret_cast<FnConvertCursor>(gConvertCursor)(fb, image, &desc, &info))
++		return refuse("not convertible (inverting pixels or too large)");
++	uint32_t w = info.cursorWidth, h = info.cursorHeight;
++	if (!w || !h || w > CurMax || h > CurMax)
++		return refuse("has a bad size");
++	uint32_t pitch = w <= 64 ? 64 : w <= 128 ? 128 : 256, pitchCode = pitch == 64 ? 0 : pitch == 128 ? 1 : 2;
++	// hubp2_get_lines_per_chunk for ARGB at width == pitch: 64: 8 lines (3), 128: 4 (2), 256: 2 (1).
++	uint32_t lpc = pitch == 64 ? 3 : pitch == 128 ? 2 : 1;
++	// 0094: into the next slot, never the one the HUBP may be fetching; full pitch rows, zero past w.
++	uint32_t slot = (gCurSlot + 1) % CurSlots;
++	uint8_t *dst = gCurCpu + slot * CurBytes;
++	for (uint32_t y = 0; y < h; y++) {
++		memcpy(dst + y * pitch * 4, gCurStage + y * w * 4, w * 4);
++		if (pitch > w)
++			bzero(dst + (y * pitch + w) * 4, (pitch - w) * 4);
++	}
++	asm volatile("sfence" ::: "memory");  // write-combined VRAM: the image is out before the HUBP reads it
++	uint64_t mc = gCurMc + slot * CurBytes;
++	gCurCtl = (3u << 8) | (pitchCode << 16) | (lpc << 24);  // CURSOR_MODE 3, CURSOR_PITCH, CURSOR_LINES_PER_CHUNK
++	curLock(true);
++	bool on = mmioRead(D + 0x678) & 1;
++	curW(D + 0x67a, static_cast<uint32_t>(mc >> 32) & 0xffff);  // CURSOR_SURFACE_ADDRESS_HIGH
++	curW(D + 0x679, static_cast<uint32_t>(mc));                 // CURSOR_SURFACE_ADDRESS
++	curW(D + 0x67b, (pitch << 16) | h);                          // CURSOR_SIZE: WIDTH 24:16 (= pitch), HEIGHT 8:0
++	curW(D + 0x65c, 3u << 8);                                    // HUBPREQ0_CURSOR_SETTINGS: CHUNK_HDL_ADJUST 3
++	curW(D + 0x678, gCurCtl | (on ? 1u : 0u));                    // CURSOR_CONTROL
++	curW(D + 0xcf1, (3u << 4) | (on ? 1u : 0u));                  // CNVC_CUR0_CURSOR0_CONTROL: CUR0_MODE 3
++	curLock(false);
++	gCurSlot = slot;
++	gCurImage = true;
++	gCurLastImage = image, gCurSizeReg = (pitch << 16) | h;  // 0159
++	uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&gCurImages)) + 1;
++	uint32_t size = (w << 16) | h;
++	bool sizeLog = size != gCurLastSize && gCurSizeLogs < 64;  // 0094: every new size, so a zoom shows in the log
++	if (sizeLog)
++		gCurLastSize = size, gCurSizeLogs++;
++	if (!quiet() && (n <= 4 || n % 500 == 0 || sizeLog))  // read back: a dropped write or a powered-down cursor memory shows here
++		LOG("hwcursor: image #%u %ux%u (pitch %u) slot %u, hot spot %u,%u; CONTROL %x SIZE %x ADDR %x_%x MEM_PWR ctrl %x status %x, DPP %x, "
++		    "lock %x",
++		    n, w, h, pitch, slot, info.cursorHotSpotX, info.cursorHotSpotY, mmioRead(D + 0x678), mmioRead(D + 0x67b), mmioRead(D + 0x67a),
++		    mmioRead(D + 0x679), mmioRead(D + 0x680), mmioRead(D + 0x681), mmioRead(D + 0xcf1), mmioRead(CurLockReg));
++	return kIOReturnSuccess;
++}
++void cur1State(SInt32 x, SInt32 y, bool visible) {  // 0177: apart
++	constexpr uint32_t D = 0x34C0;
++	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
++	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(gFb1W) || y >= static_cast<SInt32>(gFb1H)) {
++		cur1Lock(true);
++		cur1W(D + 0x678, gCur1Ctl);
++		cur1W(D + 0xcf1, 3u << 4);
++		cur1Lock(false);
++		return;
++	}
++	uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
++	cur1Lock(true);
++	cur1W(D + 0x67c, (px << 16) | py);
++	cur1W(D + 0x67d, (hx << 16) | hy);
++	cur1W(D + 0x67f, hx & 0x1fff);
++	cur1W(D + 0x678, gCur1Ctl | 1);
++	cur1W(D + 0xcf1, (3u << 4) | 1);
++	cur1Lock(false);
++}
++IOReturn setCursorState0(void *fb, SInt32 x, SInt32 y, bool visible) {
++	if (fbIndex(fb) == 0)
++		gCurLastX = x, gCurLastY = y, gCurLastVis = visible;  // 0159
++	if (gHwCursor && fbIndex(fb) == 1) {  // 0126: fb1's cursor on pipe 1
++		if (!gCur1Image)
++			return kIOReturnUnsupported;
++		gCur1Want = static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32 | static_cast<uint32_t>(y) << 1 | (visible ? 1u : 0u);  // 0177
++		if (!gFb1Online)
++			return kIOReturnSuccess;
++		OSSynchronizeIO();
++		if (gCur1Apple)
++			cur1AppleState();
++		else
++			cur1State(x, y, visible);
++		static uint32_t n;
++		if (n++ < 3)
++			LOG("hwcursor: fb1 move #%u to %d,%d", n, x, y);
++		return kIOReturnSuccess;
++	}
++	if (!gHwCursor || !gCurReady || !gCurImage || fbIndex(fb) != 0)
++		return kIOReturnUnsupported;
++	constexpr uint32_t D = 0x34C0;
++	uint32_t hx = x < 0 ? static_cast<uint32_t>(-x) : 0, hy = y < 0 ? static_cast<uint32_t>(-y) : 0;
++	if (!visible || hx > 255 || hy > 255 || x >= static_cast<SInt32>(scW()) || y >= static_cast<SInt32>(scH())) {  // hidden / all off screen
++		curLock(true);
++		curW(D + 0x678, gCurCtl);
++		curW(D + 0xcf1, 3u << 4);
++		curLock(false);
++		return kIOReturnSuccess;
++	}
++	uint32_t px = x < 0 ? 0 : static_cast<uint32_t>(x), py = y < 0 ? 0 : static_cast<uint32_t>(y);
++	curLock(true);  // 0094: position, hot spot, offset and enable at one VUPDATE
++	curW(D + 0x67c, (px << 16) | py);  // CURSOR_POSITION: X 29:16, Y 13:0
++	curW(D + 0x67d, (hx << 16) | hy);  // CURSOR_HOT_SPOT: X 23:16, Y 7:0
++	curW(D + 0x67f, hx & 0x1fff);      // CURSOR_DST_OFFSET: X, as hubp2_cursor_set_position (-src_x_offset when left of 0)
++	curW(D + 0x678, gCurCtl | 1);
++	curW(D + 0xcf1, (3u << 4) | 1);
++	curLock(false);
++	return kIOReturnSuccess;
+ }
+ IOReturn getAttribute(void *fb, IOSelect sel, uintptr_t *value) {
+ 	if (sel == 'amtr')
+ 		return gTxnPending[fbIndex(fb) & 3] ? kIOReturnNotReady : kIOReturnSuccess;  // *value untouched, as Apple's
++	if (sel == kIOHardwareCursorAttribute && gHwCursor && gConvertCursor && (fbIndex(fb) == 0 || fbIndex(fb) == 1) && gMode.ok) {  // 0071; 0126 fb1
++		if (value)
++			*value = 1;  // kIOFBHWCursorSupported
++		static bool once[2];
++		if (!once[fbIndex(fb)])
++			once[fbIndex(fb)] = true, LOG("hwcursor: getAttribute(fb%d, 'crsr') -> hardware cursor supported", fbIndex(fb));
++		return kIOReturnSuccess;
++	}
+ 	if (sel == 'fbrs') {  // patch 0028b: size of the console reservation (reserveNDRVSpace), see publishFbProps
+ 		if (!value)
+ 			return kIOReturnBadArgument;
+@@ -4042,11 +5799,33 @@ IOReturn setInterruptState(void *fb, void *ref, UInt32 state) {
+ // every other fb and type goes to Apple's function (fb1/fb2 offline, no hardware cursor).
+ mach_vm_address_t gfbOrgAgdcExtCap;
+ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+-	static uint32_t calls;
++	static uint32_t calls, fb1Calls;
+ 	uint32_t c = ++calls;
+ 	if (!req || size < 0x338 || !gMode.ok || req[0] != 0 || *reinterpret_cast<uint32_t *>(req + 4) != 0x10) {
+ 		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(agdc, req, size);
+-		if (c <= 40)
++		uint32_t w = *reinterpret_cast<uint32_t *>(req + 0xc + 0x28);
++		if (r == kIOReturnSuccess && w == gMode.w) {
++			agdcGuardArm();
++			if (gAgdcApple++ < 2)
++				LOG("dalagdc: 0x711 fb 0 type 10 -> Apple's (%ux%u)", w, *reinterpret_cast<uint32_t *>(req + 0xc + 0x24));
++			return r;
++		}
++		gAgdcBack++;
++		LOG("dalagdc: 0x711 fb 0 type 10: Apple's %x, width %u: gopfb's", r, w);
++	}
++	// 0124: fb1 (HDMI) too. Without it IOPresentment has no device for the second display:
++	// CoreDisplay::LoadCapabilities "capabilities with no devices", DisplayPipe::Commit "No plane indices",
++	// and WindowServer composites the display but never sends a transaction for it (0121-0123).
++	bool fb1 = req && size >= 0x338 && req[0] == 1 && gFb1Online && gFb1W && gFb1H;
++	if (fb1 && *reinterpret_cast<uint32_t *>(req + 4) != 0x10) {
++		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(agdc, req, size);
++		if (r && ++fb1Calls <= 8)
++			LOG("gopfb: agdc 0x711 fb 1 type %x size %lx -> Apple's %x", *reinterpret_cast<uint32_t *>(req + 4), size, r);
++		return r;
++	}
++	if (!fb1 && (!req || size < 0x338 || !gMode.ok || req[0] != 0 || *reinterpret_cast<uint32_t *>(req + 4) != 0x10)) {
++		auto r = reinterpret_cast<IOReturn (*)(void *, uint8_t *, size_t)>(gfbOrgAgdcExtCap)(agdc, req, size);
++		if (r && c <= 8 && !quiet())
+ 			LOG("gopfb: agdc 0x711 fb %u type %x size %lx -> Apple's %x", req ? req[0] : 0xff, req ? *reinterpret_cast<uint32_t *>(req + 4) : 0,
+ 			    size, r);
+ 		return r;
+@@ -4064,8 +5843,8 @@ IOReturn agdcExtCap(void *agdc, uint8_t *req, size_t size) {
+ 	put64(E + 0x1a4, 1);
+ 	put32(E + 0x1ac, h), put32(E + 0x1b0, w), put32(E + 0x1b4, h), put32(E + 0x1b8, w);
+ 	put64(E + 0x1bc, 0x0000000400050005ULL);
+-	if (c <= 40)
+-		LOG("gopfb: agdc 0x711 fb 0 type 10 size %lx -> scaler answered %ux%u", size, w, h);
++	if (fb1 ? ++fb1Calls <= 2 : c <= 2)
++		LOG("gopfb: agdc 0x711 fb %u type 10 size %lx -> scaler answered %ux%u", fb1 ? 1 : 0, size, w, h);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -4253,6 +6032,23 @@ void displayRouteGopFb(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 		patcher.clearError();
+ 	}
+ 	gFlipOn = gGopFlipWrites = gRouted && checkKernelArgument("-rmbgopflip");
++	gHwCursor = gHwCursorWrites = gRouted && checkKernelArgument("-rmbhwcursor");  // patch 0071
++	gDalApt = gRouted && dalOn();  // 0162
++	gConOn = gDalApt && checkKernelArgument("-rmbconhold");  // 0196
++	daldry::gConHold = daldry::gConCurHold = gConOn;
++	gConArmed = conNs();
++	LOG("conhold: %s",
++	    !gConOn ? "off"
++	            : "-rmbconhold: the firmware console goes into Apple's screen when the kernel console does, and stays on the "
++	              "panel until Apple's presenter's first flip that is not blank");
++	hdmiout::gOn = checkKernelArgument("-rmbhdmiout");  // patch 0075
++	if (hdmiout::gOn) {  // the thread: HPD, EDID over DDC2 (0074), hotplug (0125)
++		gHdmiDdcWrites = true;
++		thread_t ht;
++		if (kernel_thread_start(hdmiDiag, nullptr, &ht) == KERN_SUCCESS)
++			thread_deallocate(ht);
++	}
++	LOG("hwcursor: %s", gHwCursor ? "on (-rmbhwcursor): fb0 offers a hardware cursor once IOGraphics' convertCursorImage is found" : "off");
+ 	LOG("gopfb: HUBP0 flip on 'amtr' %s", gFlipOn ? "ON (only 0x3aca/0x3acb)" : "off");
+ 	// Patch 0028c: boot of 26/11 00:19 hung at 248.97 s in _engine_initialize -> _engine_vcn_fw_loaded
+ 	// (1 s timeout) while VTDecoderXPCService decoded video, then VMPT/SDMA0 never completed
+diff --git a/src/RembrandtGfx/dmub.cpp b/src/RembrandtGfx/dmub.cpp
+index 19d384c..4c62573 100644
+--- a/src/RembrandtGfx/dmub.cpp
++++ b/src/RembrandtGfx/dmub.cpp
+@@ -194,14 +194,17 @@ uint32_t phyPeek() { return phyPollOn() ? mmioRead(PhyA) : 0xeeeeeeee; }
+ 
+ // Before the PSP (re)loads the DMUB image: S3 wake leaves the DMCUB running from before sleep, and the
+ // PSP rejects LOAD_IP_FW (0x80000029) for a running DMCUB. Same sequence as Linux dmub_dcn31_reset.
+-// -rmbnodmubrst skips it.
+-void dmubResetForLoad() {
++// -rmbnodmubrst skips it. 0111: skip (hdmiout::dmubLoad only) leaves parts out: bit 0 the DMUIF soft
++// reset (MMHUBBUB_SOFT_RESET bit 8, the DMCUB's memory interface), bit 1 CNTL2 soft reset + ENABLE 0, bit 2 the
++// GPINT STOP_FW. Linux's trace of amdgpu loading (linux-capture C5) has none of them: the PSP's LOAD_IP_FW stops
++// the GOP's DMCUB itself, and amdgpu only writes MMHUBBUB_SOFT_RESET 0 before ENABLE.
++void dmubResetForLoad(uint32_t skip) {
+ 	if (!mmioAvailable() || checkKernelArgument("-rmbnodmubrst"))
+ 		return;
+ 	uint32_t cntl2 = mmioRead(DmcubCntl2);
+ 	uint32_t i, ack = 0, resp = 0, cntl = mmioRead(DmcubCntl);
+ 	// Already in soft reset (e.g. after sleep): no fw to stop, but ENABLE may still be set.
+-	if (!(cntl2 & 1)) {
++	if (!(cntl2 & 1) && !(skip & 4)) {
+ 		mmioWrite(DmcubGpintIn1, (1u << 28) | (2u << 16));  // status 1, DMUB_GPINT__STOP_FW
+ 		for (i = 0; i < 100 && (mmioRead(DmcubGpintIn1) >> 28) & 1; i++)
+ 			IODelay(1);
+@@ -211,17 +214,20 @@ void dmubResetForLoad() {
+ 		for (i = 0; i < 100 && !((cntl = mmioRead(DmcubCntl)) & (1u << 20)); i++)
+ 			IODelay(1);
+ 	}
+-	mmioWrite(DmcubCntl2, cntl2 | 1u);
+-	mmioWrite(DmcubCntl, mmioRead(DmcubCntl) & ~(1u << 16));
+-	mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) | 0x100u);
++	if (!(skip & 2)) {
++		mmioWrite(DmcubCntl2, cntl2 | 1u);
++		mmioWrite(DmcubCntl, mmioRead(DmcubCntl) & ~(1u << 16));
++	}
++	if (!(skip & 1))
++		mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) | 0x100u);
+ 	const uint32_t zero[] = {DmcubInbox1Rptr, DmcubInbox1Wptr, DmcubOutbox1Rptr, DmcubOutbox1Wptr,
+ 							 DmcubOutbox0Rptr, DmcubOutbox0Wptr, DmcubScratch0};
+ 	for (uint32_t r : zero)
+ 		mmioWrite(r, 0);
+ 	mmioWrite(DmcubGpintIn1, 0);
+ 	inboxReset();
+-	LOG("dmub-reset: DMCUB stopped for fw load (CNTL2 was %x, ack %u us, resp %x, CNTL %x) -> CNTL %x CNTL2 %x", cntl2, ack, resp, cntl,
+-		mmioRead(DmcubCntl), mmioRead(DmcubCntl2));
++	LOG("dmub-reset: DMCUB stopped for fw load (CNTL2 was %x, ack %u us, resp %x, CNTL %x; skip %x) -> CNTL %x CNTL2 %x MMHUBBUB_SOFT_RESET %x",
++		cntl2, ack, resp, cntl, skip, mmioRead(DmcubCntl), mmioRead(DmcubCntl2), mmioRead(MmhubbubSoftReset));
+ }
+ 
+ void dmubPollerStart() {
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index d95cba1..88876c4 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -287,7 +287,10 @@ uint64_t wrapPspCmdKmBufPrep(uint64_t psp, uint64_t inBuf, uint64_t handle, uint
+ }
+ 
+ mach_vm_address_t orgPspCmdKmSubmit;
++uint64_t gPspCtx;  // patch 0080: HWLibs' PSP context, as the boot's commands passed it
+ uint64_t wrapPspCmdKmSubmit(uint64_t psp, uint64_t inBuf, uint64_t outResp, uint64_t d, uint64_t e, uint64_t f) {
++	if (psp)
++		gPspCtx = psp;
+ 	uint32_t cmd = inBuf ? *reinterpret_cast<const uint32_t *>(inBuf) : 0;
+ 	uint32_t fwType = (inBuf && cmd == 6) ? *reinterpret_cast<const uint32_t *>(inBuf + 0x10) : 0;
+ 	// Where each firmware sits (GPU address) and its size: fields +4, +8, +0xc of the request.
+@@ -316,6 +319,47 @@ uint64_t wrapPspCmdKmSubmit(uint64_t psp, uint64_t inBuf, uint64_t outResp, uint
+ 	return r;
+ }
+ 
++}  // namespace (0080: pspLoadIpFw is called from display.cpp, so it must not be in the anonymous namespace)
++
++// Patch 0080: one LOAD_IP_FW at run time, built as HWLibs' psp_np_fw_load builds it (disassembly of
++// Tahoe's AMDRadeonX6000HWLibs): a zeroed 0x314-byte request, +0 = 6, +4/+8 = staging buffer MC address,
++// +0xc = size, +0x10 = HWLibs firmware type; the image copied to the staging buffer (psp+0xb38 MC,
++// psp+0xb48 CPU pointer, used while psp+0x28 bit 0 is clear: every load of this boot went through
++// f4_0fc00000); the type's entry (psp+0xb58 + (type-1)*0x64) as the response, +0x60 = first image dword,
++// +0 = 2 (loading); no-wait argument 0. Goes through wrapPspCmdKmSubmit, so it is logged like the boot's.
++int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc) {
++	uint64_t psp = gPspCtx;
++	if (!psp || !orgPspCmdKmSubmit || !type || type > 0x37)
++		return -1;
++	if (*reinterpret_cast<const uint8_t *>(psp + 0x28) & 1)
++		return -2;
++	uint64_t mc = *reinterpret_cast<const uint64_t *>(psp + 0xb38);
++	auto cpu = *reinterpret_cast<uint8_t *const *>(psp + 0xb48);
++	if (stagingMc)
++		*stagingMc = mc;
++	if (!mc || !cpu)
++		return -3;
++	if (size > 0x41300)  // the largest image this boot staged there (CP MEC)
++		return -4;
++	memcpy(cpu, img, size);
++	__asm__ volatile("mfence" ::: "memory");
++	uint32_t req[0x314 / 4] = {};
++	req[0] = 6;
++	req[1] = static_cast<uint32_t>(mc);
++	req[2] = static_cast<uint32_t>(mc >> 32);
++	req[3] = size;
++	req[4] = type;
++	auto ent = reinterpret_cast<uint32_t *>(psp + 0xb58 + (type - 1) * 0x64ull);
++	ent[0x60 / 4] = *reinterpret_cast<const uint32_t *>(cpu);
++	ent[0] = 2;
++	auto r = wrapPspCmdKmSubmit(psp, reinterpret_cast<uint64_t>(req), reinterpret_cast<uint64_t>(ent), 0, 0, 0);
++	if (tos)
++		*tos = ent[0];
++	return static_cast<int>(r & 0xFFFFFFFF);
++}
++
++namespace {
++
+ // DMCUB: dmcub_set_fw_entry_info sends DCN 3.1.x to dmcub_dcn31_get_fw_constrant, which only
+ // records the version; HWLibs has no DCN 3.1 image, so the DMUB firmware is never handed to the
+ // PSP and DAL's DMUB never comes up. Queue Rembrandt's signed image the way the DCN 3.0.2 path
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 673a6df..978c17a 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -175,6 +175,7 @@ static void agdcCreate(uint64_t ctrl) {
+ // triggers stay. Shared with the trigger thread, which keeps the watchdog running.
+ static volatile bool gIrqDone, gIrqLive, gIrqOk, gMsg1bDone;
+ static uint64_t gIrqMgr;  // AmdInterruptManager, set once irqStart reaches Apple's call
++bool irqLive() { return gIrqLive && gIrqOk; }  // 0246
+ static bool irqStart(uint64_t ctrl, bool dry);
+ static void sendMsg1b(uint64_t ctrl, const char *how);
+ static uint64_t wrapFbEnableControllerRefused(uint64_t fb, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+@@ -363,44 +364,11 @@ static void msg1bThread(void *, wait_result_t) {
+ 		if (!gIrqLive && !triggersOpen && !censusOpen)
+ 			break;
+ 		IOSleep(100);
+-		if (gIrqLive && irqWatch())
++	while (gIrqLive) {
++		IOSleep(100);
++		if (irqWatch()) {
+ 			gIrqLive = false;
+-		if (tick % 10)
+-			continue;
+-		if (censusOpen) {
+-			bool now = value("rmb-census") >= 0;
+-			if (!now)
+-				censusIgn = false;  // deleted: the next appearance counts
+-			else if (!censusSeen && !censusIgn) {
+-				char when[24];
+-				snprintf(when, sizeof(when), "on request %u", ++censusCount);
+-				displayGopCensus(when);
+-			}
+-			censusSeen = now;
+-		}
+-		if (!triggersOpen)
+-			continue;
+-		uint64_t ctrl = gCtrl4a;
+-		if (!ignIrq && !gIrqDone) {
+-			int v = value("rmb-irq");
+-			if (v >= 0 && !gIrqDone) {
+-				gIrqDone = true;
+-				if (!ctrl)
+-					LOG("irq: requested, but no controller was seen by enableController: not started");
+-				else {
+-					gIrqLive = v != 'd';  // watch whenever writes may pass, even if startInterrupts fails
+-					gIrqOk = irqStart(ctrl, v == 'd') && gIrqLive;
+-				}
+-			}
+-		}
+-		if (!ignMsg && !gMsg1bDone && value("rmb-msg1b") >= 0) {
+-			gMsg1bDone = true;
+-			if (!ctrl || !orgMessageAccelerator || !orgDoesAcceleratorExist)
+-				LOG("4a: msg1b: requested, but no controller seen by enableController or messageAccelerator not hooked: not sent");
+-			else if (!(gIrqLive && gIrqOk) && !checkKernelArgument("-rmbmsg1bfree"))
+-				LOG("4a: msg1b: refused: startInterrupts has not run with its writes passing (rmb-irq=1 first), or the ring was stopped");
+-			else
+-				sendMsg1b(ctrl, "NVRAM");
++			thread_wakeup(hpdEvent());  // 0246: the HDMI thread goes back to looking
+ 		}
+ 	}
+ 	LOG("4a: triggers: thread done");
+@@ -556,6 +524,10 @@ void ihFlush(uint8_t *ring, uint32_t from, uint32_t to) {
+ 		gIhClient[dw0 & 0x1f]++;
+ 		if ((dw0 & 0xff) == 4)
+ 			gIhDceSrc[(dw0 >> 8) & 0xff]++;
++		if ((dw0 & 0xffff) == (IhSrcHpd << 8 | 4)) {  // 0246
++			hpdIrqMask();
++			thread_wakeup(hpdEvent());
++		}
+ 	}
+ 	gIhFlushEntries += n;
+ 	gIhFlushStale += stale;
+diff --git a/src/RembrandtGfx/mmio.cpp b/src/RembrandtGfx/mmio.cpp
+index 14aec89..3ae444a 100644
+--- a/src/RembrandtGfx/mmio.cpp
++++ b/src/RembrandtGfx/mmio.cpp
+@@ -81,7 +81,19 @@ static bool stage3MayWrite(uint32_t reg) {
+ // dcn_3_1_6_offset.h), written by gopfb's 'amtr' flip. Nothing else of the DCN.
+ bool gGopFlipWrites;
+ static bool gopFlipMayWrite(uint32_t reg) {
+-	return gGopFlipWrites && rmbStage() == 3 && rmbStage3Armed() && (reg == 0x3aca || reg == 0x3acb || reg == 0x3aa6 || reg == 0x3aa7);  // + HUBP0 ADDR/TILING_CONFIG (0040)
++	return gGopFlipWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       (reg == 0x3aca || reg == 0x3acb || reg == 0x3aa6 || reg == 0x3aa7 ||  // + HUBP0 ADDR/TILING_CONFIG (0040)
++	        ((gHdmiMirror || gFb1Online) && (reg == 0x3ba6 || reg == 0x3ba7 || reg == 0x3b82 || reg == 0x3b83)));  // 0117/0119: HUBP1
++}
++// Patch 0117: pipe 1 set up as a copy of pipe 0 (the eDP's), to scan out the same surface on the
++// HDMI port: HUBP1/HUBPREQ1/HUBPRET1 (0x3b81-0x3c11), DPP_TOP1/CNVC_CFG1/DSCL1/CM1 (0x42f0-0x4445), MPCC1
++// (0x9020-0x902d), MPC_OUT1_MUX (0x9584), DCHUBBUB_DET1_CTRL (0x398d), DPG1 (0x4d6e). Never pipe 0.
++bool gMirrorWrites;
++volatile bool gHdmiMirror;
++static bool mirrorMayWrite(uint32_t reg) {
++	return gMirrorWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= 0x3b81 && reg <= 0x3c1b) || (reg >= 0x42f0 && reg <= 0x4445) || (reg >= 0x9020 && reg <= 0x902d) || reg == 0x9584 ||
++	        reg == 0x398d || reg == 0x4d6e);  // 0117b: + HUBP1's cursor block (0x3c14-0x3c1b)
+ }
+ 
+ // Patch 0055 (vcn.cpp self-test): MMHUB 2.3 MMVM_INVALIDATE_ENG17_REQ (0x1A000 + 0xa89), the engine
+@@ -89,6 +101,45 @@ static bool gopFlipMayWrite(uint32_t reg) {
+ bool gVcnSelfTestWrite;
+ static bool vcnMayWrite(uint32_t reg) {
+ 	return gVcnSelfTestWrite && reg == 0x1A000 + 0xa89;
++// Patch 0071 (-rmbhwcursor): the HUBP0 cursor block (CURSOR0_0_CURSOR_CONTROL..DST_OFFSET 0x678-0x67f,
++// HUBPREQ0_CURSOR_SETTINGS 0x65c) and DPP0's CNVC_CUR0_CURSOR0_CONTROL / COLOR0 / COLOR1 (0xcf1-0xcf3),
++// on DCN base 0x34C0 (dcn_3_1_6_offset.h). Nothing else of the DCN.
++bool gHwCursorWrites;
++// Patch 0074 (-rmbhdmidiag): DC_GPIO_DDC2_MASK / _A / _EN (0x5d94-0x5d96), the HDMI port's DDC pins,
++// driven as a software I2C master to read the monitor's EDID. Nothing else.
++bool gHdmiDdcWrites;
++static bool hdmiDdcMayWrite(uint32_t reg) {
++	return gHdmiDdcWrites && rmbStage() == 3 && rmbStage3Armed() && reg >= 0x5d94 && reg <= 0x5d96;
++}
++// Patch 0075 (-rmbhdmiout): set only while a requested HDMI bring-up step runs (display.cpp hdmiout).
++// Pipe 1 of DCN 3.1.6 (dcn_3_1_6_offset.h, DCN bases 0xC0 / 0x34C0): OTG1_PIXEL_RATE_CNTL, DP_DTO1_PHASE /
++// _MODULO (0x144-0x146), VTG1_CONTROL (0x39ee), DMCUB_INBOX1_WPTR (0x3696), FMT1 / DPG1 / OPPBUF1 / OPP_PIPE1
++// (0x4d56-0x4da6), ODM1 (0x4f9a-0x4fa1), OTG1 (0x506a-0x50e7), DIG1 FE/HDMI/BE/TMDS (0x564b-0x569e).
++// Never PHY B's UNIPHY/RDPCS block (the firmware owns it), never pipe 0 (the eDP).
++bool gHdmiOutWrites;
++static bool hdmiOutMayWrite(uint32_t reg) {
++	return gHdmiOutWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= 0x144 && reg <= 0x146) || reg == 0x39ee || reg == 0x3696 || (reg >= 0x4d56 && reg <= 0x4da6) ||
++	        (reg >= 0x4f9a && reg <= 0x4fa1) || (reg >= 0x506a && reg <= 0x50e7) || (reg >= 0x564b && reg <= 0x569e));
++}
++// Patch 0080: set only while hdmiout::dmubLoad stops the GOP's DMCUB, sets up the windows and mailboxes for the
++// Linux firmware the PSP loaded and releases it: the DMCUB block (REGION4/5, CW0-7, INBOX/OUTBOX, SCRATCH,
++// CNTL, GPINT, CNTL2: DCN base 0x34C0 + 0x196-0x200), MMHUBBUB_SOFT_RESET (+0x342), and the VBIOSSMC
++// mailbox (MP1_SMN_C2PMSG_67/83/91: 0x16283 / 0x16293 / 0x1629b) for the Z-state messages.
++bool gDmubLoadWrites;
++static bool dmubLoadMayWrite(uint32_t reg) {
++	constexpr uint32_t D = 0x34C0;
++	return gDmubLoadWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	       ((reg >= D + 0x196 && reg <= D + 0x200) || reg == D + 0x342 || reg == 0x16283 || reg == 0x16293 || reg == 0x1629b);
++}
++static bool hwCursorMayWrite(uint32_t reg) {
++	constexpr uint32_t D = 0x34C0;
++	return (gHwCursorWrites && rmbStage() == 3 && rmbStage3Armed() &&
++	           (reg == D + 0x65c || (reg >= D + 0x678 && reg <= D + 0x67f) || (reg >= D + 0xcf1 && reg <= D + 0xcf3) ||
++	            reg == 0x9000 + 0x513 ||  // 0094: CUR_VUPDATE_LOCK_SET0 (MPC cursor lock, OPP0)
++	            ((gHdmiMirror || gFb1Online) && (reg == D + 0x65c + 0xdc || (reg >= D + 0x678 + 0xdc && reg <= D + 0x67f + 0xdc) ||
++	                             (reg >= D + 0xcf1 + 0x16b && reg <= D + 0xcf3 + 0x16b) || reg == 0x9000 + 0x518)))) ||  // 0117b: pipe 1; 0126: + fb1's own cursor
++	       (rmbStage() == 3 && dalDryAuxMayWrite(reg));  // 0097: the DAL dry run's own AUX0 transaction (display.cpp)
+ }
+ 
+ void mmioWrite(uint32_t reg, uint32_t value) {
+@@ -174,42 +225,32 @@ uint64_t carvePhysBase() {
+ 	return (uint64_t)(mmioRead(0x1260 + 0x16e7) & 0xFFFFFF) << 24;
+ }
+ 
+-// Caller holds vramLock.
+-static bool carveRead64Locked(uint64_t off, uint64_t &v) {
++// Patch 0115: the DMCUB read zeros where the kext had written its commands, VBIOS image and REGION4 copy, while
++// the CPU read back what it wrote, and the CPU read zeros where the firmware had written its trace: the carve-out
++// pages behave as if cached on the CPU side despite kIOMapInhibitCache (the DMCUB's reads and writes are not
++// snooped). CLFLUSH writes a line back to memory and drops it, whatever the mapping's memory type.
++void carveFlush(volatile const void *p, uint32_t len) {
++	uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(63), e = reinterpret_cast<uintptr_t>(p) + len;
++	__asm__ volatile("mfence" ::: "memory");
++	for (; a < e; a += 64)
++		__asm__ volatile("clflush (%0)" ::"r"(a) : "memory");
++	__asm__ volatile("mfence" ::: "memory");
++}
++IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr) {
+ 	uint64_t base = carvePhysBase();
+-	if (!base || base == 0xFFFFFFull << 24 || off >= 0x80000000ULL)
+-		return false;
+-	uint64_t page = off & ~0xFFFULL;
+-	if (page != gCarvePageOff) {
+-		if (gCarvePage)
+-			gCarvePage->release();
+-		if (gCarveMd)
+-			gCarveMd->release();
+-		gCarvePage = nullptr;
+-		gCarvePageOff = ~0ULL;
+-		gCarveMd = IOMemoryDescriptor::withAddressRange(base + page, 0x1000, kIODirectionIn, nullptr);
+-		if (!gCarveMd)
+-			return false;
+-		gCarvePage = gCarveMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, 0, 0x1000);
+-		if (!gCarvePage)
+-			return false;
+-		gCarvePageOff = page;
++	if (!ptr || !base || base == 0xFFFFFFull << 24 || !len || off + len > 0x80000000ULL)
++		return nullptr;
++	uint64_t first = off & ~0xFFFULL, size = ((off + len + 0xFFF) & ~0xFFFULL) - first;
++	auto md = IOMemoryDescriptor::withAddressRange(base + first, size, kIODirectionInOut, nullptr);
++	if (!md)
++		return nullptr;
++	auto map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, 0, size);
++	md->release();
++	if (map) {
++		*ptr = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + (off - first));
++		carveFlush(*ptr, len);  // 0115: reads after this come from memory
+ 	}
+-	v = *reinterpret_cast<volatile uint64_t *>(gCarvePage->getVirtualAddress() + (off & 0xFFF));
+-	return true;
+-}
+-
+-// Carve-out read by physical address at any offset (only with -rmbhdpwatch); ~0 if unavailable.
+-uint64_t carveRead64(uint64_t off) {
+-	auto l = gCarveRead ? vramLock() : nullptr;
+-	if (!l)
+-		return ~0ULL;
+-	IOLockLock(l);
+-	uint64_t v;
+-	if (!carveRead64Locked(off, v))
+-		v = ~0ULL;
+-	IOLockUnlock(l);
+-	return v;
++	return map;
+ }
+ 
+ uint64_t vramRead64(uint64_t off) {
+@@ -292,9 +333,31 @@ void ihStopNow(const char *why) {
+ 	}
+ }
+ 
++// Patch 0246: HPD1_DC_HPD_INT_CONTROL (0x34C0 + 0x1f1d): ACK bit 0, POLARITY bit 8 (1 = on connect), EN bit 16, as Linux's hpd_ack
++// (irq_service_dcn31.c). The only register written here. One shot: the interrupt itself masks it (hpdIrqMask, called from the
++// interrupt ring's reader, so nothing but the write), the HDMI thread arms it again.
++static constexpr uint32_t Hpd1IntCtl = 0x53dd;
++static volatile bool gHpdArmed;
++void hpdIrqArm(bool high) {
++	if (rmbStage() != 3 || !rmbStage3Armed() || !mapMmio())
++		return;
++	uint32_t v = (gMmio[Hpd1IntCtl] & ~0x10101u) | (high ? 0x100 : 0);
++	gMmio[Hpd1IntCtl] = v;
++	gMmio[Hpd1IntCtl] = v | 1;
++	gHpdArmed = true;
++	OSSynchronizeIO();
++	gMmio[Hpd1IntCtl] = v | 0x10000;
++}
++void hpdIrqMask() {
++	if (gHpdArmed)
++		gMmio[Hpd1IntCtl] = gMmio[Hpd1IntCtl] & ~0x10001u;
++}
++
+ static IONotifier *gPciNotifier;
+ static IOPCIDevice *gGpuPci;
+ static IOPCIAddressSpace gGpuSpace;
++// Patch 0080: a property of the GPU's PCI nub (ATY,bin_image = the VBIOS OpenCore injects). Caller releases.
++OSObject *gpuCopyProperty(const char *name) { return gGpuPci ? gGpuPci->copyProperty(name) : nullptr; }
+ // At publish macOS has not enabled memory decode yet: turn it on for the quiesce, then restore
+ // COMMAND. If INTx is still pending afterwards, set Interrupt Disable (Apple's driver uses MSI).
+ // Virtual calls only (no IOPCIFamily symbol imports); the nub was identified by its properties.
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 0a65159..8acb990 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -62,6 +62,26 @@ void mmioWrite(uint32_t reg, uint32_t value);
+ // Patch 0038: set by display.cpp (gopfb) with -rmbgopflip; lets stage 3 write HUBP0's primary surface
+ // address (0x3aca/0x3acb) and nothing else of the display engine. Defined in mmio.cpp.
+ extern bool gGopFlipWrites;
++extern volatile bool gScalerWrites;  // patch 0148
++extern volatile bool gVblWrites;     // patch 0151
++extern bool gHwCursorWrites;  // patch 0071
++extern bool gHdmiDdcWrites;   // patch 0074
++// Patch 0075 (-rmbhdmiout): while a requested HDMI step runs, the pipe-1 registers it programs (OTG1,
++// ODM1, VTG1, OPP1 pipe/FMT/DPG, DIG1, OTG1's DCCG pixel rate/DTO) and DMCUB_INBOX1_WPTR pass.
++extern bool gHdmiOutWrites;
++// Patch 0080: while hdmiout::dmubLoad brings up the Linux DMCUB: the DMCUB block, MMHUBBUB_SOFT_RESET, VBIOSSMC mailbox.
++extern bool gDmubLoadWrites;
++extern bool gMirrorWrites;  // 0117
++extern volatile bool gHdmiMirror;
++extern volatile bool gFb1Online;  // 0119: fb1 is the HDMI display  // 0117: pipe 1 scans out what pipe 0 shows
++// Patch 0080: LOAD_IP_FW through HWLibs' own PSP submit at run time (firmware.cpp). Returns the submit's
++// result, or -1 no PSP seen yet, -2 per-entry staging buffers (not handled), -3 no staging buffer, -4 too big.
++int pspLoadIpFw(uint32_t type, const uint8_t *img, uint32_t size, uint32_t *tos, uint64_t *stagingMc);
++class OSObject;
++OSObject *gpuCopyProperty(const char *name);  // 0080: GPU PCI nub property (caller releases)
++bool displayHwCursorWanted();                              // 0071: -rmbhwcursor on the gopfb path
++void displaySetConvertCursor(mach_vm_address_t fn);        // 0071: IOFramebuffer::convertCursorImage
++void displayPresPause(bool pause);                         // 0156: Apple's presenter waits while the machine sleeps or goes off
+ void applyGcGolden();
+ void haltGfxEngines(const char *why);
+ void smuExitReset(const char *tag);
+@@ -91,7 +111,7 @@ extern volatile bool gKiqSleepSkip;
+ void diskLogSync(unsigned ms);
+ void syncSdmaAddrConfig(const char *when);
+ void dmubPollerStart();
+-void dmubResetForLoad();
++void dmubResetForLoad(uint32_t skip = 0);  // 0111: skip mask, see dmub.cpp
+ void inboxReset();
+ // VBIOSSMC (Rembrandt display SMU mailbox) message; returns the response, arg reg holds the granted value.
+ uint32_t vbiosSmcSend(uint32_t msg, uint32_t param);
+@@ -157,10 +177,13 @@ int gpuIrqState(char *buf, int n);
+ void ihFlushStats(uint32_t &calls, uint32_t &entries, uint32_t &stale);
+ // IH entries seen by the ihflush wrapper: per client id (low 5 bits) and DCE (client 4) per src id.
+ extern volatile uint32_t gIhClient[32], gIhDceSrc[256];
+-// NVMe + xHCI controllers (saved at PCI publish): PCI status and MSI / MSI-X target CPU + vector.
+-int pciIrqTargets(char *buf, int n);
+-// Line logged AND kept for the disk-stall panic text, which prints the kept lines first (the
+-// NVRAM panic record holds only ~2.5 KB, newest-lines selection cut the decisive ones before).
++// Patch 0246: the HDMI port's hot plug interrupt. An entry of source 9 masks it and wakes who waits on hpdEvent().
++constexpr uint32_t IhSrcHpd = 9;  // DCN_1_0__SRCID__DC_HPD1_INT (Linux irqsrcs_dcn_1_0.h): the HPDs share it
++inline event_t hpdEvent() { return const_cast<uint32_t *>(&gIhDceSrc[IhSrcHpd]); }
++bool irqLive();              // kern_start.cpp: the interrupt ring runs
++void hpdIrqArm(bool high);   // mmio.cpp: one interrupt once HPD1 is high (or low)
++void hpdIrqMask();
++// Line logged AND kept for the disk-stall panic text, which prints the kept lines first.
+ void panicKeep(const char *fmt, ...) __printflike(1, 2);
+ // Panic at once with the kept lines first ("disk log write stuck 0 s" header).
+ [[noreturn]] void keepPanic();
+@@ -170,7 +193,11 @@ uint64_t vramRead64(uint64_t off);
+ // address; with gCarveRead, vramRead64 past the BAR uses it instead of MM_INDEX.
+ extern bool gCarveRead;
+ uint64_t carvePhysBase();
+-uint64_t carveRead64(uint64_t off);
++// Patch 0075: uncached read/write kernel mapping of len bytes of the carve-out at VRAM offset off
++// (physical carvePhysBase() + off); *ptr = the byte at off. Release the map when done. nullptr if unavailable.
++class IOMemoryMap;
++IOMemoryMap *carveMapRw(uint64_t off, uint32_t len, volatile uint8_t **ptr);
++void carveFlush(volatile const void *p, uint32_t len);  // 0115: CLFLUSH each 64-byte line (write back + drop)
+ // 32-bit write to CPU-visible VRAM (BAR0 window only).
+ bool vramWrite32(uint64_t off, uint32_t value);
+ 
+-- 
+2.50.1 (Apple Git-155)
+

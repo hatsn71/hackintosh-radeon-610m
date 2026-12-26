@@ -1,0 +1,15 @@
+fb_base 0xf400000000
+CW0      dmcub 00000000..0002608f  mc 000000043ffb0000  enable-bit 1
+CW1      dmcub 01000000..010d9f6f  mc 000000043ffd6100  enable-bit 1
+CW2      dmcub 00000000..00000000  mc 0000000000000000  enable-bit 0
+CW3      dmcub 03000000..0301ffff  mc 000000f47fe20000  enable-bit 1
+CW4      dmcub 04000000..0400ffff  mc 000000f47fe40000  enable-bit 1
+CW5      dmcub 05000000..0500ffff  mc 000000f47fe50000  enable-bit 1
+CW6      dmcub 06000000..0600ffff  mc 000000f47fe60000  enable-bit 1
+CW7      dmcub 07000000..00000000  mc 0000000000000000  enable-bit 0
+REGION4  dmcub 80000000..8000ffff  mc 000000f47fe00000  enable-bit 1
+REGION5  dmcub a0000000..a0000000  mc 0000000000000000  enable-bit 0
+INBOX0 base 00000000 size 0 rptr 0 wptr 0 -> None mc - vram -
+INBOX1 base 80000000 size 2000 rptr 240 wptr 240 -> REGION4 mc 0xf47fe00000 vram 0x7fe00000
+OUTBOX0 base 00000000 size 0 rptr 0 wptr d20 -> None mc - vram -
+OUTBOX1 base 00000000 size 0 rptr 0 wptr 0 -> None mc - vram -

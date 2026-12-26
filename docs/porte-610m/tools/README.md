@@ -27,3 +27,12 @@ Small programs written during the port to read what the hardware, the firmware a
 | `ipdisc_parse_test.py` | User-space test of `ipdisc.cpp`, the IP discovery reader of the port: cuts the parser out of the real source, compiles it with ASan and UBSan and runs it over a fake register bank, valid tables, tables corrupted on purpose and random mutations. `--decode` prints what the kext would print for a real discovery binary; `--write-sample` writes the valid synthetic table. | `python3 ipdisc_parse_test.py PATH/src/RembrandtGfx/ipdisc.cpp [iterations]` |
 | `m1_compile_check.sh` | Compiles each RembrandtGfx object with the exact flags of its `Makefile`, without linking. | `SDK=.../MacKernelSDK LILU=.../Lilu-1.7.2/Lilu bash m1_compile_check.sh REPO_ROOT OUT_DIR ["extra flags for ipdisc.cpp"]` |
 | `fz-recorta-log.sh` ("cut the log") | On macOS, cuts the last boot out of the cumulative driver log, stores it in `~/fzdrv` with the stage, the patch and the kext SHA in the name, and shows the lines that decide stage 3. | `bash fz-recorta-log.sh [log file, default /private/var/log/rmb-msgbuf.log]` |
+
+## DMCUB and display registers
+
+| Tool | What it does |
+|---|---|
+| `dmcub_capture.py`, `reg_capture.py` | On Linux: record the DMCUB's commands and the display registers (see [`../LINUX-DMCUB-CAPTURE.md`](../LINUX-DMCUB-CAPTURE.md)). |
+| `macos_readall.sh` | The same registers on macOS, through the kext. |
+| `dcn316_regs_full.txt`, `mmhub230_regs_full.txt` | The register lists they read. |
+| `dmcub-re/` | Disassembly helpers for the DMCUB firmware (see [`../DMCUB-FW-RE.md`](../DMCUB-FW-RE.md)). |
