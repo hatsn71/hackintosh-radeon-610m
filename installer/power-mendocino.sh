@@ -275,7 +275,7 @@ if action == 'enable':
     at = next((i + 1 for i, e in enumerate(ka) if e.get('BundlePath') == 'Lilu.kext'), None)
     if at is None: sys.exit('   no Lilu.kext in Kernel > Add')
     ka.insert(at, {'Arch': 'x86_64', 'BundlePath': 'MendocinoPowerManagement.kext',
-                   'Comment': 'MendocinoPowerManagement 0.4.6 (CPU idle C1/C2, TSC sync), instead of AMDRyzenCPUPowerManagement and AmdTscSync',
+                   'Comment': 'MendocinoPowerManagement 0.4.7 (CPU idle C1/C2, TSC sync), instead of AMDRyzenCPUPowerManagement and AmdTscSync',
                    'Enabled': True, 'ExecutablePath': 'Contents/MacOS/MendocinoPowerManagement', 'MaxKernel': '',
                    'MinKernel': '24.6.0', 'PlistPath': 'Contents/Info.plist'})
     for e in ka:

@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### MendocinoPowerManagement `0.4.7`: no lock-timeout panic in the first half second after an S3 wake (2026-12-23)
+
+- **Cause**: the firmware hands CPU 0 back from S3 with a TSC just below 2^64 (-0.41 to -0.52 s in 22 of 22 panic reports). XNU compares lock deadlines with the TSC as unsigned numbers, so in the last 0.12 s before the wrap a lock that CPU 0 has to wait for times out at once. 4 panics fit: `RWLock` timeouts 0.35 to 0.37 s after a wake (2026-12-21 16:29 and 22:04, 2026-12-22 00:50) and a ticket spinlock timeout at 0.33 s (2026-12-23 06:22).
+- **Fix**: CPU 0's TSC is set to 0 in `rtc_nanotime_init`, at the wake, before XNU takes it as its time base and before the other CPUs start. `MendocinoTscSyncWake` in ioreg shows the value the firmware left. `-rmbnotscsync` turns it off with the rest of the TSC sync. **Not tested on the hardware yet.**
+
 ### MendocinoPowerManagement `0.4.6`: CPPC back after an S3 wake; the GPU battery cap at 1000 MHz (2026-12-23)
 
 - **CPPC after S3**: an S3 wake leaves CPPC off (`mendocino-cppc.log`: EPP reads 0 and is not re-applied until the next boot), and the kext and `mendocino-pmctl --cppc-auto` allowed one initialization per boot. Now the kext forgets that at a wake and the CPPC daemon enables it again within about a minute. The checks on the MSRs' values stay. **Tested** on the V14 G4 AMN with one short sleep: EPP 224 back 65 s after the wake (the first try, 5 s after it, was refused), and 232 taken when the charger was unplugged.
@@ -16,6 +21,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Measured** on the V14 G4 AMN: 2.5 billion cycles apart before, 280 after the boot sync and 224 after the sync of an S3 wake.
 - **C-states**: `MendocinoCStates` in ioreg shows that C2 (port `0x414`) enters CC6 on all 8 CPUs.
 - **`power-mendocino.sh enable`** disables AmdTscSync and CpuTscSync, and refuses a kext older than 0.4.3; `disable` turns AmdTscSync back on.
+
+### Kext `0245`: a hang after a sleep with dark wakes in it (2026-12-23)
+
+Patch `0245` onto `0244`. **Not tested on the hardware yet.** With `0239` to `0244`, a laptop that woke in the background and slept again could hang at the next full wake: the panel came on, but WindowServer waited in `IOGraphicsAccelerator2::acceleratorWaitEnabled` until the watchdog reported it. Each sleep sends the framebuffers' `WillSleep` again and the accelerator counts them, but the kext answered a repeated one with a single `DidWake`. Now each `WillSleep` gets its `DidWake`, however many dark wakes there were. The recording and replay code passes a simulation with 1, 2, 3 and 9 sleeps in a row; the old code gets stuck in it from 2 on.
 
 ### Kext `0244`: sleep with an HDMI monitor connected (2026-12-22)
 

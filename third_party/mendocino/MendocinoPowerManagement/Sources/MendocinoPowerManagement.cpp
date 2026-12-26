@@ -631,7 +631,7 @@ OSDefineMetaClassAndStructors(MendocinoPowerManagement, IOService);
 
 bool MendocinoPowerManagement::start(IOService *provider) {
 	if (!IOService::start(provider)) return false;
-	setProperty("MendocinoPowerManagementVersion", "0.4.6");
+	setProperty("MendocinoPowerManagementVersion", "0.4.7");
 	setProperty("MendocinoPowerManagementMode", "HLT default; ACPI C1 MWAIT or C2 SystemIO opt-in");
 	registerService();
 	MPM_TRACE("IOKit service registered; mode and per-CPU counters available through privileged one-shot client");
