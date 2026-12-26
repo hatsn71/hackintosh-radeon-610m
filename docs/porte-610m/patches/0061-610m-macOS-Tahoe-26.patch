@@ -1,0 +1,49 @@
+From 284529a05fdee24309988ebc7eec5c6fec0d6bbb Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:48:43 +0700
+Subject: [PATCH 61/71] 610m: macOS Tahoe 26
+
+Lilu's MaxKernel goes from Sequoia to Tahoe. The stage 3 preflight records only GC 10.3.x from
+gc_get_hw_version: Tahoe's DMCUB code calls it with DCN 3.1.2.
+
+Old patches 0049, 0050.
+
+The patches from 0061 on are one feature each. They are cut from one tested tree, so only the whole series builds.
+Numbers above 0060 in code comments ("patch 0151") are those of the old one-step-per-patch series, tag series-0248.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/kern_start.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index c2f9ba0..634e047 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1011,7 +1011,12 @@ static uint64_t wrap_psp_asic_type_init(uint64_t psp, uint64_t info, uint64_t c,
+ static mach_vm_address_t org_gc_get_hw_version;
+ static uint64_t wrap_gc_get_hw_version(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	auto v = reinterpret_cast<Fn6>(org_gc_get_hw_version)(a, b, c, d, e, f) & 0xFFFFFFFF;
+-	gSawGcVersion = static_cast<uint32_t>(v);
++	// _gc_get_hw_version only packs the (major, minor, revision) struct it is handed. On Tahoe 26
++	// _dmcub_set_fw_entry_info and the _dmcub_dcn*_get_fw_constrant helpers call it with the DCN
++	// version during TlsSwInit, after gc_sw_init: DCN 3.1.2 (0x30102) overwrote the GC 10.3.3 seen
++	// here and the stage 3 preflight blocked ttl_hw_init (no accelerator, no Metal). Keep only GC 10.3.x.
++	if ((v >> 8) == 0xa03)
++		gSawGcVersion = static_cast<uint32_t>(v);
+ 	static bool logged;
+ 	if (!logged) {
+ 		logged = true;
+@@ -1907,6 +1912,8 @@ PluginConfiguration ADDPR(config) {
+ 	bootargDebug, arrsize(bootargDebug),
+ 	bootargBeta, arrsize(bootargBeta),
+ 	KernelVersion::BigSur,
+-	KernelVersion::Sequoia,
++	// Tahoe (26): every Apple symbol, byte pattern and prologue the stage-3 state uses was checked
++	// against 26.7.3 (25G342) with installer/check-binaries.py; Lilu >= 1.7.1 loads on 26.
++	KernelVersion::Tahoe,
+ 	pluginStart
+ };
+-- 
+2.50.1 (Apple Git-155)
+
