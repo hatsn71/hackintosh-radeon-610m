@@ -59,12 +59,14 @@ SOFTWARE.
 ## Hardware Programming References (No Code Copied)
 
 - **Linux `amdgpu`** (v6.12; GPL-2.0 and MIT per file): register offsets and bitfields (`dcn_3_1_6_offset.h`, `dcn_3_1_6_sh_mask.h`), documented sequences (`hubp3_program_tiling`, OPTC, PSP, and GFX programming). Identical lines: 0.
+- **Linux HD Audio** (`sound/hda/codecs/realtek`, GPL-2.0): what coefficient `0x10` bit 9 does on the ALC257 and the microphone boost limit. Read-only reference.
 - **Mesa** (MIT): AddrLib's `addrinterface.h` (`ADDR2_SURFACE_FLAGS` bit ordering) and `radeonsi` values for Mendocino (`GE_PC_ALLOC`). Read-only reference.
 - **IOGraphics-599** (Apple, APSL 2.0): public source code consulted for `IOFramebuffer::open` call ordering and `IOBootNDRV` behavior. Identical lines: 0.
 
 ## Tools
 
 - [Lilu](https://github.com/acidanthera/Lilu) and [OpenCore](https://github.com/acidanthera/OpenCorePkg) (acidanthera, BSD-3-Clause). The kext compiles against Lilu; neither tool is redistributed in this repository.
+- [AppleALC](https://github.com/acidanthera/AppleALC) (acidanthera, BSD-3-Clause) and [SimpleHDA](https://github.com/laobamac/SimpleHDA) (laobamac): built-in audio. `installer/audio-alc257.sh` downloads the AppleALC release and adds two verbs to one layout in the user's copy; neither is redistributed here.
 
 ## Apple
 
