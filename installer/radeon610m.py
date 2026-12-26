@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 Roger Luft <https://github.com/RLuf>
 # Part of the Radeon 610M macOS port: https://github.com/RLuf/hackintosh-radeon-610m-sequoia
+# Changed by hatsn71 (2026-12-26): the name System Information shows, the config.plist comment.
 """Tools of the RembrandtGfx installer for the Radeon 610M (1002:1506).
 
 Uses only the Python 3 standard library. Always run it with `python3 -I`.
@@ -50,13 +51,14 @@ def gpu_properties(rom):
         "ATY,bin_image": rom,
         "CFG_NO_BOOT_PWDN": bytes.fromhex("0100000000000000"),
         "CFG_USE_AGDC": bytes(8),
-        "model": "AMD Radeon RX 6600",
+        # What System Information shows; Apple's driver matches the device-id above (Navi 23).
+        "model": "AMD Radeon 610M",
     }
 
 KEXT_ENTRY = {
     "Arch": "Any",
     "BundlePath": "RembrandtGfx.kext",
-    "Comment": "Radeon 610M (RLuf/hackintosh-radeon-610m-sequoia)",
+    "Comment": "Radeon 610M (hatsn71/hackintosh-radeon-610m)",
     "Enabled": True,
     "ExecutablePath": "Contents/MacOS/RembrandtGfx",
     "MaxKernel": "",

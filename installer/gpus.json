@@ -7,14 +7,15 @@
       "state": "supported",
       "driver": "RembrandtGfx",
       "revisions": {
-        "c1": "Ryzen 5 7520U: Lenovo IdeaPad 1 82X5 (reference machine), HP 14-em0021la (issue #1)",
+        "c1": "Ryzen 5 7520U: Lenovo IdeaPad 1 82X5 (reference machine), HP 14-em0021la (issue #1), V14 G4 AMN (hatsn71)",
         "c2": "Ryzen 3 7320U: presented as C1 by the driver since v0043 (patch 0051; issues #3 and #6)"
       },
       "macos": {
         "24H32": "15.8.1, Lenovo 82X5 (reference machine)",
         "24H241": "15.8.3, HP 14-em0021la (issue #1), Asus E1404FA (issue #3)",
         "24H326": "15.8.4, HP 15 with Ryzen 3 7320U (issue #6)",
-        "24H350": "15.8.5, Lenovo 82X5 (reference machine), release v0044: stage 3 preflight passed, 46592-byte ROM on the device, Metal command buffer completed"
+        "24H350": "15.8.5, Lenovo 82X5 (reference machine), release v0044: stage 3 preflight passed, 46592-byte ROM on the device, Metal command buffer completed",
+        "25G342": "26.7.3 (Tahoe), Lenovo V14 G4 AMN: Metal, OpenGL, hardware video, HDMI and S3 sleep (hatsn71/hackintosh-radeon-610m)"
       },
       "source": "patch 0001, README"
     },

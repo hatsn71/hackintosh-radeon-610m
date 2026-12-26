@@ -3,6 +3,8 @@
 # Copyright (C) 2026 Roger Luft <https://github.com/RLuf>
 # Part of the Radeon 610M macOS port: https://github.com/RLuf/hackintosh-radeon-610m-sequoia
 #
+# Changed by hatsn71 (2026-12-26): macOS Tahoe 26, --update, a stand-in for `defaults`.
+#
 # Tests the whole flow of installer/install-610m.sh on a made-up machine: card detection and refusal,
 # the macOS build on record, the hooks check, both EFI backups, --apply, the post-boot check and --undo;
 # and the one-command flow: the EFI partition found without the boot-path variable, the copy of the VFCT
@@ -16,7 +18,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 command -v python3 >/dev/null || { echo "this test needs python3"; exit 2; }
 mkdir -p "$T/bin" "$T/home" "$T/pkg/installer" "$T/esp/EFI/OC/Kexts/Lilu.kext" "$T/pkg/RembrandtGfx.kext/Contents/MacOS"
-cp "$ROOT"/installer/* "$T/pkg/installer/"
+cp -R "$ROOT"/installer/. "$T/pkg/installer/"
 I=$T/pkg/installer/install-610m.sh
 echo "kext binary stand-in" > "$T/pkg/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx"
 
@@ -93,6 +95,7 @@ mk shutdown "echo \"\$*\" >> '$T/shutdown'"
 mk open "echo \"\$*\" >> '$T/opened'"
 echo 501 > "$T/uid"; echo tester > "$T/console-user"; echo 0 > "$T/osascript-rc"; : > "$T/chowned"; : > "$T/osascript"; : > "$T/shutdown"; : > "$T/opened"
 mk sudo 'exec "$@"'
+mk defaults "[ \"\$1\" = read ] && { cat '$T/gva' 2>/dev/null; exit; }; echo \"\$*\" >> '$T/defaults'; echo 1 > '$T/gva'"
 mk ditto 'mkdir -p "$2" && cp -R "$1/." "$2/"'
 mk kmutil "cat '$T/loaded'"
 mk system_profiler "cat '$T/metal'"
@@ -279,5 +282,28 @@ check "and are handed to that person" 'grep -q "^-R tester $T/userhome/Radeon610
 echo root > "$T/console-user"; run
 check "nobody logged in at the Mac: says so and keeps to its own home folder" '[ $RC = 0 ] && has "running as root and the person logged in at this Mac could not be told"'
 echo 501 > "$T/uid"; echo tester > "$T/console-user"
+
+echo "== macOS Tahoe 26, and --update"
+echo 26.9 > "$T/version"; echo 25Z999 > "$T/build"
+cp "$T/hooks.py" "$T/pkg/installer/check-binaries.py"
+echo 1 > "$T/hooks-rc"; run
+check "build not on record: check-binaries.py runs by itself and its failure refuses" '[ $RC = 3 ] && has "hooks stand-in" && has "would not come up on this build"'
+echo 0 > "$T/hooks-rc"; run
+check "it passes: goes on" '[ $RC = 0 ] && has "every point the driver hooks exists on this build"'
+run --undo; NOW=$(state); run --update
+check "--update with no driver in the EFI: stops, EFI as it was" '[ $RC = 1 ] && has "Use --apply for a first installation" && [ "$(state)" = "$NOW" ]'
+rm -f "$T/gva" "$T/defaults"; run --apply
+check "--apply sets the AppleGVA preference once" '[ $RC = 0 ] && [ "$(cat "$T/defaults")" = "write /Library/Preferences/com.apple.AppleGVA gvaForceAMDKE -bool YES" ]'
+CFG=$(cksum < "$T/esp/EFI/OC/config.plist"); INST=$T/esp/EFI/OC/Kexts/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx
+run --update; check "--update with the same kext: nothing to do" '[ $RC = 0 ] && has "the same kext is already installed"'
+mkdir -p "$T/new/RembrandtGfx.kext/Contents/MacOS"; echo "kext patch 0071 (Radeon 610M port by Roger Luft)" > "$T/new/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx"
+ANSWER=no run --update --kext "$T/new/RembrandtGfx.kext"
+check "--update, anything but YES: cancelled, old kext still there" '[ $RC = 1 ] && has "cancelled" && cmp -s "$INST" "$T/pkg/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx"'
+run --update --kext "$T/new/RembrandtGfx.kext"
+check "--update replaces only the kext, not config.plist or the preference" '[ $RC = 0 ] && has "new:       kext patch 0071 (Radeon 610M port by Roger Luft)" && cmp -s "$INST" "$T/new/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx" && [ "$(cksum < "$T/esp/EFI/OC/config.plist")" = "$CFG" ] && [ "$(wc -l < "$T/defaults")" -eq 1 ]'
+BACK=$(printf '%s\n' "$OUT" | sed -n 's/^ *bash .* --update --kext //p' | tail -1)
+run --update --kext "$BACK"
+check "the way back it prints puts the kext from before back" '[ $RC = 0 ] && [ -n "$BACK" ] && cmp -s "$INST" "$T/pkg/RembrandtGfx.kext/Contents/MacOS/RembrandtGfx"'
+run --power; check "--power on Tahoe or another processor: stops, nothing written" '[ $RC = 1 ] && has "--power"'
 
 echo; echo "$PASS passed, $FAIL failed"; [ $FAIL -eq 0 ]
