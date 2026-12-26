@@ -15,54 +15,17 @@
 #   cppc       -rmbcppc-epp   -     MendocinoPowerManagement's CPPC/EPP user client (power-mendocino.sh cppc-on)
 #   hdmiout    -rmbhdmiout    0125  HDMI as a second display: plug in and unplug at any time (NVRAM rmb-hdmi-auto=0 turns the
 #                                   hotplug off); single-link TMDS up to 165 MHz, monitors as wide as the panel
-#   dal        (all of these) 0181  Apple's display core (DAL) drives the panel and HDMI: every feature from daldry to nogop
-#   daldry     -rmbdaldry     0095  the DAL can run in a window that records its register writes; needed by dallive and dalfb
-#   dallive    -rmbdallive    0133  with daldry: the DAL's mode set and flip reach the panel's pipe; needed by dalfb
-#   dalfb      -rmbdalfb      0136  with daldry + dallive: the DAL run happens inside fb 0's enableController (before
-#                                   macOS opens the display) and Apple's own fb 0 boot-display state is kept (gopfb off,
-#                                   step 1; gopfb still answers macOS)
-#   dalfbq     -rmbdalfbq     0140  with dalfb: fb 0's mode questions answered by Apple's own framebuffer (mode 0x2000,
-#                                   information, pixel information, detailed timing; one depth, 32 bpp) (gopfb off, step 2)
-#   dalfbe     -rmbdalfbe     0144  with dalfbq: fb 0's EDID and detailed timings go to Apple's framebuffer (macOS reads
-#                                   the panel's EDID; only timings equal to the boot mode are accepted) (gopfb off, step 3)
-#   dalscale   -rmbdalscale   0149  with dalfbe and gopflip: scaled 16:9 resolutions in System Settings (the panel keeps its
-#                                   1920x1080 timing, DPP0 enlarges; HDMI unplugged; off = 1920x1080 only; 1600x900 needs
-#                                   installer/display-override/install-override.sh too) (gopfb off, step 4)
-#   dalvbl     -rmbdalvbl     0152  with dalfb: vblank from the GPU's interrupt through Apple's framebuffer instead of the kext's
-#                                   timer thread (gopfb off, step 5)
-#   dalpres    -rmbdalpres    0156  with dalfb and gopflip: flips and colours (Night Shift) through Apple's presenter; the kext's
-#                                   own flips stay as the way back and for scaled resolutions / HDMI (gopfb off, step 5)
-#   daltxni    -rmbdaltxni    0157  with dalvbl: "the picture is shown" ('txni') from the GPU's interrupt once the flip is
-#                                   taken, instead of the kext's timer thread (gopfb off, step 5)
-#   dalcur     -rmbdalcur     0160  with dalfb: the hardware cursor through Apple's framebuffer and DAL (unscaled, no HDMI mirror;
-#                                   otherwise the kext's own cursor, as off) (gopfb off, step 5)
-#   dalapt     -rmbdalapt     0162  with dalfb: fb 0's aperture (IOFramebuffer's drawing memory) is Apple's, macOS' screen at
-#                                   +16 MB instead of the GOP picture at VRAM +0 (gopfb off, step 5)
-#   dalagdc    -rmbdalagdc    0164  with dalfb: AGDC 0x711 (fb 0's scaler) and 0x921 (fb 0's link configuration) answered by
-#                                   Apple's AGDC services again (gopfb's when scaled; NVRAM guard) (gopfb off, step 5)
-#   dalen      -rmbdalen      0167  with dalfb: the rest of Apple's enableController that is safe: fb 0's AGDC pointer, its
-#                                   flags, reportCapabilities' properties (gopfb's IOFBScalerInfo kept) (gopfb off, last step)
-#   dalscflip  -rmbdalscflip  0169  with dalscale and dalpres: the flips of a scaled resolution through Apple's presenter too,
-#                                   from 2 s after the switch (gopfb off, step 5)
-#   dalschdmi  -rmbdalschdmi  0170  with dalscale and hdmiout: scaled resolutions on the panel while HDMI is connected, and HDMI
-#                                   plugged in while the panel is scaled (without it the two displays overlap in macOS)
-#   dalcursc   -rmbdalcursc   0172  with dalcur and dalscflip: Apple's cursor in a scaled resolution too, from about 2.5 s after
-#                                   the switch (gopfb off, step 5)
-#   dalhdmi    -rmbdalhdmi    0176  with dalpres, dalscflip and hdmiout: macOS' flips of the HDMI display through Apple's presenter
-#                                   (gopfb off, step 5)
-#   dalhcur    -rmbdalhcur    0177  with dalhdmi and hwcursor: the HDMI display's cursor through Apple's DAL (gopfb off, step 5)
-#   dalbl      -rmbdalbl      0178  with dalpres: the panel's brightness through Apple's DAL (gopfb off, step 5)
-#   gopoff     -rmbgopoff     0179  with dalpres: gopfb only before Apple's parts run, at changeovers and in emergencies (step 5)
-#   scfast     -rmbscfast     0180  with dalscflip: Apple's flips and cursor do not wait 2 s after a mode switch (step 5)
-#   nogop      -rmbnogop      0181  with gopoff: no spare gopfb for what Apple has; what fails is asked of Apple again, if Apple's part
-#                                   stops for good the picture stands still until a restart (step 5)
+#   dal        -rmbdal        0248  Apple's display core (DAL) drives the panel and HDMI: mode, EDID, flips and colours (Night Shift),
+#                                   vblank, cursor, brightness, scaled 16:9 resolutions (1600x900 needs
+#                                   installer/display-override/install-override.sh too). With gopflip, hwcursor and hdmiout.
+#                                   Up to 0247 it was 22 boot-args (-rmbdaldry to -rmbnogop); 'on dal' and 'off dal' take them out
 #   gfxcap     rmbgfxcapbatt=1000 0183  GFXCLK DPM maximum capped on battery (MHz; bare or out-of-range = 1400)
 #   quiet      -rmbquiet      0188  skip per-event debug logs (passes, cursor images, brightness, stats); errors stay
-#   efiboot    -rmbefiboot    0195  with dalfb: fb 0's boot display through Apple's initializeBootDisplay (the kext's emulation is
+#   efiboot    -rmbefiboot    0195  with dal: fb 0's boot display through Apple's initializeBootDisplay (the kext's emulation is
 #                                   the way back when Apple's function declines); not tested on the hardware
 #   lenkeys    -rmbnolenkeys  0194  Fn brightness keys of the V14 G4 AMN (ACPI / Lenovo WMI notifies -> F14 / F15); on unless
 #                                   this switch is present; rmblenkeys=<down>,<up> names the two WMI key values
-#   conhold    -rmbconhold    0201  with dalapt, dalfb, dalpres and gopflip: no black gap in the boot, the firmware's picture stays
+#   conhold    -rmbconhold    0201  with dal and gopflip: no black gap in the boot, the firmware's picture stays
 #                                   on the panel until WindowServer has one (in the kext since 0196, right since 0201)
 #   tickidle   -rmbnotickidle 0243 gopfb's timer thread at 10 Hz instead of 60 while the panel is still and Apple has 'vbl ' and
 #                                   'txni' (fewer wakeups at idle); on unless this switch is present
@@ -80,8 +43,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BACKUPS=${RADEON610M_BACKUPS:-$HOME/Radeon610M-backup}
 STAGED=${RADEON610M_KEXTS:-$HOME/Radeon610M-kexts}
 
-# Every part of Apple's display core, as "on dal" / "off dal"
-DAL="daldry dallive dalfb dalfbq dalfbe dalscale dalvbl dalpres daltxni dalcur dalapt dalagdc dalen dalscflip dalschdmi dalcursc dalhdmi dalhcur dalbl gopoff scfast nogop"
+# The boot-args of Apple's display core before kext 0248
+DAL_OLD=" -rmbdaldry -rmbdallive -rmbdalfb -rmbdalfbq -rmbdalfbe -rmbdalscale -rmbdalvbl -rmbdalpres -rmbdaltxni -rmbdalcur -rmbdalapt -rmbdalagdc -rmbdalen -rmbdalscflip -rmbdalschdmi -rmbdalcursc -rmbdalhdmi -rmbdalhcur -rmbdalbl -rmbgopoff -rmbscfast -rmbnogop "
 
 feature_arg() {
   case "$1" in
@@ -90,28 +53,7 @@ feature_arg() {
     gopflip) echo "-rmbgopflip 38" ;;
     cppc) echo "-rmbcppc-epp 0" ;;
     hdmiout) echo "-rmbhdmiout 125" ;;
-    daldry) echo "-rmbdaldry 95" ;;
-    dallive) echo "-rmbdallive 133" ;;
-    dalfb) echo "-rmbdalfb 136" ;;
-    dalfbq) echo "-rmbdalfbq 140" ;;
-    dalfbe) echo "-rmbdalfbe 144" ;;
-    dalscale) echo "-rmbdalscale 149" ;;
-    dalvbl) echo "-rmbdalvbl 152" ;;
-    dalpres) echo "-rmbdalpres 156" ;;
-    daltxni) echo "-rmbdaltxni 157" ;;
-    dalcur) echo "-rmbdalcur 160" ;;
-    dalapt) echo "-rmbdalapt 162" ;;
-    dalagdc) echo "-rmbdalagdc 164" ;;
-    dalen) echo "-rmbdalen 167" ;;
-    dalscflip) echo "-rmbdalscflip 169" ;;
-    dalschdmi) echo "-rmbdalschdmi 170" ;;
-    dalcursc) echo "-rmbdalcursc 172" ;;
-    dalhdmi) echo "-rmbdalhdmi 176" ;;
-    dalhcur) echo "-rmbdalhcur 177" ;;
-    dalbl) echo "-rmbdalbl 178" ;;
-    gopoff) echo "-rmbgopoff 179" ;;
-    scfast) echo "-rmbscfast 180" ;;
-    nogop) echo "-rmbnogop 181" ;;
+    dal) echo "-rmbdal 248" ;;
     gfxcap) echo "rmbgfxcapbatt=1000 183" ;;
     quiet) echo "-rmbquiet 188" ;;
     efiboot) echo "-rmbefiboot 195" ;;
@@ -132,7 +74,6 @@ while [ $# -gt 0 ]; do
     --efi) EFIDISK=$2; shift ;;
     --yes) YES=1 ;;
     -h|--help) sed -n '2,/^# in ~\/Radeon610M-kexts/p' "$0"; exit 0 ;;
-    dal) for d in $DAL; do FEATS+=("$d"); done ;;
     -*) echo "unknown option: $1 (see --help)"; exit 2 ;;
     *) feature_arg "$1" >/dev/null || { echo "unknown feature: $1 (see --help)"; exit 2; }; FEATS+=("$1") ;;
   esac
@@ -183,8 +124,9 @@ ARGS=$(get_args)
 HAVE=$(label_num "$KEXT")
 step "Now"
 echo "   RembrandtGfx.kext: kext patch $(printf '%04d' "$HAVE")"
-for f in hwcursor wifilog gopflip cppc hdmiout $DAL gfxcap quiet efiboot lenkeys conhold tickidle smumetrics agdctrace; do
+for f in hwcursor wifilog gopflip cppc hdmiout dal gfxcap quiet efiboot lenkeys conhold tickidle smumetrics agdctrace; do
   read -r a n inv <<<"$(feature_arg $f)"
+  if [ $f = dal ] && has "$ARGS" -rmbdalfb; then a=-rmbdalfb; fi  # the boot-args from before 0248, which 0248 takes as -rmbdal
   case "$a" in *=*) for x in $ARGS; do [ "${x%%=*}" != "${a%%=*}" ] || a=$x; done ;; esac  # show the value that is set
   printf '   %-10s %-18s %s\n' "$f" "$a" "$(state "${inv:-0}" "$a" "$n")"
 done
@@ -204,6 +146,7 @@ NEED=0; NEW=$ARGS
 for f in "${FEATS[@]}"; do
   read -r a n inv <<<"$(feature_arg "$f")"
   ON=$MODE
+  if [ "$f" = dal ]; then NEW=$(for x in $NEW; do case "$DAL_OLD" in *" $x "*) ;; *) printf '%s ' "$x" ;; esac; done); fi
   if [ "${inv:-0}" = 1 ]; then  # an off switch: 'on' takes the arg out, 'off' puts it in
     if [ "$MODE" = on ]; then ON=off; else ON=on; fi
   fi

@@ -160,7 +160,7 @@ Since kext `0072` H.264/HEVC decode and H.264 encode run on the GPU's video engi
 bash installer/features.sh status
 bash installer/features.sh on hwcursor      # hardware mouse cursor (kext 0071 or newer; installs it when needed)
 bash installer/features.sh on hdmiout       # HDMI as a second display, plug in and unplug at any time (kext 0125)
-bash installer/features.sh on dal           # Apple's display core for the panel and HDMI (kext 0181, with hwcursor and hdmiout)
+bash installer/features.sh on dal           # Apple's display core for the panel and HDMI (kext 0248, with hwcursor and hdmiout)
 bash installer/features.sh restore          # config.plist (and kext) from before the last change
 bash tools/morning-check.sh                 # what the current boot shows
 ```

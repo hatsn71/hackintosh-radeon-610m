@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kext `0248`: one boot-arg for Apple's display core, `-rmbdal` (2026-12-26)
+
+Patch `0248` onto `0247`. **Tested** on the V14 G4 AMN with one boot (2026-12-26) and `-rmbdal` alone: fb 0's state, vblank, `'txni'`, aperture, AGDC, flips and colours, cursor and brightness are all Apple's within 21 s, the four scaled modes are offered, no guard left in the NVRAM, no panic. Not tested with this build: switching to a scaled mode, HDMI, sleep.
+
+- **`-rmbdal`** turns on what took 22 boot-args until now (`-rmbdaldry` to `-rmbdalbl`, `-rmbgopoff`, `-rmbscfast`, `-rmbnogop`). `features.sh on dal` takes the old ones out and puts it in; the separate features (`dalscale`, `dalpres`, ...) are gone. `-rmbdalfb` alone still counts as `-rmbdal`, so a new kext on old boot-args keeps the display core.
+- What each part checks before it starts, and the NVRAM guards, stay as they were.
+
 ### Kexts `0246` and `0247`: HDMI hot plug from the GPU's interrupt (2026-12-23)
 
 Patches `0246` and `0247` onto `0245`. **Tested** on the V14 G4 AMN: with `0246` a plug and an unplug were seen by the interrupt; with `0247` it is armed after the boot and after an S3 wake. Not tested: plugging in after a wake.

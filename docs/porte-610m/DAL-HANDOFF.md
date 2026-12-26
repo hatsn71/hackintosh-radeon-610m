@@ -2,6 +2,7 @@
 
 **2026-12-19, kext `0182`: done.** Apple's DAL drives the panel and the HDMI display: mode, EDID and timings, flips and
 colours (Night Shift), vblank, cursor, brightness, scaled resolutions. `installer/features.sh on dal` turns it on.
+Since `0248` that is one boot-arg, `-rmbdal`; the `-rmbdal*`, `-rmbgopoff`, `-rmbscfast` and `-rmbnogop` named below are part of it.
 
 - What runs at boot: `dalFbEarly()` inside fb 0's `enableController` calls `daldry::run()` (power-up and detection in a
   window that records the writes, then the mode set and flip with pipe 0's register classes let through), then
