@@ -3,6 +3,13 @@
 
 Rules for AI agents working on this repository.
 
+This is hatsn71's repository, based on Roger Luft's. Where the rules below differ from this list, this list wins:
+
+- Patches `0001` to `0060` and their author stay as published by Roger Luft. New patches start at `0072`, one per feature or fix, author `hatsn71 <49642240+hatsn71@users.noreply.github.com>`.
+- Probes, dry runs and measurements stay on a work branch and get no patch number.
+- `dev` keeps the old series (up to `0248`) and is not built on.
+- There are no `release/vNNNN` branches. A release goes to `hatsn71/hackintosh-radeon-610m`.
+
 ## The project
 
 The Radeon 610M (Mendocino, `1002:1506`) port of RembrandtGfx for macOS Sequoia. The driver is not kept as a source tree: it is the upstream RembrandtGfx at `87a01b5` plus the patch series in `docs/porte-610m/patches/`, applied with `git am` in order.

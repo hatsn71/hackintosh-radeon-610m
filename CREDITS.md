@@ -47,17 +47,26 @@ SOFTWARE.
 ## MendocinoPowerManagement (GPL-2.0)
 
 - Origin: [HarveyYasuo/hp-14-em0021la-sequoia](https://github.com/HarveyYasuo/hp-14-em0021la-sequoia), commit `5a4cae73051277ff2276876cfad53ecb9428fe61` (2026-12-06), `src/MendocinoPowerManagement` (0.4.2) and `src/MendocinoTelemetry/Shared/MendocinoCpu.h`.
-- Copied into [`third_party/mendocino/`](third_party/mendocino/), with the origin's `LICENSE` and `LICENSE.SMCAMDProcessor`. Changed here on 2026-12-19 by Roger Luft in two files, `Sources/MendocinoCppcEpp.cpp` and `Shared/CppcAutomaticPolicy.h`: the CPPC bounds are read from each CPU. Separate kext, optional (`install-610m.sh --power`); RembrandtGfx does not use its code.
+- Copied into [`third_party/mendocino/`](third_party/mendocino/), with the origin's `LICENSE` and `LICENSE.SMCAMDProcessor`. Changed here on 2026-12-19 by Roger Luft in two files, `Sources/MendocinoCppcEpp.cpp` and `Shared/CppcAutomaticPolicy.h`: the CPPC bounds are read from each CPU. hatsn71 made it start on Tahoe and sync the time stamp counters (`Sources/MendocinoTscSync.cpp`); list in [`third_party/mendocino/README.md`](third_party/mendocino/README.md). Separate kext, optional (`install-610m.sh --power`); RembrandtGfx does not use its code.
+
+## 660m-Metal (GPL-2.0)
+
+- Origin: [rthh21/660m-Metal](https://github.com/rthh21/660m-Metal), commit `d5937e5fc12ec15b5265592ad473ad7db6a9dd2d` (2026-11-23). Radeon 660M driver for the Lenovo 82TL.
+- [`installer/acpi/SSDT-S3.aml`](installer/acpi/SSDT-S3.aml) and [`SSDT-S3.dsl`](installer/acpi/SSDT-S3.dsl) are copied unchanged from its `dist/acpi/` (AML sha256 `3055844af2c5f9556f673dc190c6f652b98cf9bb5f9ec0e0f7932968edbff9a9`).
+- Ported into the kext (patch `0069`): the PSP teardown at the sleep, the POST at the wake and the GART part.
+- Same license as this project ([`LICENSE`](LICENSE)).
 
 ## Hardware Programming References (No Code Copied)
 
 - **Linux `amdgpu`** (v6.12; GPL-2.0 and MIT per file): register offsets and bitfields (`dcn_3_1_6_offset.h`, `dcn_3_1_6_sh_mask.h`), documented sequences (`hubp3_program_tiling`, OPTC, PSP, and GFX programming). Identical lines: 0.
+- **Linux HD Audio** (`sound/hda/codecs/realtek`, GPL-2.0): what coefficient `0x10` bit 9 does on the ALC257 and the microphone boost limit. Read-only reference.
 - **Mesa** (MIT): AddrLib's `addrinterface.h` (`ADDR2_SURFACE_FLAGS` bit ordering) and `radeonsi` values for Mendocino (`GE_PC_ALLOC`). Read-only reference.
 - **IOGraphics-599** (Apple, APSL 2.0): public source code consulted for `IOFramebuffer::open` call ordering and `IOBootNDRV` behavior. Identical lines: 0.
 
 ## Tools
 
 - [Lilu](https://github.com/acidanthera/Lilu) and [OpenCore](https://github.com/acidanthera/OpenCorePkg) (acidanthera, BSD-3-Clause). The kext compiles against Lilu; neither tool is redistributed in this repository.
+- [AppleALC](https://github.com/acidanthera/AppleALC) (acidanthera, BSD-3-Clause) and [SimpleHDA](https://github.com/laobamac/SimpleHDA) (laobamac): built-in audio. `installer/audio-alc257.sh` downloads the AppleALC release and adds two verbs to one layout in the user's copy; neither is redistributed here.
 
 ## Apple
 
@@ -66,7 +75,7 @@ SOFTWARE.
 ## License Compliance Status
 
 1. **Done.** The full Radeonized notice (copyright and permission text verbatim) is included in the source tree alongside `buildV2` in `display.cpp` (patch 0048, comment only).
-2. **Done.** The compiled binary `src/RembrandtGfx/RembrandtGfx` that accidentally entered patch 0043 during development was removed from the series. The series contains 60 plain-text patch files, zero binaries, applies cleanly with `git am` onto upstream `87a01b5`, and compiles cleanly.
+2. **Done.** The compiled binary `src/RembrandtGfx/RembrandtGfx` that accidentally entered patch 0043 during development was removed from the series. The series contains 71 plain-text patch files, zero binaries, applies cleanly with `git am` onto upstream `87a01b5`, and compiles cleanly.
 3. **Done.** Git history was cleaned prior to making this repository public: no compiled kext binary, machine VBIOS, or AMD firmware binary exists in any commit of the public repository history.
 
 ## Methodology

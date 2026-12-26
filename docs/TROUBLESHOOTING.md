@@ -137,7 +137,7 @@ sudo plutil -replace Misc.Boot.Timeout -integer 5 /Volumes/EFI/EFI/OC/config.pli
 
 **What to do.** Install [`v0057`](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/releases/tag/v0057) or newer. The boot-arg it uses, `-rmbpcalloc7e`, is already among the ones the installer writes. If the screen is stopped, restart the computer first.
 
-**What was measured.** With `v0057` on the reference machine (macOS 15.8.5), SuperTuxKart 1.5 on OpenGL 4.1 ran four 60 s profile runs at 115.7 to 118.2 frames per second with no GPU hang. Details in [OpenGL from `v0057`](INSTALL.md#opengl-from-v0057).
+**What was measured.** With `v0057` on the reference machine (macOS 15.8.5), SuperTuxKart 1.5 on OpenGL 4.1 ran four 60 s profile runs at 115.7 to 118.2 frames per second with no GPU hang. Details in [OpenGL from `v0057`](INSTALL.md#opengl).
 
 ---
 

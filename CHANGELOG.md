@@ -5,6 +5,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Kext `0071`: this repository's features on Roger Luft's v0060, one patch per feature (2026-12-26)
+
+The series starts from [Roger Luft's 60 patches](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) and has one patch per feature on top, 71 files instead of 210. The old series is on the branch `dev` (tag `series-0248`), with its changelog; [`docs/porte-610m/patches/README.md`](docs/porte-610m/patches/README.md) maps the numbers. **Tested** on the V14 G4 AMN with one boot (2026-12-26): flips, cursor and brightness are Apple's within 6 s, the four scaled modes are offered, VCN is ready, HPD1's interrupt is armed, no GPU restart, no NVRAM guard left. 300 instanced OpenGL draws came back without a wrong pixel, with the OpenGL driver's page patched. H.264 and HEVC decode and H.264 encode run on VCN; H.264 decodes to the same luma as in software. Seven mode switches (`1600×900`, `1344×756`, back), some with HDMI connected: no underflow. HDMI plugged in and out three times: once taken out while the panel was at `1600×900`, once taken over by Apple's code at `1600×900`, and once after an S3 sleep of 6 s (wake done in 1.2 s): every HDMI flip by Apple, no errors. Not tested: a long sleep, and sleeping with HDMI connected on this build. 14 of the 17 object files have the same machine code as `0248`.
+
+- **New from v0060:** `-rmbpcalloc7e` also reaches the OpenGL driver (it fixes a GPU hang in games; the bytes occur once in Tahoe 26.7.3's driver, `-rmbnoglpcalloc` leaves it out), PCI revision C2 is presented as C1 (Ryzen 3 7320U, `-rmbnorevc2`), and `-rmbsensors` publishes the die temperature and clocks (`ioreg -rc IOAccelerator`, off by default).
+- **Kept from this repository where both had the feature:** hardware video, the vblank tick, the icon fix and the interrupt watchdog. So `-rmbvcnask`, `-rmbvcnshow`, `-rmbvblsync` and `-rmbirqwatch` of v0060 do nothing here.
+- **Label:** the log says `kext patch 0071 (Radeon 610M port by Roger Luft)`. The name tells it from the old series' `0071`; the installer scripts know the difference.
+- **Installer:** Roger Luft's one-command installer (`v0052`) with `--update` (replace only the kext), macOS Tahoe 26 (`check-binaries.py` on a build that is not in `gpus.json`), the GPU named `AMD Radeon 610M` and the AppleGVA preference for hardware video. The way back from an update is the command it prints; `--undo` goes back to before the driver.
+- **MendocinoPowerManagement `0.4.8`:** Roger Luft's CPPC bounds read from each CPU, on top of Tahoe, the TSC sync and CPPC after a wake. Built, not yet booted; `0.4.7` is what was tested.
+- **History:** `main` now starts from Roger Luft's `main` (`39f5ee0`), one commit per feature.
+
 ### Documentation brought up to `v0060` (2026-12-24)
 
 - `README.md`: 60 patches, the kext label after `0060`, the three optional boot-args, and the capabilities of `v0053` to `v0060` with what was measured.
