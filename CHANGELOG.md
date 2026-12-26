@@ -6,7 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Kext `0248`: one boot-arg for Apple's display core, `-rmbdal` (2026-12-26)
 
-Patch `0248` onto `0247`. **Tested** on the V14 G4 AMN with one boot (2026-12-26) and `-rmbdal` alone: fb 0's state, vblank, `'txni'`, aperture, AGDC, flips and colours, cursor and brightness are all Apple's within 21 s, the four scaled modes are offered, no guard left in the NVRAM, no panic. Not tested with this build: switching to a scaled mode, HDMI, sleep.
+Patch `0248` onto `0247`. **Tested** on the V14 G4 AMN with one boot (2026-12-26) and `-rmbdal` alone: fb 0's state, vblank, `'txni'`, aperture, AGDC, flips and colours, cursor and brightness are all Apple's within 21 s, the four scaled modes are offered, no guard left in the NVRAM, no panic. `1600×900`, `1344×756` and back: Apple's flips again 20 to 33 ms after each switch, no underflow. HDMI plugged in and out at `1920×1080`: 133 of 133 flips and the cursor by Apple, no errors. One S3 sleep of 33 s: the wake was done 1.5 s after the full wake, flips, cursor and the HDMI interrupt back, no GPU restart. Not tested with this build: HDMI while the panel is scaled, a long sleep.
 
 - **`-rmbdal`** turns on what took 22 boot-args until now (`-rmbdaldry` to `-rmbdalbl`, `-rmbgopoff`, `-rmbscfast`, `-rmbnogop`). `features.sh on dal` takes the old ones out and puts it in; the separate features (`dalscale`, `dalpres`, ...) are gone. `-rmbdalfb` alone still counts as `-rmbdal`, so a new kext on old boot-args keeps the display core.
 - What each part checks before it starts, and the NVRAM guards, stay as they were.
