@@ -54,6 +54,7 @@ static MpmCpuCall gCpuCall = nullptr;
 static volatile uint32_t gCppcOptIn = 0;
 static volatile uint32_t gCppcSymbols = 0;
 static volatile uint32_t gCppcBusy = 0;
+static volatile uint32_t gCppcWoke = 0;
 
 struct CppcAction {
 	struct mpm_cppc_snapshot *snapshot;
@@ -425,6 +426,10 @@ static uint32_t callAll(struct mpm_cppc_snapshot *snapshot, uint32_t operation, 
 	return count;
 }
 
+// S3 powers the package down and clears the write-once ENABLE. The next request, holding gCppcBusy, forgets
+// what this boot did, so that CPPC can be initialized again; every check on the MSRs themselves stays.
+void mpmCppcSystemWoke(void) { __atomic_store_n(&gCppcWoke, 1U, __ATOMIC_RELEASE); }
+
 void mpmCppcInitialize(KernelPatcher &patcher) {
 	const bool requested = checkKernelArgument(kCppcBootArgument);
 	__atomic_store_n(&gCppcOptIn, requested ? 1U : 0U, __ATOMIC_RELEASE);
@@ -478,6 +483,11 @@ IOReturn mpmCppcExternalMethod(IOExternalMethodArguments *arguments) {
 	else if ((snapshot.symbols_mask & 0xFU) != 0xFU || !gCpuCall) snapshot.result = MPM_CPPC_RESULT_SYMBOLS_MISSING;
 	else if (__atomic_exchange_n(&gCppcBusy, 1U, __ATOMIC_ACQ_REL)) snapshot.result = MPM_CPPC_RESULT_BUSY;
 	else {
+		if (__atomic_exchange_n(&gCppcWoke, 0U, __ATOMIC_ACQ_REL)) {
+			gInitializationBlocked = 0;
+			gInitializationFailed = 0;
+			bzero(gSaved, sizeof(gSaved));
+		}
 		const mt_cpu_features cpu = mt_detect_cpu();
 		if (!cpu.amd || cpu.family != 0x17U || cpu.model != 0xA0U ||
 		    cpu.logical_id_capacity != MPM_MAX_LOGICAL_CPUS) {

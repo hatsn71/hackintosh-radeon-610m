@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### MendocinoPowerManagement `0.4.6`: CPPC back after an S3 wake; the GPU battery cap at 1000 MHz (2026-12-23)
+
+- **CPPC after S3**: an S3 wake leaves CPPC off (`mendocino-cppc.log`: EPP reads 0 and is not re-applied until the next boot), and the kext and `mendocino-pmctl --cppc-auto` allowed one initialization per boot. Now the kext forgets that at a wake and the CPPC daemon enables it again within about a minute. The checks on the MSRs' values stay. **Tested** on the V14 G4 AMN with one short sleep: EPP 224 back 65 s after the wake (the first try, 5 s after it, was refused), and 232 taken when the charger was unplugged.
+- **`features.sh on gfxcap`** now sets `rmbgfxcapbatt=1000` (was 1400) and replaces another value of the same boot-arg. Chosen from an offscreen 1080p test at 1900 MHz, scaled by clock: 9.1 ms a frame for one full-screen blur and 10 layers, 15.5 ms for two blurs and 15 layers (800 MHz: 19.4 ms, over the 16.7 ms of 60 Hz). **Measured on battery**: GFXCLK stays at 1000 MHz under load, 8.4 ms and 14.1 ms a frame for the same two tests, about 5 W at the socket.
+- **GFXCLK 200 MHz at idle**: not done. At idle the CPU and GPU rail together draws 0.1 to 0.75 W with GFXCLK at 400 MHz.
+
 ### MendocinoPowerManagement `0.4.5`: its own TSC sync (2026-12-22)
 
 - **TSC sync** once at boot and once after a wake, in place of AmdTscSync, which stopped every CPU with interrupts off every 5 s. Two boots with it panicked about 7 s in, with a CPU that did not answer a TLB shootdown (2026-12-19 and 2026-12-20). `-rmbnotscsync` turns the new one off.

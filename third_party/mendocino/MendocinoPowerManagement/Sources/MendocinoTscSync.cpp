@@ -153,8 +153,10 @@ static void tscSync(const char *why) {
 }
 
 static IOReturn tscPower(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
-	if (type == kIOMessageSystemHasPoweredOn)
+	if (type == kIOMessageSystemHasPoweredOn) {
+		mpmCppcSystemWoke();
 		tscSync("wake");
+	}
 	return kIOReturnSuccess;  // the notification's returnValue stays 0: acknowledged at once, no time asked
 }
 

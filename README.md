@@ -152,7 +152,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 | **GPU-Composited Internal Display** (`AGDC`, `OTG0` timings, `HUBP0` linear page-flip; `WindowServer` ~3% CPU) | ✅ | **`0037–0041`** |
 | Live GPU clocks in `PerformanceStatistics` (`Core Clock(MHz)`, `Memory Clock(MHz)` for `ioreg`, Stats, iStat Menus) | ✅ | `0054` |
 | GPU power-off at idle (`GFXOFF`, `-rmbgfxoff`: froze the boot on the hardware; code removed in `0182`) | ❌ | `0053` |
-| GFXCLK capped on battery (`rmbgfxcapbatt=1400`: PMFW `SetSoftMaxGfxClk`, 1900 MHz restored on AC; verified 1400 MHz / 193 GFLOPS battery vs 1900 MHz / 276 GFLOPS AC) | ✅ | `0183` |
+| GFXCLK capped on battery (`rmbgfxcapbatt=MHz`, `features.sh on gfxcap` = 1000: PMFW `SetSoftMaxGfxClk`, 1900 MHz restored on AC; verified 1400 MHz / 193 GFLOPS battery vs 1900 MHz / 276 GFLOPS AC) | ✅ | `0183` |
 | CPU-uploaded textures (striped Finder icons, broken text in Chrome/Electron) fixed: `pipeBankXor 0` in stage 3 | ✅ | patch `0057` |
 | Refresh rate from the panel's scan position (`60.01 Hz`) and vblank locked to it | ✅ | patch `0058` |
 | **Hardware Video Decode** (H.264, HEVC on VCN 3.1.1; on by default since `0072`) | ✅ | **`0055`, `0056`, `0060`–`0069`, `0072`** |
