@@ -35,6 +35,7 @@ public:
 void mpmResolveAndRegister(KernelPatcher &patcher);
 void mpmCopySnapshot(struct mpm_idle_snapshot *snapshot);
 void mpmCppcInitialize(KernelPatcher &patcher);
+void mpmCppcSystemWoke(void);
 void mpmTscInitialize(KernelPatcher &patcher);
 IOReturn mpmCppcExternalMethod(IOExternalMethodArguments *arguments);
 

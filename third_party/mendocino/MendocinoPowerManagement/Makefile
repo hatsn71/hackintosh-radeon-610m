@@ -1,5 +1,5 @@
 NAME := MendocinoPowerManagement
-VERSION := 0.4.5
+VERSION := 0.4.6
 SDK_ROOT ?= $(shell xcrun --show-sdk-path)
 MAC_KERNEL_SDK ?= ../../../../build/RembrandtGfx-v53-SMU-IF-PROBE/src/MacKernelSDK
 LILU_ROOT ?= $(MAC_KERNEL_SDK)/../Lilu-1.7.2/Lilu/Lilu
