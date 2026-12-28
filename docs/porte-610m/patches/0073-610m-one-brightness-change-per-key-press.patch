@@ -1,0 +1,86 @@
+From 81e47d76bb04d9d9698eafe13b7d2cf350101e17 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:38:51 +0700
+Subject: [PATCH 73/73] 610m: one brightness change per key press
+
+The brightness slider stopped beside the step: CoreBrightness splits a key step of 1/16 into 10 changes for a panel
+without DisplayHasHardwareBrightnessSmoothing, their notifications arrive out of order, and the slider keeps the last
+one. The brightness itself was right. The page patch now makes "no smoothing in software" the default, one byte in
+CoreBrightness: one change, one notification. On with the panel's brightness (stage 3, gopfb).
+
+The kext log label goes from 0072 to 0073.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ src/RembrandtGfx/umdpatch.cpp   | 21 ++++++++++++++++-----
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 2ef8683..c3934bd 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1143,7 +1143,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0072 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0073 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+diff --git a/src/RembrandtGfx/umdpatch.cpp b/src/RembrandtGfx/umdpatch.cpp
+index 3bb8ab7..8e3da2f 100644
+--- a/src/RembrandtGfx/umdpatch.cpp
++++ b/src/RembrandtGfx/umdpatch.cpp
+@@ -60,8 +60,16 @@ static_assert(sizeof(glPat) == sizeof(glRep), "same length");
+ const uint8_t gvaPat[] {0x66, 0xc7, 0x47, 0x04, 0x00, 0x00, 0xc6, 0x47, 0x06, 0x01, 0x44, 0x89, 0x67, 0x08};
+ const uint8_t gvaRep[] {0x66, 0xc7, 0x47, 0x04, 0x00, 0x00, 0xc6, 0x47, 0x06, 0x00, 0x44, 0x89, 0x67, 0x08};
+ static_assert(sizeof(gvaPat) == sizeof(gvaRep), "same length");
+-bool gDoXor, gDoPcAlloc, gDoPcAllocGl, gDoGva;
+-uint32_t gPcPatched, gGvaPatched;
++// Patch 0073: one brightness change per key press. CoreBrightness splits a step of 1/16 into 10 changes unless the
++// panel's file in /System/Library/Displays has DisplayHasHardwareBrightnessSmoothing, as Apple's panels do (the one in
++// /Library/Displays is not read for it). Their notifications arrive out of order, and the slider stays at the last one.
++//   DSDeviceNew: movb $1,0x2d(%rbx); movl $-1.0f,0x30(%rbx)  -> movb $0: no smoothing in software
++// The 11 bytes are unique in the x86_64h shared cache of 26.7.3 (CoreBrightness, page offset 0xf00).
++const uint8_t blPat[] {0xc6, 0x43, 0x2d, 0x01, 0xc7, 0x43, 0x30, 0x00, 0x00, 0x80, 0xbf};
++const uint8_t blRep[] {0xc6, 0x43, 0x2d, 0x00, 0xc7, 0x43, 0x30, 0x00, 0x00, 0x80, 0xbf};
++static_assert(sizeof(blPat) == sizeof(blRep), "same length");
++bool gDoXor, gDoPcAlloc, gDoPcAllocGl, gDoGva, gDoBl;
++uint32_t gPcPatched, gGvaPatched, gBlPatched;
+ 
+ mach_vm_address_t orgCsValidateRange;
+ mach_vm_address_t orgCsValidatePage;
+@@ -106,6 +114,8 @@ void patchPage(const void *data, size_t size) {
+ 		           "InitGfxHwRegs (OpenGL driver): GE_PC_ALLOC 0x3ff -> 0x7e (OVERSUB_EN 0, 64 lines, as Mesa)", gPcPatched);
+ 	if (p && gDoGva)
+ 		patchBytes(p, size, gvaPat, gvaRep, sizeof(gvaPat), "AppleGVA: no H.264 B-frames from the hardware encoder", gGvaPatched);
++	if (p && gDoBl)
++		patchBytes(p, size, blPat, blRep, sizeof(blPat), "CoreBrightness: one brightness change per key press", gBlPatched);
+ 	if (!gDoXor || !p || size < sizeof(xorPat))
+ 		return;
+ 	// 15.0 UMD: the pattern sits at page offset 0xbfc, i.e. it straddles a 4K page boundary and each
+@@ -154,7 +164,8 @@ void umdRoute(KernelPatcher &patcher) {
+ 	gDoPcAlloc = checkKernelArgument("-rmbpcalloc7e");  // patch 0035
+ 	gDoPcAllocGl = gDoPcAlloc && !checkKernelArgument("-rmbnoglpcalloc");
+ 	gDoGva = rmbProbe() && rmbStage() == 3;  // patch 0072
+-	if (!gDoXor && !gDoPcAlloc && !gDoGva)
++	gDoBl = displayGopFbBacklight();  // patch 0073
++	if (!gDoXor && !gDoPcAlloc && !gDoGva && !gDoBl)
+ 		return;
+ 	KernelPatcher::RouteRequest req[] {
+ 		{"_cs_validate_page", wrapCsValidatePage, orgCsValidatePage},
+@@ -163,7 +174,7 @@ void umdRoute(KernelPatcher &patcher) {
+ 	if (!patcher.routeMultipleLong(KernelPatcher::KernelID, req, arrsize(req)))
+ 		LOG("umd: failed to route cs_validate_page/range (err %d)", patcher.getError());
+ 	else
+-		LOG("umd: page patch installed (cs_validate_page + range): pipeBankXor 0 %s, pc alloc 0x7e %s, in the OpenGL driver %s, no encoder B-frames %s",
+-		    gDoXor ? "on" : "off", gDoPcAlloc ? "on" : "off", gDoPcAllocGl ? "on" : "off", gDoGva ? "on" : "off");
++		LOG("umd: page patch installed (cs_validate_page + range): pipeBankXor 0 %s, pc alloc 0x7e %s, in the OpenGL driver %s, no encoder B-frames %s, one brightness change per key %s",
++		    gDoXor ? "on" : "off", gDoPcAlloc ? "on" : "off", gDoPcAllocGl ? "on" : "off", gDoGva ? "on" : "off", gDoBl ? "on" : "off");
+ 	patcher.clearError();
+ }
+-- 
+2.50.1 (Apple Git-155)
+
