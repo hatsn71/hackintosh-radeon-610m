@@ -119,6 +119,30 @@ Booted 2026-12-23 10:43:15: **"Built-in Microphone" (`imic`, path 0) is there ag
 above. Idle, the codec is in D1 and the pins in D3, as intended. Still to be tested: the dropout case (a wake, music on the
 speakers, the microphone used and closed, 40 s), and how the microphone sounds without the boost.
 
+## Clicks in the microphone: the last frames before the DMA position
+
+Found 2026-12-28. The noise that stayed without the boost is a click at every read of the microphone, in every app (100 a
+second in Chrome, which reads 441 frames at a time). Measured with CoreAudio directly:
+
+- The clicks follow the block size of the program that reads (441, 512, 2048), not the speakers, the CPU load or the
+  sample rate, and one program's reads put clicks into another program's recording.
+- With a voice-processing client open, AppleHDA leaves its own filters out and the samples are the codec's 24-bit
+  numbers. The damage is then one to a few samples just before the hardware position, and in 204 reads out of 264 a sample
+  there is bit for bit the one from 6144 frames (one lap of the ring) earlier: old data, read before the new was in memory.
+- Layout 11's noise reduction and equalizer, both made for a Mac's microphone, turn each into an audible click.
+
+**Cause:** at every read `AppleHDAEngine::convertInputSamples_StereoToStereo_32` converts the ring up to the position the
+controller reports and never looks at those frames again. This controller reports frames that are not in memory yet. Linux
+corrects the capture position of `1022:15e3` by 32 frames for this (`azx_get_pos_fifo`, `AMD_FIFO_SIZE`).
+
+**Fix:** `bash audio-alc257.sh mic`, then a restart. It changes the AppleHDA inside `SimpleHDA.kext` 1.0.3 so that both
+conversion functions (24 and 16 bit) stop 32 frames earlier; programs read 93 frames behind the position, so nothing is
+delayed. `mic-undo` takes it out. A new SimpleHDA.kext needs it again; another version is refused.
+
+[`tools/mic-clicks.c`](../../tools/mic-clicks.c) measures it: 9.2x the average before the patch. The patched code ran
+outside the kernel for all 6144 positions. **Works**, booted 2026-12-28 22:50: 1.1x, twice. In recordings made in the browser,
+the strongest place in each 10 ms went from 2.4 to 7.0x the average to 1.2 to 1.3x. Not tested yet: after a sleep.
+
 ## If the speakers still go silent
 
 Run `bash audio-alc257.sh codec` once while there is sound and once in the silence, and compare the two files.

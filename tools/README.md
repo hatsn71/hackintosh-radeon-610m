@@ -13,5 +13,6 @@
 | `metal-textest.swift` | Checks the ways a texture reaches the GPU (upload, blit, shader write, atlas). | `swiftc -O -o /tmp/textest tools/metal-textest.swift && /tmp/textest` |
 | `displaylink-rate.swift` | Measures the display tick through CVDisplayLink. | the header of the file |
 | `morning-check.sh` | What the current boot shows: kext label, features, errors, GPU restarts. Read-only. | `bash tools/morning-check.sh` |
+| `mic-clicks.c` | Measures the clicks in the built-in microphone that `installer/audio-alc257.sh mic` removes. Saves no sound. | the header of the file |
 
 `--reiniciar` is "reboot", `--sem-reiniciar` "do not reboot" and `--sem-captura` "no capture".

@@ -5,6 +5,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Clicks in the built-in microphone (ALC257) (2026-12-28)
+
+- `installer/audio-alc257.sh mic` patches the AppleHDA inside `SimpleHDA.kext` 1.0.3 (`mic-undo` takes it out): AppleHDA read the last frames of the microphone before the AMD controller had written them, one click per read in every app. It now stops 32 frames earlier, as Linux does. The kext label does not move.
+- `tools/mic-clicks.c` measures the clicks: 9.2x the average before the patch, 1.1x with it (one boot; not tested after a sleep). Details in [`docs/porte-610m/AUDIO.md`](docs/porte-610m/AUDIO.md).
+
 ### Patch `0073`: the brightness slider stops on the step (2026-12-28)
 
 - **Symptom:** after a press of a brightness key the slider moved by an uneven amount, sometimes about none, sometimes about two steps. The brightness itself was right: 32 key events, 32 steps of exactly 1/16.
