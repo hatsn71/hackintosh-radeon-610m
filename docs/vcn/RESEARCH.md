@@ -493,3 +493,16 @@ Test plan: step 5 again, one decode with `gvaForceAMDKE`. Expected: one GPU rest
   - MM hub VM faults 0, GPU restarts 0. The decode ring moves (`RBC_RB_RPTR` follows `WPTR` within 10 ms), 122 fence + 122 trap interrupts for 120 frames.
 - Not yet tested: other boots (the earlier failures alternated between runs), real players (Safari, QuickTime, Chrome), long playback, sleep/wake, encode (`VCN0Enc`), 4K. Apps only use the AMD decoder on this SMBIOS with `gvaForceAMDKE`.
 - Second boot on step 6 (same day): H.264, HEVC, H.264 again, each 120 of 120 frames correct, no VM fault, no GPU restart (366 fence/trap interrupts for 360 frames).
+
+## H.264 encode: B-frames are wrong (2026-12-28, kext `0071`, patch `0072`)
+
+Seen as purple blocks in macOS screen recordings. The first encode checks missed it: they sampled only grey luma.
+
+- **Which frames.** Recording of 519 frames: 251 of 251 B-frames have wrong blocks, 0 of 259 P and 0 of 9 I. The pixels are the same (checksum per frame) from the hardware and the software decoder.
+- **Which stage.** Drawn NV12 frames given straight to VideoToolbox show it too, so capture and colour conversion are not needed for it. Hardware encoder with frame reordering: B-frames wrong (luma and chroma), I and P right. Without reordering, or with the software encoder: all right.
+- **What the driver sends.** `UveCommand::addPacket` / `addPatchedPacket` of `AMDRadeonVADriver2`, traced in a test process (interface version 1.15; field names from Mesa `ac_vcn_enc.h`, order from `radeon_vcn_enc_3_0.c`). For a B picture: `pic_type` 0 (B), but `l1_reference_picture0_index` `0xffffffff` (a constant in `Vcn3Encoder::setAvcEncodeParams`), `b_picture_enabled` 0 in the spec-misc packet, `colloc_buffer_offset` 0 in the context buffer (the first reconstructed picture is at 0 too). Mesa sets all three when it uses B-frames.
+- **Who asks for B-frames.** AppleGVA `isEncModelSupported` reads `System Support` in its `Info.plist` by board-id. `allowFrameReordering` is false for `Mac-7BA5B2D9E42DDD94` (iMacPro1,1) and `Mac-27AD2F918AE68F61` (MacPro7,1), absent for all others, and the code's default is 1 (`movb $1,0x6(%rdi)`).
+- **Fix.** `0072` makes that default 0. With the byte changed in the test process: 1 I and 39 P frames, all right. The cost is a little compression.
+- **On the hardware** (kext `0072`, one boot, 2026-12-28): log `umd: AppleGVA: no H.264 B-frames from the hardware encoder, page off 0x2da`; `tools/vt-encode-test.swift` OK; a new screen recording has 12 I, 696 P and 0 B frames, and no wrong blocks.
+
+To trace the encoder in a test process, VideoToolbox must not send it to `VTEncoderXPCService`: it reads `VTEncodeServer` (`com.apple.coremedia`) with `CFPreferencesCopyAppValue`, and an interposed `never` keeps the encoder in the process.

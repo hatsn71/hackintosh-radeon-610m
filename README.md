@@ -141,7 +141,7 @@ Everything listed for Tahoe 26.7.3 above was measured on this laptop, bare metal
 
 ## Capabilities & Milestone Matrix
 
-> **Patch numbering note:** `0001`–`0060` are Roger Luft's series as published, `0061`–`0071` are this repository's, one per feature. The kext logs `kext patch 0071 (Radeon 610M port by Roger Luft)`. The label column holds the kext log label up to `0041` and the patch number from there on. The old series with one patch per step, up to `0248`, is on the branch [`dev`](https://github.com/hatsn71/hackintosh-radeon-610m/tree/dev); [`docs/porte-610m/patches/README.md`](docs/porte-610m/patches/README.md) says where each number went.
+> **Patch numbering note:** `0001`–`0060` are Roger Luft's series as published, `0061`–`0072` are this repository's, one per feature or fix. The kext logs `kext patch 0072 (Radeon 610M port by Roger Luft)`. The label column holds the kext log label up to `0041` and the patch number from there on. The old series with one patch per step, up to `0248`, is on the branch [`dev`](https://github.com/hatsn71/hackintosh-radeon-610m/tree/dev); [`docs/porte-610m/patches/README.md`](docs/porte-610m/patches/README.md) says where each number went.
 
 | Capability | Status | Kext Label |
 |---|---|---|
@@ -235,7 +235,7 @@ OpenCore (EFI/OC)
  ├─ boot-args: rmbstage=3 -rmbfbstubs -rmbirqauto -rmbgopfb -rmbpcalloc7e -rmbagdc -rmbgopflip -rmbgoplinear
  │   ├─ hardware video: on by default (-rmbnovcn = off)
  │   └─ optional: -rmbhwcursor, -rmbhdmiout and -rmbdal (features.sh on hwcursor hdmiout dal)
- └─ Lilu + RembrandtGfx (71 patches over upstream 87a01b5)
+ └─ Lilu + RembrandtGfx (72 patches over upstream 87a01b5)
      ├─ stage 3: GPU firmware, memory & graphics core initialized per Linux amdgpu
      ├─ 4a: framebuffers registered & Apple hardware accelerator enabled
      ├─ gopfb: internal panel inherits UEFI GOP mode without Apple DAL, wired via AGDC + HUBP0 linear flip
@@ -256,7 +256,7 @@ OpenCore (EFI/OC)
 |---|---|
 | [`docs/INSTALL.md`](docs/INSTALL.md), [`installer/`](installer/) | Installation guide and the installer (`install-610m.sh`, `check-610m.sh`, `check-binaries.py`, `radeon610m.py`); options in [`installer/README.md`](installer/README.md) |
 | [`docs/MANUAL-INSTALL.md`](docs/MANUAL-INSTALL.md), [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | The installation command by command, and problems during the macOS installation |
-| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 71 patches in the series, applicable via `git am` onto upstream `87a01b5`; [index](docs/porte-610m/patches/README.md) |
+| [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 72 patches in the series, applicable via `git am` onto upstream `87a01b5`; [index](docs/porte-610m/patches/README.md) |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |
@@ -280,6 +280,6 @@ OpenCore (EFI/OC)
 - **Linux `amdgpu` & Mesa**: Hardware programming reference for Mendocino (`GC 10.3.7`, `DCN 3.1.6`, `GE_PC_ALLOC`, `ADDR2_SURFACE_FLAGS`).
 - **610M Port Author**: **Roger Luft** ([about.rogerluft.com.br](https://about.rogerluft.com.br/?lang=en) · [@RLuf](https://github.com/RLuf) · [GitHub Sponsors](https://github.com/sponsors/RLuf)), with `opus-fable`. Full origins and license notices: [`CREDITS.md`](CREDITS.md).
 
-Based on the Radeon 610M port by Roger Luft, <https://github.com/RLuf/hackintosh-radeon-610m-sequoia>. Changes in this repository by hatsn71, 2026: patches `0061` to `0071`, Tahoe support, HDMI, Apple's display core, sleep, audio and power scripts.
+Based on the Radeon 610M port by Roger Luft, <https://github.com/RLuf/hackintosh-radeon-610m-sequoia>. Changes in this repository by hatsn71, 2026: patches `0061` to `0072`, Tahoe support, HDMI, Apple's display core, sleep, audio and power scripts.
 
 Copyright (C) 2026 Roger Luft. Licensed under the [GPL-2.0](LICENSE): copies, forks and repackagings keep the copyright notices, the license and the credits ([`AUTHORS.md`](AUTHORS.md)).

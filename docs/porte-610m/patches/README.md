@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only | Copyright (C) 2026 Roger Luft <https://github.com/RLuf> | https://github.com/RLuf/hackintosh-radeon-610m-sequoia -->
 # docs/porte-610m/patches/ — the driver, as a patch series
 
-The Radeon 610M driver is not kept as a source tree. It is the upstream RembrandtGfx at commit `87a01b5` ([caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh)) plus the 71 patches of this folder, applied in order with `git am`: `0001` to `0060` by Roger Luft, `0061` to `0071` by hatsn71.
+The Radeon 610M driver is not kept as a source tree. It is the upstream RembrandtGfx at commit `87a01b5` ([caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh)) plus the 72 patches of this folder, applied in order with `git am`: `0001` to `0060` by Roger Luft, `0061` to `0071` by hatsn71.
 
 ## How to use
 
@@ -103,6 +103,12 @@ By hatsn71, 2026-12-26, one patch per feature. They are cut from one finished tr
 | [`0070`](0070-610m-GPU-power-cap-on-battery-idle-tick-metrics.patch) | GPU power and metrics | `0053`, `0054`, `0183`, `0243` |
 | [`0071`](0071-610m-a-short-kernel-log-rmbquiet.patch) | Short kernel log | `0059`, `0188`–`0193`, `0202` |
 
-`kext patch 0071 (Radeon 610M port by Roger Luft)` is this series; `kext patch 0071, built` without the name is a kext of the old one. The installer scripts tell them apart.
+## Patches from `0072` on: this repository
+
+| Patch | Date | Kext label | Subject |
+|---|---|---|---|
+| [`0072`](0072-610m-no-B-frames-from-the-hardware-H.264-encoder.patch) | 2026-12-28 | `0072` | 610m: no B-frames from the hardware H.264 encoder (purple blocks in screen recordings) |
+
+`kext patch 0071 (Radeon 610M port by Roger Luft)` and up, with the name, is this series; `kext patch 0071, built` without the name is a kext of the old one. The installer scripts tell them apart.
 
 The old series, with every probe and dry run up to `0248`, is on the branch [`dev`](https://github.com/hatsn71/hackintosh-radeon-610m/tree/dev) (tag `series-0248`). Comments in the code that name a patch above `0060` mean that series. `-rmbvcnask`, `-rmbvcnshow`, `-rmbvblsync` and `-rmbirqwatch` of `0053` to `0060` do nothing after `0064`: hardware video, the tick on the real vblank and the watchdog are those of this repository.

@@ -75,7 +75,7 @@ SOFTWARE.
 ## License Compliance Status
 
 1. **Done.** The full Radeonized notice (copyright and permission text verbatim) is included in the source tree alongside `buildV2` in `display.cpp` (patch 0048, comment only).
-2. **Done.** The compiled binary `src/RembrandtGfx/RembrandtGfx` that accidentally entered patch 0043 during development was removed from the series. The series contains 71 plain-text patch files, zero binaries, applies cleanly with `git am` onto upstream `87a01b5`, and compiles cleanly.
+2. **Done.** The compiled binary `src/RembrandtGfx/RembrandtGfx` that accidentally entered patch 0043 during development was removed from the series. The series contains 72 plain-text patch files, zero binaries, applies cleanly with `git am` onto upstream `87a01b5`, and compiles cleanly.
 3. **Done.** Git history was cleaned prior to making this repository public: no compiled kext binary, machine VBIOS, or AMD firmware binary exists in any commit of the public repository history.
 
 ## Methodology
