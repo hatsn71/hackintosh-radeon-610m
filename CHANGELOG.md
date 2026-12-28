@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Patch `0072`: no purple blocks in screen recordings (2026-12-28)
+
+- **Symptom:** purple, red and blue blocks in recordings made with the hardware H.264 encoder (macOS screen recording). In a 44.5 s recording all 251 B-frames had them and none of the 268 I and P frames; hardware and software decode gave the same pictures, so the file itself was wrong. The panel is not involved.
+- **Cause:** Apple's `AMDRadeonVADriver2` has no B-frame support for VCN 3: the packets carry no L1 reference, `b_picture_enabled` 0 and no collocated buffer. AppleGVA's table turns frame reordering off on the Macs whose encoder is AMD's (iMacPro1,1 and MacPro7,1), but not on a MacBookPro board-id, where `gvaForceAMDKE` brings the AMD encoder in.
+- **Fix:** the page patch changes one byte in AppleGVA, so that frame reordering is off unless the board's own entry says otherwise. Recordings have only I and P frames.
+- **Measured** on the V14 G4 AMN (macOS 26.7.3) with the same byte changed in the memory of a test process: `tools/vt-encode-test.swift` goes from about 139,000 wrong chroma samples per B-frame to 0. The kext builds from the 72 patches; **not yet booted**.
+- The kext log label goes from `0071` to `0072`. New: `tools/vt-encode-test.swift`. Details in [`docs/vcn/RESEARCH.md`](docs/vcn/RESEARCH.md).
+
 ### Kext `0071`: this repository's features on Roger Luft's v0060, one patch per feature (2026-12-26)
 
 The series starts from [Roger Luft's 60 patches](https://github.com/RLuf/hackintosh-radeon-610m-sequoia) and has one patch per feature on top, 71 files instead of 210. The old series is on the branch `dev` (tag `series-0248`), with its changelog; [`docs/porte-610m/patches/README.md`](docs/porte-610m/patches/README.md) maps the numbers. **Tested** on the V14 G4 AMN with one boot (2026-12-26): flips, cursor and brightness are Apple's within 6 s, the four scaled modes are offered, VCN is ready, HPD1's interrupt is armed, no GPU restart, no NVRAM guard left. 300 instanced OpenGL draws came back without a wrong pixel, with the OpenGL driver's page patched. H.264 and HEVC decode and H.264 encode run on VCN; H.264 decodes to the same luma as in software. Seven mode switches (`1600×900`, `1344×756`, back), some with HDMI connected: no underflow. HDMI plugged in and out three times: once taken out while the panel was at `1600×900`, once taken over by Apple's code at `1600×900`, and once after an S3 sleep of 6 s (wake done in 1.2 s): every HDMI flip by Apple, no errors. Not tested: a long sleep, and sleeping with HDMI connected on this build. 14 of the 17 object files have the same machine code as `0248`.

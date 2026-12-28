@@ -13,6 +13,7 @@ What to do when the macOS Sequoia installation, started from Apple's recovery th
 | [OpenCore menu waits for a key forever](#opencore-menu-waits-for-a-key-forever) at every boot | Set `Misc` > `Boot` > `Timeout` to `5` in `config.plist` |
 | [A game using OpenGL freezes the screen](#a-game-using-opengl-freezes-the-screen) | Install `v0057` or newer |
 | [The screen freezes under heavy load](#the-screen-freezes-under-heavy-load) | Install `v0060` or newer |
+| [Purple blocks in screen recordings](#purple-blocks-in-screen-recordings) | Install a kext labelled `0072` or newer |
 
 For other problems with the graphics driver and its installer, see [Common problems](INSTALL.md#common-problems) in the installation guide.
 
@@ -150,6 +151,16 @@ sudo plutil -replace Misc.Boot.Timeout -integer 5 /Volumes/EFI/EFI/OC/config.pli
 **What was measured.** With `v0060` on the same machine, about 710,000 Metal command buffers completed under a load generator with 0 errors. The same photos, a WebGL 2 page and Apple Maps open together ran for 4 minutes in Firefox and 3 min 46 s in Chrome with no error line in the driver log.
 
 **If it still freezes.** Open an [issue](https://github.com/RLuf/hackintosh-radeon-610m-sequoia/issues) with the release installed, the macOS version, the program in use, `/private/var/log/rmb-msgbuf.log` and any `.gpuRestart` file from `/Library/Logs/DiagnosticReports`.
+
+---
+
+## Purple blocks in screen recordings
+
+**Symptom.** A screen recording shows small purple, red or blue blocks that come and go, while the screen itself was fine. Seen with kext `0071` on macOS 26.7.3 with the `MacBookPro16,2` SMBIOS; other videos made with the hardware H.264 encoder can have them too.
+
+**What to do.** Install a kext labelled `0072` or newer (`bash installer/install-610m.sh --update --kext RembrandtGfx.kext`) and restart. Recordings made before stay as they are: the blocks are in the file.
+
+**What was measured.** Every B-frame of the hardware encoder was wrong and no other frame. Without B-frames the test pictures come out right. `tools/vt-encode-test.swift` checks it. Details in [the video engine notes](vcn/RESEARCH.md).
 
 ---
 
