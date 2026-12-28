@@ -14,7 +14,7 @@ Runs on the user's macOS Sequoia or Tahoe 26, booted through OpenCore. The step-
 | `features.sh` | Turns the optional features on and off: hardware cursor, HDMI, Apple's display core, quiet logs, GPU cap on battery and more. |
 | `vcn-test.sh` | Shows and switches hardware video. |
 | `power-mendocino.sh` | CPU idle module, TSC sync and CPPC/EPP, on Sequoia and Tahoe. |
-| `audio-alc257.sh` | Built-in audio of the V14 G4 AMN. |
+| `audio-alc257.sh` | Built-in audio of the V14 G4 AMN; `mic` removes the clicks in the microphone. |
 | `acpi/` | `SSDT-S3`, the table that lets macOS sleep. |
 | `display-override/` | `1600×900` for the panel of the V14 G4 AMN. |
 

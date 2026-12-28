@@ -5,6 +5,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Clicks in the built-in microphone (ALC257) (2026-12-28)
+
+- `installer/audio-alc257.sh mic` patches the AppleHDA inside `SimpleHDA.kext` 1.0.3 (`mic-undo` takes it out): AppleHDA read the last frames of the microphone before the AMD controller had written them, one click per read in every app. It now stops 32 frames earlier, as Linux does. The kext label does not move.
+- `third_party/simplehda-mic/mic-clicks.c` measures the clicks: 9.2x the average before the patch, 1.1x with it (one boot; not tested after a sleep). Details in [`docs/porte-610m/AUDIO.md`](docs/porte-610m/AUDIO.md).
+
 ### KrispAMD `0.1.0`: Discord's Krisp on AMD CPUs (2026-12-27)
 
 - New Lilu plugin in [`third_party/krisp-amd/`](third_party/krisp-amd/), separate from RembrandtGfx: no patch number, the kext label does not move, and the installer and the release do not include it.

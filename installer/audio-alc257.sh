@@ -7,6 +7,8 @@
 #                                   of D3 when idle, and the speaker amplifier's automatic power-down off
 #   bash audio-alc257.sh codec      after a restart: read the codec's state (reads only). Run it once while the
 #                                   sound works and once when it is gone; each run is saved in ~/audio-codec-*.txt
+#   bash audio-alc257.sh mic        the clicks in the microphone: patch the AppleHDA inside SimpleHDA.kext 1.0.3
+#   bash audio-alc257.sh mic-undo   take that patch out again
 #   bash audio-alc257.sh undo       remove AppleALC again and put the audio boot-args from before 'install' back
 #
 # Options: --efi DISK (default: the partition OpenCore booted from), --config FILE (work on a copy),
@@ -31,16 +33,26 @@ COEF=0205001002040020
 # would switch the codec off under a running stream, 30 s after another engine (the microphone) stopped.
 # Not 0: AppleHDA refuses D0 -> D0 as an error, which loses the internal microphone and leaves the speaker pin in D3.
 AFGLOW=01000000
+# AppleHDA converts the microphone's ring up to the position the controller reports, but on AMD the last frames before it
+# are not in memory yet. The patch stops 32 frames earlier, as Linux does (AMD_FIFO_SIZE). Two functions
+# (convertInputSamples_StereoToStereo_32 and _16), each "from to": the call that reads the position, and the code that
+# replaces the function's two assertion messages (padded differently, so that each occurs once and can be undone).
+MIC_PATCH="
+0f84df0400004489c34189cf4989d5418b01488945b0498b064c89f7ff90380a0000 0f84c70400004489c34189cf4989d5418b01488945b0e8b70400000f1f8000000000
+488d3d7e9f0600488d3525a606004531e4bab90a0000eb16488d3d669f0600488d350da606004531e4baba0a000031c0 4531e4ebe950498b064c89f7ff90380a000083e8207312890424498b064c89f7ff90480b000003042459c39090909090
+0f84de0300004489c34189cf4989d5418b01488945b0498b064c89f7ff90380a0000 0f84c60300004489c34189cf4989d5418b01488945b0e8b60300000f1f8000000000
+488d3d4d9b0600488d35f4a106004531e4ba320a0000eb16488d3d359b0600488d35dca106004531e4ba330a000031c0 4531e4ebe950498b064c89f7ff90380a000083e8207312890424498b064c89f7ff90480b000003042459c3cccccccccc
+"
 
 MODE=status; EFIDISK=; CONFIG=; ZIP=; YES=
 while [ $# -gt 0 ]; do
   case "$1" in
-    status|install|codec|undo) MODE=$1 ;;
+    status|install|codec|mic|mic-undo|undo) MODE=$1 ;;
     --efi) EFIDISK=$2; shift ;;
     --config) CONFIG=$2; shift ;;
     --zip) ZIP=$2; shift ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
@@ -139,6 +151,36 @@ write_config() {
 }
 
 case "$MODE" in
+  mic|mic-undo)
+    BIN=$KEXTS/SimpleHDA.kext/Contents/MacOS/SimpleHDA
+    [ -f "$BIN" ] || stop "SimpleHDA.kext is not in this EFI."
+    step "Microphone patch"
+    [ "$MODE" = mic ] && REVERSE=0 || REVERSE=1
+    # All four places must be there exactly once, or nothing is written.
+    RC=0
+    MIC_PATCH=$MIC_PATCH perl -0777 -e '
+      my ($in, $out, $rev) = @ARGV; open(F, "<:raw", $in) or die; my $b = <F>; my ($todo, $done) = (0, 0); my @p;
+      for (grep { /\S/ } split /\n/, $ENV{MIC_PATCH}) {
+        my ($f, $t) = map { pack "H*", $_ } split; ($f, $t) = ($t, $f) if $rev; die if length $f != length $t;
+        my $i = index $b, $f; if ($i >= 0 && index($b, $f, $i + 1) < 0) { $todo++; push @p, [$i, $t] }
+        elsif (index($b, $t) >= 0) { $done++ } }
+      exit 3 if $done == 4; exit 4 if $todo != 4;
+      substr($b, $_->[0], length $_->[1]) = $_->[1] for @p;
+      open(O, ">:raw", $out) or die; print O $b; close O or die' "$BIN" "$TMP/SimpleHDA" $REVERSE || RC=$?
+    case $RC in
+      0) ;;
+      3) ok "nothing to do, SimpleHDA.kext is already in that state."; exit 0 ;;
+      4) stop "this SimpleHDA.kext does not have the code of version 1.0.3, nothing written." ;;
+      *) stop "the patch failed ($RC), nothing written." ;;
+    esac
+    confirm "Writes SimpleHDA.kext (after a backup)."
+    B=$BACKUPS/audio-mic-$(date +%Y%m%d-%H%M%S); mkdir -p "$B"; cp "$BIN" "$B/SimpleHDA"
+    cmp -s "$BIN" "$B/SimpleHDA" || stop "the backup is not complete, nothing written."
+    ok "backup: $B"
+    $SUDO cp "$TMP/SimpleHDA" "$BIN"
+    cmp -s "$TMP/SimpleHDA" "$BIN" || { $SUDO cp "$B/SimpleHDA" "$BIN"; stop "SimpleHDA.kext was not written completely; the backup was put back."; }
+    ok "done. Restart."
+    ;;
   install)
     [ -n "$(kext_index SimpleHDA.kext)" ] && [ -d "$KEXTS/SimpleHDA.kext" ] || stop "SimpleHDA.kext is not in this EFI; AppleALC needs it on macOS 26."
     LILU=$(kext_index Lilu.kext); [ -n "$LILU" ] || stop "Lilu.kext is not in Kernel > Add."
