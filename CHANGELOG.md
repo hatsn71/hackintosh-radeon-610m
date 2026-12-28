@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Patch `0073`: the brightness slider stops on the step (2026-12-28)
+
+- **Symptom:** after a press of a brightness key the slider moved by an uneven amount, sometimes about none, sometimes about two steps. The brightness itself was right: 32 key events, 32 steps of exactly 1/16.
+- **Cause:** CoreBrightness splits a step of 1/16 into 10 changes for a panel without `DisplayHasHardwareBrightnessSmoothing`. In 6 steps out of 6 their notifications arrived out of order, and the slider keeps the last one. The volume slider, one change per press, moved evenly in the same screen recording.
+- **Fix:** the page patch changes one byte in CoreBrightness, so that a step is one change. A display override in `/Library/Displays` cannot do it: macOS reads this key only from `/System/Library/Displays`.
+- **Measured** on the V14 G4 AMN (macOS 26.7.3) with the same byte changed in the memory of a test process: 1 write per step instead of 10, and the brightness lands on the same value. **Tested** with kext `0073` (one boot, 2026-12-28): macOS reports `DisplayServicesNeedsBrightnessSmoothing` 0, and the slider is right when the keys are used (seen by eye). Not tested: automatic brightness.
+- The kext log label goes from `0072` to `0073`.
+
 ### Patch `0072`: no purple blocks in screen recordings (2026-12-28)
 
 - **Symptom:** purple, red and blue blocks in recordings made with the hardware H.264 encoder (macOS screen recording). In a 44.5 s recording all 251 B-frames had them and none of the 268 I and P frames; hardware and software decode gave the same pictures, so the file itself was wrong. The panel is not involved.
