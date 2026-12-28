@@ -66,7 +66,7 @@ SOFTWARE.
 ## Tools
 
 - [Lilu](https://github.com/acidanthera/Lilu) and [OpenCore](https://github.com/acidanthera/OpenCorePkg) (acidanthera, BSD-3-Clause). The kext compiles against Lilu; neither tool is redistributed in this repository.
-- [AppleALC](https://github.com/acidanthera/AppleALC) (acidanthera, BSD-3-Clause) and [SimpleHDA](https://github.com/laobamac/SimpleHDA) (laobamac): built-in audio. `installer/audio-alc257.sh` downloads the AppleALC release and adds two verbs to one layout in the user's copy; neither is redistributed here.
+- [AppleALC](https://github.com/acidanthera/AppleALC) (acidanthera, BSD-3-Clause) and [SimpleHDA](https://github.com/laobamac/SimpleHDA) (laobamac): built-in audio. `installer/audio-alc257.sh` downloads the AppleALC release and adds two verbs to one layout in the user's copy, and its `mic` step patches the user's copy of SimpleHDA; neither is redistributed here.
 
 ## Apple
 

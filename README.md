@@ -45,7 +45,7 @@ On the Lenovo V14 G4 AMN, macOS Tahoe 26.7.3, kext `0071`:
 | HDMI as a second display, plug in and unplug at any time | ✅ `hdmiout`; `1920×1080 @ 60 Hz` tested |
 | CPU idle C2 and CPPC/EPP | ✅ [`power-mendocino.sh`](installer/power-mendocino.sh) |
 | Sleep (ACPI S3), `-rmbs3`, with [`SSDT-S3`](installer/acpi/) ([setup](docs/INSTALL.md#sleep-optional-experimental)) | ✅ wake in about 2 s; sleeps up to 77 minutes and about 1 % battery per hour measured with the old series. Sleep and wake also work with an HDMI monitor connected: it comes back by itself as an extended display, about 5 s after the wake. One plugged in after a wake works too |
-| Built-in speakers, jack and microphone (ALC257, SimpleHDA) | ⚠️ sound drops out, noisy microphone; [`audio-alc257.sh`](installer/audio-alc257.sh) is the fix, only partly tested, see [AUDIO.md](docs/porte-610m/AUDIO.md) |
+| Built-in speakers, jack and microphone (ALC257, SimpleHDA) | ⚠️ sound drops out, clicks in the microphone; [`audio-alc257.sh`](installer/audio-alc257.sh) (`install`, then `mic`) is the fix: the microphone is clean, the dropout after a wake is not tested yet, see [AUDIO.md](docs/porte-610m/AUDIO.md) |
 
 ### Measured Highlights
 
@@ -259,6 +259,8 @@ OpenCore (EFI/OC)
 | [`docs/porte-610m/patches/`](docs/porte-610m/patches/) | All 73 patches in the series, applicable via `git am` onto upstream `87a01b5`; [index](docs/porte-610m/patches/README.md) |
 | [`docs/vcn/`](docs/vcn/), [`installer/vcn-test.sh`](installer/vcn-test.sh) | Hardware video research log and the step-by-step boot-args switch |
 | [`third_party/mendocino/`](third_party/mendocino/), [`installer/power-mendocino.sh`](installer/power-mendocino.sh) | Source of MendocinoPowerManagement (CPU idle C1/C2 for the Ryzen 5 7520U, by HarveyYasuo) and the script that switches to it from AMDRyzenCPUPowerManagement |
+| [`third_party/krisp-amd/`](third_party/krisp-amd/) | KrispAMD, a separate Lilu plugin for Discord's Krisp noise suppression on AMD CPUs |
+| [`third_party/simplehda-mic/`](third_party/simplehda-mic/), [`installer/audio-alc257.sh`](installer/audio-alc257.sh) | The fix for the clicks in the built-in microphone (SimpleHDA 1.0.3) and the script that applies it |
 | [`installer/features.sh`](installer/features.sh), [`tools/morning-check.sh`](tools/morning-check.sh) | Turn optional features on/off (hardware cursor, HDMI, Apple's display core, quiet logs, the Fn brightness keys, the boot console hold that keeps the black gap out of the boot) and check a boot |
 | [`installer/acpi/`](installer/acpi/) | `SSDT-S3`, the ACPI table that lets macOS sleep, from [660m-Metal](https://github.com/rthh21/660m-Metal) |
 | [`tools/`](tools/) | Test tools, among them `vt-decode-test.swift` (VideoToolbox decode/encode check), `metal-textest.swift`, `displaylink-rate.swift` |
