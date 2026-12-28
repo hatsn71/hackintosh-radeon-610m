@@ -1,0 +1,148 @@
+From 31865bc9284dfe872ea0adc9004558a1a8ea5cbd Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:45:09 +0700
+Subject: [PATCH 74/74] 610m: the display's timer thread at 10 Hz while the
+ picture moves
+
+The flips and the vblank of the panel come from the GPU's interrupt since 0067, but the timer thread still woke in
+every frame while the picture moved, only to watch them. It now keeps its 10 Hz pace: 10 wakeups a second instead of
+60. It is back on every frame when it has a job: a scaled mode, HDMI, the boot hold, a stall, or the interrupt
+given up.
+
+Its watchdog counts 3 frames by the clock instead of in ticks. The first ticks after the 10 Hz pace came within one
+frame, so a flip handed over just before was told done by the timer, some 0.7 ms before the panel had it ("not retired
+by the interrupt for 3 frames", 0 to 7 times a boot).
+
+The kext log label goes from 0073 to 0074.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 38 ++++++++++++++++++---------------
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 22 insertions(+), 18 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 9c6778f..df759b4 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -4390,7 +4390,6 @@ void curBoot();  // 0160
+ void vblLive(void *fb);
+ void vblTick(uint32_t tick);
+ bool gVblRouted;
+-uint32_t gTicksFwd();  // 0152
+ void vblCount(uint32_t k) {
+ 	OSIncrementAtomic(&gVblC[k].n);
+ 	gVblC[k].last = mach_absolute_time();
+@@ -4412,12 +4411,12 @@ void vblankHandler(OSObject *o, void *) {
+ // fired from the GPU's vupdate interrupt once HUBP0 has taken the flip; before, gopfb's timer thread fired it at the next
+ // vblank without looking. Apple's presenter does the same in its own vupdate handler; that one also calls the DAL and
+ // schedules its post surface update, which writes past the live filter, so only its test is taken over. All of fb 0's
+-// transactions end here, gopfb's flips (scaled) too. The timer thread retires what waits for 3 ticks.
++// transactions end here, gopfb's flips (scaled) too. The timer thread retires what waits for 3 frames.
+ extern volatile UInt32 gTxnPending[4];
+ extern bool gVblStalled;
+ volatile bool gTxniLive, gTxniOff;  // off: the timer retires again, through the same event
+ volatile uint64_t gTxniEvt, gTxniRef, gTxnStamp;
+-volatile uint32_t gTxnWant, gTxnTick, gTxniSet;  // want: the surface's low half, 0 = no flip
++volatile uint32_t gTxnWant, gTxniSet;  // want: the surface's low half, 0 = no flip
+ volatile SInt32 gTxnVup;
+ struct TxniStat {
+ 	volatile uint32_t irq, later, odd, skew, merged, timer, streak;
+@@ -5534,22 +5533,22 @@ void vblWait() {
+ 	}
+ }
+ 
+-uint32_t gTicksFwd() { return gTicks; }
+ extern bool gNoGop;  // 0181
+ extern volatile bool gH1On;
+ void txniTick(uint32_t tick);  // 0157
+ // Patch 0203: once 'vbl ' and 'txni' come from the GPU's interrupt (0152, 0157), a still panel gives this thread nothing to do in
+ // every frame: only the stall watchdog. It wakes 10 times a second then instead of 60, and is back on the vblank at the first
+-// transaction, scaled mode, HDMI, hold, stall or gopfb registration of fb 0. `-rmbnotickidle` = every frame, as before.
++// scaled mode, HDMI, hold, stall or gopfb registration of fb 0. `-rmbnotickidle` = every frame, as before.
++// 0074: moving frames too: the interrupt retires fb 0's transactions, so a pending one only counts when the timer has that job (gTxniOff).
+ // 0243: it never slowed down before: gScOn is on from the boot on with -rmbdal (the size in use counts, not the feature), and
+ // the framebuffers without a display (fb1, fb2) register 'vbl ' here too.
+ bool tickCalm() {
+-	if (!gVblLive || !gTxniLive || gVblStalled || daldry::gConHold || daldry::gConCurHold || gFb1Online)
++	if (!gVblLive || !gTxniLive || gTxniOff || gVblStalled || daldry::gConHold || daldry::gConCurHold || gFb1Online)
+ 		return false;
+ 	if (gScOn && (gScCur || gScTgt || gScWatch || gScForce || gScSwitches != gScLogged))
+ 		return false;
+-	for (auto p : gTxnPending)
+-		if (p)
++	for (int i = 1; i < 4; i++)
++		if (gTxnPending[i])
+ 			return false;
+ 	for (auto &q : gIrq)
+ 		if (q.used && q.on && q.fb == gFbPtr[0] && (q.type == 'vbl ' || q.type == 'fstr'))
+@@ -5561,7 +5560,6 @@ void tickThread(void *, wait_result_t) {
+ 	LOG("gopfb: vbl tick %s", gVblLock ? "locked to OTG0's vblank start (0058)" : "on the old IOSleep timer (no lock)");
+ 	bool idleOk = !checkKernelArgument("-rmbnotickidle"), idle = false;
+ 	uint32_t still = 0, idleIn = 0, idleMs = 0;
+-	SInt32 seen = 0;
+ 	for (;;) {
+ 		if (idle) {
+ 			IOSleep(100);
+@@ -5619,15 +5617,13 @@ void tickThread(void *, wait_result_t) {
+ 			    gTxnSeen, gFlipOk, gFlipBad, gFlipPolled, gFlipLast, gFlipLastMc);
+ 		if (!quiet() && (gTicks == 600 || gTicks % 36000 == 0))
+ 			LOG("gopfb: vbl %u.%03u Hz: %u on the scan (%u over 1/8 frame late), %u missed and fired late, %u on the timer; %u sleeps; "
+-			    "still panel %u times, %u s on the 10 Hz tick",
++			    "slowed down %u times, %u s on the 10 Hz tick",
+ 			    gMode.milliHz / 1000, gMode.milliHz % 1000, gVblLocked, gVblLate, gVblMissed, gVblTimed, gVblWakes, idleIn, idleMs / 1000);
+-		SInt32 s = gTxnSeen;
+-		still = idleOk && s == seen && tickCalm() ? still + 1 : 0;
+-		seen = s;
++		still = idleOk && tickCalm() ? still + 1 : 0;
+ 		bool was = idle;
+-		idle = still >= (idle ? 1 : 60);  // a second of still frames before it slows down; any change ends it at once
++		idle = still >= (idle ? 1 : 60);  // a second without a job before it slows down; any change ends it at once
+ 		if (idle && !was && !idleIn++)
+-			LOG("gopfb: still panel: tick at 10 Hz until the next change (logged once)");
++			LOG("gopfb: flips and vblank by interrupt: tick at 10 Hz until it has a job again (logged once)");
+ 	}
+ }
+ 
+@@ -8364,7 +8360,7 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 				fb1FlipProgram(*reinterpret_cast<const uint64_t *>(t[2] + 8));
+ 		}
+ 		if (i == 0) {  // 0157
+-			gTxnStamp = mach_absolute_time(), gTxnTick = gTicksFwd(), gTxnVup = gVblC[1].n;
++			gTxnStamp = mach_absolute_time(), gTxnVup = gVblC[1].n;
+ 			if (gTxnVup != vup)
+ 				gTS.skew++;
+ 			OSSynchronizeIO();
+@@ -8831,7 +8827,15 @@ void txniTick(uint32_t tick) {
+ 			LOG("txniirq: macOS did not switch its 'txni' callback on: done here = %x", r);
+ 		}
+ 	}
+-	if (gTxnPending[0] && (gTxniOff || gVblStalled || tick - gTxnTick >= 3)) {
++	// 0074: 3 frames by the clock. Counted in ticks, the first ones after the 10 Hz pace came within one frame, before the flip's vupdate.
++	// Pending is read before the stamp: a transaction handed over in between must not be judged by the last one's time.
++	auto waited = [] {
++		uint64_t t0 = gTxnStamp, now = mach_absolute_time(), ns = 0;
++		if (now > t0)
++			absolutetime_to_nanoseconds(now - t0, &ns);
++		return ns;
++	};
++	if (gTxnPending[0] && (gTxniOff || gVblStalled || waited() > 3000000000000ULL / (gMode.milliHz ? gMode.milliHz : 60000))) {
+ 		bool count = !gTxniOff && !gVblStalled;
+ 		uint32_t fc = mmioRead(0x3adb), at = mmioRead(0x3aca), want = gTxnWant;
+ 		if (txniRetire() && count) {
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index c3934bd..aeaede3 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1143,7 +1143,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0073 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0074 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

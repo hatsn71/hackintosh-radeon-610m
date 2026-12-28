@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only | Copyright (C) 2026 Roger Luft <https://github.com/RLuf> | https://github.com/RLuf/hackintosh-radeon-610m-sequoia -->
 # docs/porte-610m/patches/ — the driver, as a patch series
 
-The Radeon 610M driver is not kept as a source tree. It is the upstream RembrandtGfx at commit `87a01b5` ([caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh)) plus the 73 patches of this folder, applied in order with `git am`: `0001` to `0060` by Roger Luft, `0061` to `0071` by hatsn71.
+The Radeon 610M driver is not kept as a source tree. It is the upstream RembrandtGfx at commit `87a01b5` ([caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh](https://github.com/caoshiyuan0211-blip/winmax2-2022-6800u-hackintosh)) plus the 75 patches of this folder, applied in order with `git am`: `0001` to `0060` by Roger Luft, `0061` to `0071` by hatsn71.
 
 ## How to use
 
@@ -109,6 +109,8 @@ By hatsn71, 2026-12-26, one patch per feature. They are cut from one finished tr
 |---|---|---|---|
 | [`0072`](0072-610m-no-B-frames-from-the-hardware-H.264-encoder.patch) | 2026-12-28 | `0072` | 610m: no B-frames from the hardware H.264 encoder (purple blocks in screen recordings) |
 | [`0073`](0073-610m-one-brightness-change-per-key-press.patch) | 2026-12-28 | `0073` | 610m: one brightness change per key press (the slider stopped beside the step) |
+| [`0074`](0074-610m-the-display-s-timer-at-10-Hz-while-the-picture-moves.patch) | 2026-12-28 | `0074` | 610m: the display's timer thread at 10 Hz while the picture moves (flips and vblank come from the interrupt) |
+| [`0075`](0075-610m-the-presenter-s-thread-naps-while-nothing-is-owed.patch) | 2026-12-28 | `0075` | 610m: the presenter's thread naps while nothing is owed (10 looks a second instead of 50) |
 
 `kext patch 0071 (Radeon 610M port by Roger Luft)` and up, with the name, is this series; `kext patch 0071, built` without the name is a kext of the old one. The installer scripts tell them apart.
 

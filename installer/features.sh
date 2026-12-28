@@ -27,8 +27,8 @@
 #                                   this switch is present; rmblenkeys=<down>,<up> names the two WMI key values
 #   conhold    -rmbconhold    0201  with dal and gopflip: no black gap in the boot, the firmware's picture stays
 #                                   on the panel until WindowServer has one (in the kext since 0196, right since 0201)
-#   tickidle   -rmbnotickidle 0243 gopfb's timer thread at 10 Hz instead of 60 while the panel is still and Apple has 'vbl ' and
-#                                   'txni' (fewer wakeups at idle); on unless this switch is present
+#   tickidle   -rmbnotickidle 0243 gopfb's timer thread at 10 Hz instead of 60 while Apple has 'vbl ' and 'txni' and there is
+#                                   no scaled mode or HDMI (before 0074 only while the panel is still); on unless this switch is present
 #   smumetrics -rmbsmumetrics 0243 the PMFW's metrics table (socket / core / SOC power, clocks, temperatures) every 2 s, on the
 #                                   accelerator as RMBSmuMetrics (ioreg -rc IOAccelerator); read-only, for measuring power
 #   agdctrace  -rmbagdctrace -     log the AMD AGDC vendor commands (displaypolicyd, IOPresentment), for debugging only
