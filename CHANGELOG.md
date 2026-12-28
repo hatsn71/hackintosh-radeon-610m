@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### KrispAMD `0.1.0`: Discord's Krisp on AMD CPUs (2026-12-27)
+
+- New Lilu plugin in [`third_party/krisp-amd/`](third_party/krisp-amd/), separate from RembrandtGfx: no patch number, the kext label does not move, and the installer and the release do not include it.
+- Measured on the V14 G4 AMN (macOS 26.7.3, Discord 0.0.429): with Krisp on in a voice call, Discord's renderer ended 7 to 15 ms after Krisp's setup, 5 times out of 5. Krisp's Intel MKL, called from a test process, prints `CPU 0 is not supported` and exits; with its 5 vendor checks patched it computes a 259 x 259 matrix product correctly.
+- **Tested** with one boot: Krisp processed 8005 frames in 80 s of a voice call (0.56 ms per 10 ms frame), and Discord stayed up. Not tested: a wake from sleep, a Discord update.
+
 ### Patch `0073`: the brightness slider stops on the step (2026-12-28)
 
 - **Symptom:** after a press of a brightness key the slider moved by an uneven amount, sometimes about none, sometimes about two steps. The brightness itself was right: 32 key events, 32 steps of exactly 1/16.
