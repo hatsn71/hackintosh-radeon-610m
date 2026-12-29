@@ -185,7 +185,7 @@ The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks the
 
 ## Hibernate (optional, experimental)
 
-Hibernate (ACPI S4) writes the memory to the disk and turns the laptop off: no battery use, and the session is back after the power button. It needs patch `0076` and the sleep above working first. Tested on the Lenovo V14 G4 AMN only, off for less than a minute each time.
+Hibernate (ACPI S4) writes the memory to the disk and turns the laptop off: no battery use, and the session is back after the power button. It needs patch `0076` and the sleep above working first. Tested on the Lenovo V14 G4 AMN only, off for up to 2 hours 14 minutes. If you close the lid for it, use `0077` or newer: with `0076` the brightness can stick after the wake.
 
 1. Add [HibernationFixup](https://github.com/acidanthera/HibernationFixup) (1.5.4 here) to **Kernel → Add** after Lilu, and `hbfx-ahbm=65` to the boot-args. It puts the key of the image into the NVRAM, where OpenCore looks for it; without it the laptop boots again instead of resuming. Anyone with access to the NVRAM can then read the key.
 2. Set **Misc → Boot → HibernateMode** to `Auto` in `config.plist`, and restart.

@@ -1,0 +1,116 @@
+From 008c0112b28d1e567c1b405a646483e729a9b605 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:24:45 +0700
+Subject: [PATCH] 610m: the panel's brightness when the lid opens during a wake
+
+After a sleep with the lid closed the brightness slider moved, and the
+panel stayed dim until an HDMI monitor was plugged in.
+
+AppleBacklight hands the brightness on only while the panel's parameter
+'dsyp' is 2. AppleBacklightDisplay::updatePowerParam makes it from the
+lid and from the display's own power state, and both have to be on.
+Closing the lid writes 0. At the wake the lid is open again, but the
+power state stays at 0: IOKit never asks the display for state 3, since
+its power parent, our framebuffer, has no power states.
+
+So at the end of the wake, if dsyp is 0, have IOGraphics look at the lid
+again and switch the display on with setPowerState(3), the call that
+AppleBacklightDisplay::makeDisplayUsable uses. The log line gives the
+lid and the power state before and after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/firmware.cpp   | 49 +++++++++++++++++++++++++++++++++
+ src/RembrandtGfx/kern_start.cpp |  2 +-
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index bb3a7f8..d9e7d70 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -785,6 +785,50 @@ void fbPagingOn() {
+ 		}
+ 	}
+ }
++// Patch 0077: a sleep with the lid closed. AppleBacklight hands the brightness on only while the panel's parameter 'dsyp' is 2, and
++// AppleBacklightDisplay::updatePowerParam makes that from two things: the lid (event 0x14, +0x1f4) and its own power state (+0x1b0).
++// Closing the lid writes 0. After the wake the lid is open again, but the power state stays 0: IOKit never asks for 3, since the power
++// parent, our framebuffer, has no power states. The slider moved and the panel stayed dim until HDMI was plugged in. So have IOGraphics
++// look at the lid again, and switch the display on with the call that its own makeDisplayUsable uses.
++void (*gTriggerEvent)(uint32_t);
++IOService *copyPanel() {
++	auto m = IOService::serviceMatching("AppleBacklightDisplay");
++	auto d = IOService::copyMatchingService(m);
++	OSSafeReleaseNULL(m);
++	return d;
++}
++uint32_t panelDsyp(IOService *d) {
++	uint32_t v = ~0u;
++	auto o = d->copyProperty("IODisplayParameters");
++	if (auto all = OSDynamicCast(OSDictionary, o))
++		if (auto one = OSDynamicCast(OSDictionary, all->getObject("dsyp")))
++			if (auto n = OSDynamicCast(OSNumber, one->getObject("value")))
++				v = n->unsigned32BitValue();
++	OSSafeReleaseNULL(o);
++	return v;
++}
++void panelOn() {
++	auto d = copyPanel();
++	if (!d)
++		return;
++	uint32_t was = panelDsyp(d), now = was, n = 0;
++	auto raw = reinterpret_cast<const uint8_t *>(d);  // only for the log line: the offsets of IOGraphics in 25G342
++	uint32_t pwr = *reinterpret_cast<const uint32_t *>(raw + 0x1b0), lid = raw[0x1f4], en = raw[0x1f6];
++	for (; !now && n < 5 && !gS3WakePending; n++) {
++		if (gTriggerEvent)
++			gTriggerEvent(4);
++		d->setPowerState(3, d);
++		IOSleep(500);
++		now = panelDsyp(d);
++		auto closed = OSDynamicCast(OSBoolean, IOService::getPMRootDomain()->getProperty("AppleClamshellState"));
++		if (closed && closed->isTrue())
++			break;  // still closed: 0 is right, and with the power state at 3 opening it is enough
++	}
++	if (n)
++		LOG("s3: the panel counted as off after the wake (power state %d, lid %u, %u): dsyp %u -> %u after %u tries, now power state %d, lid %u",
++		    static_cast<int>(pwr), lid, en, was, now, n, *reinterpret_cast<const int *>(raw + 0x1b0), raw[0x1f4]);
++	d->release();
++}
+ }  // namespace
+ 
+ void s3RouteIOGraphics(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+@@ -793,6 +837,10 @@ void s3RouteIOGraphics(KernelPatcher &patcher, size_t index, mach_vm_address_t a
+ 	patcher.clearError();
+ 	auto ext = reinterpret_cast<const uint8_t *>(patcher.solveSymbol(index, "__ZN13IOFramebuffer9_extEntryEbbjPKc", address, size));
+ 	patcher.clearError();
++	gTriggerEvent = reinterpret_cast<void (*)(uint32_t)>(patcher.solveSymbol(index, "__ZN13IOFramebuffer12triggerEventEj", address, size));
++	patcher.clearError();
++	if (!gTriggerEvent)
++		LOG("s3: IOFramebuffer::triggerEvent NOT found: the brightness may stick when the lid opens during a wake");
+ 	static const uint8_t lea[] {0x4c, 0x8d, 0xab, 0x88, 0x01, 0x00, 0x00}, test[] {0xf6, 0x83, 0x99, 0x01, 0x00, 0x00, 0x20};
+ 	bool l = false, t = false;
+ 	for (size_t i = 0; ext && i < 0x100; i++)
+@@ -829,6 +877,7 @@ void s3WakeFallback() {
+ 			        displayS3Hdmi(false);  // 0244
+ 		        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		        LOG("s3: wake #%u done, %llu ms after the full wake", gS3Cycles, ns / 1000000);
++		        panelOn();  // 0077
+ 	        },
+ 	        nullptr, &t) == KERN_SUCCESS)
+ 		thread_deallocate(t);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index 0fb3c5d..ccd78ef 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -1146,7 +1146,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0076 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0077 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+-- 
+2.50.1 (Apple Git-155)
+

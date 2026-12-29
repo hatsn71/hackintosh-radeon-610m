@@ -5,13 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Patch `0077`: the panel's brightness when the lid opens during a wake (2026-12-29)
+
+- **For:** the laptop went to sleep with the lid closed and the lid was opened again before macOS was awake: the brightness slider moved, but the panel stayed dim until an HDMI monitor was plugged in.
+- AppleBacklight hands the brightness on only while the panel's parameter `dsyp` is 2, and IOGraphics makes `dsyp` from two things: the lid, and the power state of its display object. Closing the lid writes 0. From Apple's code, the power state then stays at 0 after the wake, because our framebuffer, its power parent, has no power states. After a wake with `dsyp` 0 the driver now has IOGraphics look at the lid again and switches the display on with `setPowerState(3)`, as Apple's `makeDisplayUsable` does.
+- **Measured:** `dsyp` 0 with the brightness stuck, twice, both times with the lid closed before the sleep began; 2 right after the HDMI plug, when it worked again. A first build that only looked at the lid again (5 times) did not help: `dsyp` stayed 0.
+- **Tested** (2026-12-29, battery): one hibernate started by closing the lid (36 s) and ended by opening it: `dsyp` 2 and the brightness works, without HDMI. After it Metal at 324 GFLOPS, H.264 encode and decode and HEVC decode 120 of 120 frames right. The driver's own line about it is not in the log: the kernel log lost lines at that moment.
+- **Not tested yet:** more than one such hibernate, a longer one, and whether an S3 sleep with the lid closed has the same problem.
+- The kext log label goes from `0076` to `0077`.
+
 ### Patch `0076`: hibernate (S4) with the GPU driver on (2026-12-29)
 
 - With `-rmbs3` the driver now also wakes from the hibernate image, when the laptop was off and the VRAM is lost. The kernel tells the two wakes apart itself (`IOHibernateState` of the root domain). S3 is as before.
 - The GART table is kept in RAM and written back at the wake: Apple saves only the VRAM allocations with flag 4, and the table has not got it. No VBIOS POST, the firmware did it. The panel the firmware lit is kept, and only macOS' pipe is written back.
 - **Fixed on the way:** coloured dots, twice, between the OpenCore picker and the login screen: the panel showed macOS' old surfaces before macOS had drawn them again. Pipe 0 stays blank until three new flips have gone through, 3 s at most.
 - macOS needs more than this kext to hibernate: HibernationFixup with `hbfx-ahbm=65`, and `pmset hibernatemode 25` with `standby 1`. The steps are in [`docs/INSTALL.md`](docs/INSTALL.md#hibernate-optional-experimental).
-- **Tested** on the V14 G4 AMN (macOS 26.7.3, 2026-12-29): four resumes out of four, three with test builds of this code that logged more (on the charger) and one with kext `0076` (on battery), each time off for less than a minute. The test builds found all 264,192 words of the GART table in the VRAM lost. Measured after three of them, kext `0076` among them: Metal at 310 to 325 GFLOPS, H.264 encode and decode and HEVC decode 120 of 120 frames right. With a test build, an HDMI monitor plugged in after a resume and an S3 sleep after a resume work. Not tested: off for hours (macOS asks for a wake every 2 hours; whether the laptop then turns itself on is not known), the battery use, HDMI connected while it hibernates.
+- **Tested** on the V14 G4 AMN (macOS 26.7.3, 2026-12-29): six resumes out of six, three with test builds of this code that logged more (on the charger) and three with kext `0076` on battery: off for 50 s, 30 minutes and 2 hours 14 minutes. The laptop does not turn itself on at macOS' 2 hour wake. The last two used 62 and 63 mAh (about 1.4 %) with the awake minutes around them, so the hibernate itself uses next to nothing. The test builds found all 264,192 words of the GART table in the VRAM lost. Measured after three of them, kext `0076` among them: Metal at 310 to 325 GFLOPS, H.264 encode and decode and HEVC decode 120 of 120 frames right. With a test build, an HDMI monitor plugged in after a resume and an S3 sleep after a resume work. Not tested: HDMI connected while it hibernates. Found later: the brightness stuck when the lid was closed meanwhile, see `0077`.
 - `kext-undefined.txt` has one more kernel symbol, `IOService::getPMRootDomain()`.
 - The kext log label goes from `0075` to `0076`.
 

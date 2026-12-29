@@ -14,6 +14,7 @@ What to do when the macOS Sequoia installation, started from Apple's recovery th
 | [A game using OpenGL freezes the screen](#a-game-using-opengl-freezes-the-screen) | Install `v0057` or newer |
 | [The screen freezes under heavy load](#the-screen-freezes-under-heavy-load) | Install `v0060` or newer |
 | [Purple blocks in screen recordings](#purple-blocks-in-screen-recordings) | Install a kext labelled `0072` or newer |
+| [The brightness does not change after a hibernate](#the-brightness-does-not-change-after-a-hibernate) | Plug an HDMI monitor in once; install a kext labelled `0077` or newer |
 
 For other problems with the graphics driver and its installer, see [Common problems](INSTALL.md#common-problems) in the installation guide.
 
@@ -161,6 +162,14 @@ sudo plutil -replace Misc.Boot.Timeout -integer 5 /Volumes/EFI/EFI/OC/config.pli
 **What to do.** Install a kext labelled `0072` or newer (`bash installer/install-610m.sh --update --kext RembrandtGfx.kext`) and restart. Recordings made before stay as they are: the blocks are in the file.
 
 **What was measured.** Every B-frame of the hardware encoder was wrong and no other frame. Without B-frames the test pictures come out right. `tools/vt-encode-test.swift` checks it. Details in [the video engine notes](vcn/RESEARCH.md).
+
+## The brightness does not change after a hibernate
+
+**Symptom.** After a wake from hibernate the brightness slider moves, but the panel stays dim. Seen with kext `0076`, when the lid was closed as the laptop went to sleep and opened to wake it.
+
+**What to do.** Plug an HDMI monitor in once: the brightness works again at once. Install a kext labelled `0077` or newer against it: with it the brightness worked after a hibernate with the lid closed (one test).
+
+**What was measured.** macOS still counted the panel as off (`ioreg -rw0 -c AppleBacklightDisplay` shows `"dsyp"` with the value 0; 2 is on), and then hands no brightness to the driver. If the slider moves down by itself instead, that is macOS' automatic brightness: turn it off in System Settings, Displays.
 
 ---
 
