@@ -183,6 +183,17 @@ Real ACPI S3 sleep needs one ACPI table. Tested on the Lenovo V14 G4 AMN only.
 
 The table reads the BIOS fields `CNSB` and `DAS3`. A laptop whose DSDT lacks them needs a table of its own. An HDMI monitor can stay connected during the sleep. To turn sleep off again, disable the ACPI entry and remove `-rmbs3`.
 
+## Hibernate (optional, experimental)
+
+Hibernate (ACPI S4) writes the memory to the disk and turns the laptop off: no battery use, and the session is back after the power button. It needs patch `0076` and the sleep above working first. Tested on the Lenovo V14 G4 AMN only, off for less than a minute each time.
+
+1. Add [HibernationFixup](https://github.com/acidanthera/HibernationFixup) (1.5.4 here) to **Kernel → Add** after Lilu, and `hbfx-ahbm=65` to the boot-args. It puts the key of the image into the NVRAM, where OpenCore looks for it; without it the laptop boots again instead of resuming. Anyone with access to the NVRAM can then read the key.
+2. Set **Misc → Boot → HibernateMode** to `Auto` in `config.plist`, and restart.
+3. `sudo pmset -a hibernatemode 25 standby 1`. With `standby 0` the `MacBookPro16,2` SMBIOS sleeps in S3 instead.
+4. Save your work, unplug the HDMI monitor, and sleep from the Apple menu. Wait until the power light is off, press the power button, and choose the same macOS in the OpenCore picker. The screen stays black for a moment before the login screen.
+
+From then on every sleep is a hibernate. Back to S3: `sudo pmset -a hibernatemode 0 standby 0`.
+
 ## CPU power module (optional)
 
 `MendocinoPowerManagement.kext` (source in [`third_party/mendocino/`](../third_party/mendocino/), build it with `make` there) lets the processor rest in C1 (MWAIT), or C2 with `--mode c2`, when idle. It replaces AMDRyzenCPUPowerManagement and SMCAMDProcessor: both register the kernel's CPU power interface, and a second registration panics the kernel, so the script disables them. CPU temperature sensors, AMD Power Gadget and its boost control go away with them. The kext also syncs the cores' time stamp counters at boot and after a wake, so the script disables AmdTscSync and CpuTscSync too; `disable` turns AmdTscSync back on.
