@@ -1,0 +1,353 @@
+From 51e9373e9ed1c98eaa047e8d758d1d293235b015 Mon Sep 17 00:00:00 2001
+From: hatsn71 <49642240+hatsn71@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:55:31 +0700
+Subject: [PATCH] 610m: hibernate (S4) with the GPU driver on
+
+At a resume from the hibernate image the driver takes the S3 wake, but the VRAM is lost and the firmware has set the
+GPU up again. The kernel tells the two apart itself (the root domain's IOHibernateState, 2 after a resume). With -rmbs3:
+
+- the GART table goes to RAM when the GPU powers down and is written back after HWLibs' clean at the wake. Apple saves
+  only the VRAM allocations with flag 4, and the table has not got it;
+- no VBIOS POST: the firmware did it, as Linux decides in amdgpu_device_need_post;
+- the panel the firmware lit is kept, with its DMCUB, and only macOS' pipe is written back. Without such a panel the S3
+  rebuild does it. The next HDMI plug loads the DMCUB as after a boot;
+- pipe 0 stays blank from the first wake message until macOS has flipped three times, 3 s at most: what lies in the VRAM
+  before is noise. The cursor's image goes through RAM.
+
+S3 is as before. Hibernating also needs HibernationFixup with hbfx-ahbm=65, and pmset hibernatemode 25 with standby 1.
+
+The kext log label goes from 0075 to 0076.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/RembrandtGfx/display.cpp    | 118 +++++++++++++++++++++++++++++++-
+ src/RembrandtGfx/firmware.cpp   |  11 +++
+ src/RembrandtGfx/kern_start.cpp |  59 +++++++++++++++-
+ src/RembrandtGfx/rmb.hpp        |   5 ++
+ 4 files changed, 188 insertions(+), 5 deletions(-)
+
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index e4d012f..063d9ef 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -5414,7 +5414,7 @@ void gopFlipProgram(uint64_t a) {
+ volatile uint64_t gFlipPtr1, gFlipLast1;
+ volatile SInt32 gFlip1Ok, gFlip1Bad;
+ // 0121: 'amtr' transactions per framebuffer
+-volatile SInt32 gAmtrFb[4];
++volatile SInt32 gAmtrFb[4], gFlipSeen;  // gFlipSeen: fb 0's with a new surface, not colours alone
+ volatile uint32_t gTiling1Last = 0xffffffff, gAddrCfg1Last = 0xffffffff;
+ void fb1Tiling() {  // 0176: apart, Apple's flips need it too
+ 	constexpr uint32_t D = 0x34C0;
+@@ -8360,6 +8360,8 @@ IOReturn setAttribute(void *fb, IOSelect sel, uintptr_t value) {
+ 		}
+ 		if (i >= 0 && i < 4)
+ 			OSIncrementAtomic(&gAmtrFb[i]);  // 0121
++		if (i == 0 && (t[0] & 1))
++			OSIncrementAtomic(&gFlipSeen);
+ 		if (gFlipOn && i == 1 && gFb1Online && gMode.fbBaseMc && (t[0] & 1) && t[2] >= 0xffffff8000000000ULL) {  // 0119
+ 			gFlipPtr1 = t[2] + 8;
+ 			if (!hd1Txn(t))  // 0176
+@@ -11815,6 +11817,22 @@ void displayS3Hdmi(bool sleeping) {
+ 
+ hdmiout::Ring *gLevelRing;
+ uint32_t gLevelBw;
++// 0076, S4: the cursor images on the screen (kext-owned VRAM) go through RAM
++static void s4Cursor(bool save) {
++	using namespace gopfb;
++	static uint8_t *ram[2];
++	uint8_t *vram[] {gCurCpu, gCur1Cpu};
++	const uint32_t at[] {gCurSlot * CurBytes, gCur1Slot * CurBytes};
++	for (int i = 0; i < 2; i++) {
++		if (save && vram[i] && !ram[i])
++			ram[i] = static_cast<uint8_t *>(IOMalloc(CurBytes));
++		if (!vram[i] || !ram[i])
++			continue;
++		memcpy(save ? ram[i] : vram[i] + at[i], save ? vram[i] + at[i] : ram[i], CurBytes);
++	}
++	asm volatile("sfence" ::: "memory");
++}
++
+ void displayS3Save() {
+ 	using namespace s3edp;
+ 	for (size_t g = 0; g < arrsize(Groups); g++) {
+@@ -11827,14 +11845,110 @@ void displayS3Save() {
+ 	}
+ 	for (size_t i = 0; i < arrsize(Region4); i++)
+ 		gRegion4[i] = r(Region4[i]);
++	s4Cursor(true);
+ 	gHave = true;
+ }
+ 
++// 0076, S4: the VRAM macOS' surfaces lay in is noise after the wake, and HUBP0 (then the presenter's thread, which repeats the last flip) shows
++// it before WindowServer has drawn: coloured dots, twice, before the login screen. So HUBP0 stays blank until three new
++// flips of fb 0 have gone through, 3 s at most.
++static volatile bool gS4Black;
++static SInt32 gS4Flips;
++void displayS4Black() {
++	using namespace s3edp;
++	if (gS4Black || !gHave || !gGpuDownForSleep || !s4Wake() || !mmioAvailable() || r(Hubp0Cntl) == 0xffffffff)
++		return;
++	uint32_t c = r(Hubp0Cntl), a = r(0x3aca), hi = r(0x3acb);
++	gS4Black = true;
++	gS3EdpWrites = true;
++	w(Hubp0Cntl, (c & 0xffffu) | 1u);
++	gS3EdpWrites = false;
++	gS4Flips = gopfb::gFlipSeen;
++	LOG("s4 edp: pipe 0 blank until macOS has drawn: HUBP0 CNTL %x -> %x, it was at %x_%08x", c, r(Hubp0Cntl), hi & 0xffff, a);
++}
++void displayS4Show() {
++	using namespace s3edp;
++	if (!gS4Black)
++		return;
++	uint32_t ms = 0, first = 0;
++	for (; ms < 3000 && gopfb::gFlipSeen - gS4Flips < 3; ms += 10) {
++		if (!first && gopfb::gFlipSeen != gS4Flips)
++			first = ms;
++		IOSleep(10);
++	}
++	IOSleep(34);  // two frames: the last address is latched
++	uint32_t c = r(Hubp0Cntl);
++	gS3EdpWrites = true;
++	w(Hubp0Cntl, c & 0xfff0u);
++	gS3EdpWrites = false;
++	gS4Black = false;
++	LOG("s4 edp: pipe 0 shown again after %u ms: %d new flips (the first after %u ms), HUBP0 CNTL %x -> %x, at %x_%08x", ms, gopfb::gFlipSeen - gS4Flips, first,
++	    c, r(Hubp0Cntl), r(0x3acb) & 0xffff, r(0x3aca));
++}
++
++// 0076, S4: the firmware's panel is lit and its own DMCUB runs, as at a boot. Keep both (dmubLoad runs again at the next HDMI plug, as at a
++// boot) and put only macOS' pipe back. False: no such panel, the S3 rebuild has to do it.
++bool displayS4Keep() {
++	using namespace s3edp;
++	constexpr uint32_t HTotal = 0x4fea, VTotal = 0x4fef, PixelRate = 0x140, Dppclk0 = 0x159, DppclkCtrl = 0x176;
++	bool lit = (r(Otg0Control) & 1) && (r(Dp0VidStream) & 1) && (r(PsCntl + 1) & 0x12) == 0x12;
++	bool same = r(HTotal) == savedOf(HTotal) && r(VTotal) == savedOf(VTotal) && !((r(PixelRate) ^ savedOf(PixelRate)) & 0x13) && r(Dp0Config) == savedOf(Dp0Config);
++	if (!lit || !same) {
++		LOG("s4 edp: the firmware's panel is %s (OTG0 %x, stream %x, PWRSEQ0 STATE %x; %ux%u total, before %ux%u): rebuilding it", lit ? "in another mode" : "not lit",
++		    r(Otg0Control), r(Dp0VidStream), r(PsCntl + 1), r(HTotal) + 1, r(VTotal) + 1, savedOf(HTotal) + 1, savedOf(VTotal) + 1);
++		dmubResetForLoad();  // dmubDirectLoad does not stop a DMCUB that runs
++		return false;
++	}
++	hdmiout::gLinuxDmub = hdmiout::gDmubStuck = false;
++	vbiosSmcSend(0x12, 0);
++	vbiosClockVotes();
++	w(Hubp0Cntl, (r(Hubp0Cntl) & 0xffffu) | 1u);  // blank until its addresses are in
++	writeBack(0, [](uint32_t a, uint32_t &) { return a == Dppclk0 || a == DppclkCtrl; });
++	writeBack(1, [](uint32_t, uint32_t &) { return true; });
++	writeBack(4, [](uint32_t a, uint32_t &) { return a >= 0x39b9 && a <= 0x39d8; });  // the hub's part of "misc"
++	writeBack(2, [](uint32_t a, uint32_t &v) {  // as step 7 of displayS3Wake, with OTG0 running
++		if (a == Hubp0Cntl)
++			v |= 1u;
++		if (a == MpccOgam)
++			v = 0;
++		return a != Otg0MasterEn && a != Otg0Control;
++	});
++	static const uint32_t Latch[] {0x3acb, 0x3aca, 0x3b3a, 0x3b39};
++	for (uint32_t a : Latch)
++		w(a, savedOf(a));
++	writeBack(5, [](uint32_t, uint32_t &) { return true; });
++	w(Hubp0Cntl, (savedOf(Hubp0Cntl) & 0xfff0u) | gS4Black);  // displayS4Show takes the blank off
++	w(Dpg0Cntl, savedOf(Dpg0Cntl));
++	if (gPs.period) {  // the brightness only: the panel's power stays as the firmware left it
++		w(BlPwmPeriod, gPs.period);
++		w(BlPwmCntl2, gPs.blCntl2);
++		w(BlPwmCntl, gPs.blCntl);
++		w(BlPwmLock, gPs.lock & ~0x101u);
++	}
++	gPsAlive = true;
++	if (gPresOn)
++		gPresStale = true;
++	gVblScanOff = false, gVblWinStart = 0;
++	uint32_t f0 = r(Otg0Frames);
++	IOSleep(100);
++	LOG("s4 edp: the firmware's panel kept, macOS' pipe written back: %u frames in 100 ms, HUBP0 CNTL %x, BLON STATE %x", (r(Otg0Frames) - f0) & 0xffffff, r(Hubp0Cntl),
++	    r(PsCntl + 1));
++	return true;
++}
++
+ void displayS3Wake() {
+ 	using namespace s3edp;
+ 	if (!gHave)
+ 		return;
+ 	gS3EdpWrites = true;
++	if (s4Wake()) {
++		s4Cursor(false);
++		if (displayS4Keep()) {
++			gS3EdpWrites = false;
++			smuNoGfxOff("s4 edp");
++			return;
++		}
++	}
+ 	hdmiout::Ring rg {};
+ 	bool ringOk = false;
+ 	psCheck("at the wake");
+@@ -11964,7 +12078,7 @@ void displayS3Wake() {
+ 		w(Otg0MasterEn, savedOf(Otg0MasterEn));
+ 		w(Otg0Control, savedOf(Otg0Control) | 1u);
+ 		dpUnblank();  // 0232
+-		w(Hubp0Cntl, savedOf(Hubp0Cntl) & 0xfff0u);  // 0234: configuration bits only, not blank
++		w(Hubp0Cntl, (savedOf(Hubp0Cntl) & 0xfff0u) | gS4Black);  // 0234: configuration bits only, not blank (S4: displayS4Show)
+ 		w(Dpg0Cntl, savedOf(Dpg0Cntl));  // DCN 3.x blanks through the DPG, not OTG_BLANK_CONTROL
+ 		uint32_t f0 = r(Otg0Frames);
+ 		IOSleep(100);
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 79463d2..bb3a7f8 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -20,6 +20,13 @@
+ bool gS3On;
+ volatile bool gS3WakePending;    // sleep entry seen by our notifier -> first wake power-up
+ volatile bool gGpuDownForSleep;  // psp_power_down_event ran for this sleep
++
++// 0076: the root domain publishes the kernel's gIOHibernateState itself (no copy): 2 = kIOHibernateStateWakingFromHibernate, from the resume
++// until the next sleep.
++bool s4Wake() {
++	auto d = OSDynamicCast(OSData, IOService::getPMRootDomain()->getProperty("IOHibernateState"));
++	return d && d->getLength() >= 4 && *static_cast<const uint32_t *>(d->getBytesNoCopy()) == 2;
++}
+ uint32_t gS3Cycles;
+ volatile uint32_t gS3WsN;  // 0210: kIOFBNotifyWillSleep deliveries recorded this sleep
+ 
+@@ -132,6 +139,7 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 		gEdpLinkPause = true;
+ 	}
+ 	else if (type == kIOMessageSystemHasPoweredOn) {
++		displayS4Black();
+ 		diskLogSleep(false);
+ 		if (s3) {
+ 			LOG("s3: full wake after sleep #%u (GPU %s)", gS3Cycles,
+@@ -151,6 +159,7 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 		// Resumed into dark wake: the sleep-entry panic clock must stop here (10-27 false panic
+ 		// 38 s after a WillSleep with two dark wakes and no HasPoweredOn in between).
+ 		LOG("wake: dark wake (capability change brings CPU back)");
++		displayS4Black();
+ 		diskLogSleep(false);
+ 	}
+ 	// Power off: skip the PSP teardown + SMU MODE2. They only existed so the next VM start in the same
+@@ -267,6 +276,7 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
+ 		gartSave();
+ 	}
+ 	if (rmbStage() == 3) {
++		s4GartSave();
+ 		gGpuDownForSleep = true;
+ 		LOG("s3: GPU down for sleep #%u (PSP teardown %s)", gS3Cycles, teardown ? "done" : "skipped");
+ 		diskLogSync(1000);
+@@ -814,6 +824,7 @@ void s3WakeFallback() {
+ 		        if (orgDeliver && gS3WsN)
+ 			        didWakeReplay();
+ 		        fbPagingOn();  // 0233: WindowServer may go on, with a picture or without
++		        displayS4Show();
+ 		        if (!gS3WakePending)  // not asleep again already
+ 			        displayS3Hdmi(false);  // 0244
+ 		        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index b573f1c..0fb3c5d 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -88,7 +88,10 @@ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, ui
+ 				LOG("s3: MMIO STILL ffffffff %u ms into the power-up", ms);
+ 		}
+ 		uint32_t before = mmioRead(0x63db);
+-		if (checkKernelArgument("-rmbnowakepost") || !gVbs || !org_vbs_post) {
++		if (s3 && s4Wake()) {  // 0076. Linux: no asic_init for a GPU the firmware has set up (amdgpu_device_need_post)
++			LOG("s4: the firmware did the POST: none here; PWRSEQ0 PERIOD %x CNTL %x STATE %x, OTG0 %x", before, mmioRead(0x63d9), mmioRead(0x63da),
++			    mmioRead(0x5001));
++		} else if (checkKernelArgument("-rmbnowakepost") || !gVbs || !org_vbs_post) {
+ 			LOG("wakepost: skipped (vbs %llx post %llx), PWRSEQ0 PERIOD %x", gVbs, (uint64_t)org_vbs_post, before);
+ 		} else {
+ 			LOG("wakepost: PWRSEQ0 PERIOD %x CNTL %x -> vbs_post", before, mmioRead(0x63d9));
+@@ -1143,7 +1146,7 @@ static uint64_t stage3_ttl_hw_init(uint64_t a, uint64_t b, uint64_t c, uint64_t
+ 	}
+ 	gStage3Armed = true;
+ 	LOG("stage 3: preflight passed, hardware init allowed");
+-	LOG("stage 3: kext patch 0075 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
++	LOG("stage 3: kext patch 0076 (Radeon 610M port by Roger Luft), built " __DATE__ " " __TIME__ "; framebuffers %s; accelerator message 6 %s",
+ 	    checkKernelArgument("-rmbfbstubs") ? "stubs kept, enableController refused (-rmbfbstubs, 4a)" : "none (headless)",
+ 	    !checkKernelArgument("-rmbfbstubs") ? "not sent (no framebuffers)" : checkKernelArgument("-rmbirqauto") ? "sent at the first enableController; interrupts and message 0x1b during boot, in Apple's order (-rmbirqauto)"
+ 	                                        : "sent at the first enableController; interrupts not started (no -rmbirqauto)");
+@@ -1235,7 +1238,7 @@ static uint64_t wrap_gc_golden_settings_execution(uint64_t a, uint64_t b, uint64
+ // path from the start: hold [gvm]+0xe70 at 1 for the duration of the clean only, then restore it.
+ // -rmbgpuclean: leave Apple's DMA fill.
+ static mach_vm_address_t org_vm_clean_primary_page_table;
+-static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++static uint64_t vmCleanPt(uint64_t vm, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	uint64_t gvm = vm ? *reinterpret_cast<const uint64_t *>(vm) : 0;
+ 	// Only while GC VM context 0 is still off (GCVM_CONTEXT0_CNTL bit 0 clear): that is the state
+ 	// in which the DMA fill hangs. With the context on, Apple's path is left alone.
+@@ -1294,6 +1297,56 @@ static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64
+ 	return r;
+ }
+ 
++// Patch 0076. The carve-out is not in the hibernate image, and Apple saves only the VRAM allocations with flag 4 (AmdTtlServices::
++// powerDown); the GART table has flags 3. So it is kept in RAM, read through HWLibs' own pointer, and put back after the wake's clean.
++static struct {
++	volatile uint64_t *table;
++	uint64_t *ram;
++	uint64_t n;
++	bool have;
++} gS4Gart;
++static void gartFlush() {
++	for (uint64_t i = 0; i < gS4Gart.n; i += 8)
++		asm volatile("clflush (%0)" : : "r"(gS4Gart.table + i) : "memory");
++	asm volatile("mfence" : : : "memory");
++}
++void s4GartSave() {
++	gS4Gart.have = false;
++	if (!gS4Gart.table)
++		return;
++	if (!gS4Gart.ram)
++		gS4Gart.ram = static_cast<uint64_t *>(IOMalloc(gS4Gart.n * 8));
++	if (!gS4Gart.ram)
++		return;
++	gartFlush();  // the GPU writes the table: drop what the CPU has of it
++	uint32_t valid = 0;
++	for (uint64_t i = 0; i < gS4Gart.n; i++)
++		valid += (gS4Gart.ram[i] = gS4Gart.table[i]) & 1;
++	gS4Gart.have = valid != 0;
++}
++static uint64_t wrap_vm_clean_primary_page_table(uint64_t vm, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	uint64_t cpu = vm ? *reinterpret_cast<const uint64_t *>(vm + 0x178) : 0;
++	uint64_t size = vm ? *reinterpret_cast<const uint32_t *>(vm + 0x148) + (*reinterpret_cast<const uint64_t *>(vm + 0x190) & 0xFFFFFFFFu) : 0;
++	bool ok = cpu && size && size <= 0x1000000 && !(size & 7);
++	auto r = vmCleanPt(vm, b, c, d, e, f);
++	if (ok && !gS4Gart.table)  // the first clean, at boot
++		gS4Gart.n = size / 8, gS4Gart.table = reinterpret_cast<volatile uint64_t *>(cpu);
++	if (!gGpuDownForSleep || !s4Wake())
++		return r;
++	if (!gS4Gart.have || cpu != reinterpret_cast<uint64_t>(gS4Gart.table) || size != gS4Gart.n * 8) {
++		LOG("s4: NO copy of the GART table (cpu ptr %s, size %#llx, kept %d): the kernel's mappings are lost", cpu ? "set" : "NULL", size, gS4Gart.have);
++		return r;
++	}
++	for (uint64_t i = 0; i < gS4Gart.n; i++)
++		gS4Gart.table[i] = gS4Gart.ram[i];
++	gartFlush();
++	uint32_t bad = 0;
++	for (uint64_t i = 0; i < gS4Gart.n; i++)
++		bad += gS4Gart.table[i] != gS4Gart.ram[i];
++	LOG("s4: GART table written back, %u of %llu entries did not take it", bad, gS4Gart.n);
++	return r;
++}
++
+ // (e) patch 0021. The kext presents GC 10.3.7 to HWLibs as 10.3.3, so HWLibs runs
+ // _vm_10_3_3_hw_init, whose last step is _gc_10_3_1_initialize_utcl2_bypass_groups: it reads the
+ // shader-array disable bits (CC_GC_SA_UNIT_DISABLE | GC_USER_SA_UNIT_DISABLE, bits 9:8), turns each
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index 9fc1473..7b1000e 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -129,6 +129,11 @@ extern bool gWakePost;  // kern_start.cpp: force VBIOS POST at the next power_up
+ // Patch 0206 (-rmbs3, firmware.cpp): ACPI S3 at stage 3. gS3On: armed at boot.
+ extern bool gS3On;
+ extern volatile bool gS3WakePending, gGpuDownForSleep;
++// Patch 0076 (-rmbs3), hibernate (S4): like S3 for the driver, but the VRAM is lost and the firmware has set the GPU up again as at a boot.
++bool s4Wake();        // firmware.cpp: this wake is a resume from the hibernate image
++void displayS4Black();  // display.cpp: pipe 0 blank from the first moment of an S4 wake,
++void displayS4Show();   //   until macOS has drawn new frames: what the VRAM holds until then is noise
++void s4GartSave();    // kern_start.cpp: the GART table to RAM, at the end of the GPU's power-down
+ extern uint32_t gS3Cycles;
+ void smuNoGfxOff(const char *tag);  // smu.cpp: DisallowGfxOff
+ void smuS3Wake();                  // smu.cpp: smu_hw_init's steps again at the wake power-up
+-- 
+2.50.1 (Apple Git-155)
+

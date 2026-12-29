@@ -111,6 +111,7 @@ By hatsn71, 2026-12-26, one patch per feature. They are cut from one finished tr
 | [`0073`](0073-610m-one-brightness-change-per-key-press.patch) | 2026-12-28 | `0073` | 610m: one brightness change per key press (the slider stopped beside the step) |
 | [`0074`](0074-610m-the-display-s-timer-at-10-Hz-while-the-picture-moves.patch) | 2026-12-28 | `0074` | 610m: the display's timer thread at 10 Hz while the picture moves (flips and vblank come from the interrupt) |
 | [`0075`](0075-610m-the-presenter-s-thread-naps-while-nothing-is-owed.patch) | 2026-12-28 | `0075` | 610m: the presenter's thread naps while nothing is owed (10 looks a second instead of 50) |
+| [`0076`](0076-610m-hibernate-S4-with-the-GPU-driver-on.patch) | 2026-12-29 | `0076` | 610m: hibernate (S4) with the GPU driver on (the wake when the VRAM is lost) |
 
 `kext patch 0071 (Radeon 610M port by Roger Luft)` and up, with the name, is this series; `kext patch 0071, built` without the name is a kext of the old one. The installer scripts tell them apart.
 

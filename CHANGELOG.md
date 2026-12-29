@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Patch `0076`: hibernate (S4) with the GPU driver on (2026-12-29)
+
+- With `-rmbs3` the driver now also wakes from the hibernate image, when the laptop was off and the VRAM is lost. The kernel tells the two wakes apart itself (`IOHibernateState` of the root domain). S3 is as before.
+- The GART table is kept in RAM and written back at the wake: Apple saves only the VRAM allocations with flag 4, and the table has not got it. No VBIOS POST, the firmware did it. The panel the firmware lit is kept, and only macOS' pipe is written back.
+- **Fixed on the way:** coloured dots, twice, between the OpenCore picker and the login screen: the panel showed macOS' old surfaces before macOS had drawn them again. Pipe 0 stays blank until three new flips have gone through, 3 s at most.
+- macOS needs more than this kext to hibernate: HibernationFixup with `hbfx-ahbm=65`, and `pmset hibernatemode 25` with `standby 1`. The steps are in [`docs/INSTALL.md`](docs/INSTALL.md#hibernate-optional-experimental).
+- **Tested** on the V14 G4 AMN (macOS 26.7.3, 2026-12-29): four resumes out of four, three with test builds of this code that logged more (on the charger) and one with kext `0076` (on battery), each time off for less than a minute. The test builds found all 264,192 words of the GART table in the VRAM lost. Measured after three of them, kext `0076` among them: Metal at 310 to 325 GFLOPS, H.264 encode and decode and HEVC decode 120 of 120 frames right. With a test build, an HDMI monitor plugged in after a resume and an S3 sleep after a resume work. Not tested: off for hours (macOS asks for a wake every 2 hours; whether the laptop then turns itself on is not known), the battery use, HDMI connected while it hibernates.
+- `kext-undefined.txt` has one more kernel symbol, `IOService::getPMRootDomain()`.
+- The kext log label goes from `0075` to `0076`.
+
 ### Patch `0075`: the presenter's thread naps while nothing is owed (2026-12-28)
 
 - With `-rmbdal` the thread behind Apple's presenter looked every 20 ms for flips and colours to ask for again: 50 wakeups a second for as long as the machine is on. While the colours stand and nothing is owed it now looks every 100 ms. A flip or brightness level that did not get through, a switch of the scaled mode and the end of another dry run wake it at once.

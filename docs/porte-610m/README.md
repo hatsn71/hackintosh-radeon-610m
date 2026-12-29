@@ -5,7 +5,7 @@ Everything the port of RembrandtGfx to the Radeon 610M (Mendocino, `1002:1506`) 
 
 | Folder | What it holds | Start here |
 |---|---|---|
-| [`patches/`](patches/) | The driver: 75 patches applied with `git am` over upstream RembrandtGfx `87a01b5`. | [`patches/README.md`](patches/README.md), the index with the kext label after each patch |
+| [`patches/`](patches/) | The driver: 76 patches applied with `git am` over upstream RembrandtGfx `87a01b5`. | [`patches/README.md`](patches/README.md), the index with the kext label after each patch |
 | [`setup/`](setup/) | Build scripts (macOS and Linux) and the lab scripts used on the development machine to arm, boot and check each stage. | [`setup/README.md`](setup/README.md) |
 | [`tools/`](tools/) | Research tools: readers for the video BIOS, the firmware headers and the Linux register headers, generators of the display tables, the user-space test of the IP discovery parser and the log cutter. | [`tools/README.md`](tools/README.md) |
 | [`tools-fzmacinstall/`](tools-fzmacinstall/) | Boot diagnosis and one-boot video experiment tools taken to the test machine, and `kc-le.py`, the reader of kexts inside a macOS Kernel Collection. | [`tools-fzmacinstall/README.md`](tools-fzmacinstall/README.md) |
